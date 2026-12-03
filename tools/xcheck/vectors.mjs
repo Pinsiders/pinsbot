@@ -24,6 +24,7 @@ const abi = parseAbi([
   'function updateLeverage(address account, UpdateLeverageRequest request) returns (bool)',
   'function approveAgent(address agent, address delegator, bytes32 name, uint64 expiresAt, uint64 initialNonce, bool isGlobal)',
   'function revokeAgent(address agent)',
+  'function bind(bytes8 code)',
   'event OrderCreate(address indexed account, uint16 indexed symbol, uint128 orderId, bytes32 clientOid, int256 price, int256 qty, int256 borrowAmount, uint8 status, bool succeeded, uint32 code)',
 ]);
 
@@ -44,6 +45,7 @@ const calldata = {
   update_leverage: encodeFunctionData({ abi, functionName: 'updateLeverage', args: [DELEGATOR, { newLeverage: 3, symbolId: 20000, tokenAddress: zeroAddress, category: 2 }] }),
   approve_agent: encodeFunctionData({ abi, functionName: 'approveAgent', args: [account.address, DELEGATOR, stringToHex('PINMAKER', { size: 32 }), 1798000000000n, 1795500000000n, false] }),
   revoke_agent: encodeFunctionData({ abi, functionName: 'revokeAgent', args: [account.address] }),
+  bind_referral: encodeFunctionData({ abi, functionName: 'bind', args: [stringToHex('PINSIDER', { size: 8 })] }),
 };
 
 // Agent-signed legacy transaction, as PopDEX's sendTx helper builds it.

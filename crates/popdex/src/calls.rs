@@ -3,11 +3,11 @@
 //! (approve, revoke and rotate agents) are built here too but never go through the agent
 //! signer.
 
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, B256, B64, Bytes, U256};
 use alloy_sol_types::SolCall;
 
 use crate::abi::{
-    BatchPlaceOrderItem, IAccount, IOrder, IUserConfig, OptionalBool, OptionalCategory, OptionalOrderCategory,
+    BatchPlaceOrderItem, IAccount, IOrder, IReferral, IUserConfig, OptionalBool, OptionalCategory, OptionalOrderCategory,
     UpdateLeverageRequest,
 };
 use crate::config::precompile;
@@ -161,4 +161,26 @@ pub fn replace_agent(old_agent: Address, new_agent: Address, expires_at_ms: u64,
     let data = IAccount::replaceAgentCall { oldAgent: old_agent, newAgent: new_agent, expiresAt: expires_at_ms, initialNonce: initial_nonce }
         .abi_encode();
     Call { to: precompile::ACCOUNT, data: data.into() }
+}
+
+/// Referral code as PopDEX stores it: `^[0-9A-Z]{1,8}$`, ASCII, right-padded to 8 bytes.
+pub fn referral_code_bytes(code: &str) -> Result<B64> {
+    if code.is_empty() || code.len() > 8 || !code.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()) {
+        return Err(Error::Invalid(format!("referral code must match ^[0-9A-Z]{{1,8}}$: {code:?}")));
+    }
+    let mut out = [0u8; 8];
+    out[..code.len()].copy_from_slice(code.as_bytes());
+    Ok(B64::from(out))
+}
+
+/// The plain code from its `bytes8` form; `None` for bytes8(0) (not bound).
+pub fn referral_code_string(b: B64) -> Option<String> {
+    let s: String = b.iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Wallet-signed: bind the caller's account to a referral code (once, permanent).
+pub fn bind_referral(code: &str) -> Result<Call> {
+    let data = IReferral::bindCall { code: referral_code_bytes(code)? }.abi_encode();
+    Ok(Call { to: precompile::REFERRAL, data: data.into() })
 }

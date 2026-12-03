@@ -9,3 +9,20 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pinmaker-core.workspace = true
+pinmaker-popdex.workspace = true
+pinmaker-store.workspace = true
+alloy-primitives.workspace = true
+alloy-signer-local.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

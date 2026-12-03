@@ -171,14 +171,22 @@ impl MarketState {
 
 /// Spawns one feed task per market; all events arrive on the returned receiver.
 pub fn spawn_market_feeds(network: Network, markets: &[String]) -> mpsc::Receiver<MarketEvent> {
+    let with: Vec<(String, Duration)> = markets.iter().map(|m| (m.clone(), WsConfig::popdex("").stale_after)).collect();
+    spawn_market_feeds_with(network, &with)
+}
+
+/// Like [`spawn_market_feeds`], with a per-market silence after which the socket is treated
+/// as dead and reconnected (busy markets can use a few seconds; quiet ones need longer).
+pub fn spawn_market_feeds_with(network: Network, markets: &[(String, Duration)]) -> mpsc::Receiver<MarketEvent> {
     let (tx, rx) = mpsc::channel(4096);
-    for m in markets {
+    for (m, stale_after) in markets {
         let market = m.clone();
         let tx = tx.clone();
+        let cfg = WsConfig { stale_after: *stale_after, ..WsConfig::popdex(network.ws_url()) };
         tokio::spawn(async move {
             let (ev_tx, mut ev_rx) = mpsc::channel(1024);
             let sub = subscribe_msg(&market, &["books", "books5", "publicTrade", "ticker"]);
-            let (cmd, _h) = ws::spawn(WsConfig::popdex(network.ws_url()), vec![sub], ev_tx);
+            let (cmd, _h) = ws::spawn(cfg, vec![sub], ev_tx);
             let mut st = MarketState::new(&market);
             while let Some(ev) = ev_rx.recv().await {
                 let sent = match ev {

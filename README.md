@@ -3,15 +3,17 @@
 Pinsider's volume agent for PopDEX perpetuals (BTC, ETH, US500, US100). It quotes maker
 orders on a user's own PopDEX account through a trade-only agent key.
 
-- **No Pinmaker fee.** Users pay only PopDEX's trading fees, with 30% back through Pinsider's
-  referral (configurable in `config/fees.toml`).
+- **No Pinmaker fee.** Users pay only PopDEX's trading fees, with 24% back through Pinsider's
+  referral (80% of the PINSIDER rebate; the owner can raise it to 100%, i.e. 30%, in
+  `config/fees.toml` and on PopDEX).
 - **Real numbers.** Cost per $1M and per Pop Ticket are measured from each user's own fills.
 - **Limits the user sets.** Daily loss limit, kill switch, closed-session pause, and a signer
   that can only trade.
 
-**Status:** milestone 3 (PopDEX client: reads, feeds, and transaction building that matches
-viem byte for byte). No transaction is sent without the owner's explicit go: sending is
-locked unless `PINMAKER_ALLOW_SEND` names the network.
+**Status:** milestone 4 (engine, API and store). Paper sessions run on live PopDEX data;
+live sessions are built and tested against a recording broadcaster but have never sent a
+transaction. Nothing is sent without the owner's explicit go: live sessions need both
+`pinmaker serve --live` and `PINMAKER_ALLOW_SEND=<network>`.
 
 ## Layout
 
@@ -20,9 +22,9 @@ locked unless `PINMAKER_ALLOW_SEND` names the network.
 | `apps/web` | Next.js 16 interface on the vendored Pinsider design pack (see `docs/DESIGN.md`) |
 | `crates/core` | Pure strategy, ported from popdex-maker; 141,084 parity checks against the Python reference; about 2 µs per decision |
 | `crates/popdex` | PopDEX REST (weight budget), JSON-RPC, MegaPop reads, market and account WebSocket feeds, calldata and agent signing with an allowlist, EIP-712 `0x7f` encoding. See `docs/ENGINE.md` |
-| `crates/engine` | User sessions, transaction scheduler, kill switch (milestone 4) |
-| `crates/api` | axum API for the web app (milestone 4) |
-| `crates/store` | Postgres persistence and the audit log (milestone 4) |
+| `crates/engine` | Sessions on shared feeds, fair transaction scheduler, paper venue (queue model), live sender, kill switch with a verified-flat stop, safety watchdog, cost analytics, estimates |
+| `crates/api` | axum API: wallet sign-in, account check, agent and referral setup, session control, live stream; the `pinmaker` binary |
+| `crates/store` | Postgres (sqlx) or in-memory: users, sealed agent keys, sessions, fills, hash-chained append-only audit log |
 | `services/tv-feed` | TradingView reference prices for US500/US100 (unofficial API, best effort) |
 | `config` | Fee terms, market specs and sessions, risk defaults |
 | `docs` | Design provenance, security model, PopDEX engine notes |
@@ -47,8 +49,15 @@ pnpm tv:smoke         # one SPX and NDX quote from TradingView
 cargo test --workspace
 cargo run --release -p pinmaker-core --example bench   # decision latency
 cargo run -p pinmaker-popdex --example probe           # read-only live check, signs nothing
+cargo run -p pinmaker-api --bin pinmaker -- paper --network mainnet --minutes 10   # paper run on live data
+cargo run -p pinmaker-api --bin pinmaker -- serve --network testnet                # API on :8787
 pnpm --filter @pinmaker/xcheck vectors                 # regenerate viem cross-check vectors
 ```
+
+Environment (never committed): `DATABASE_URL` (Postgres; in-memory without it),
+`PINMAKER_MASTER_KEY` (64 hex chars, `openssl rand -hex 32`; needed for agent setup),
+`PINMAKER_SESSION_SECRET` (64+ hex chars), `PINMAKER_ALLOW_SEND` (unset = locked).
+Postgres tests: `PINMAKER_TEST_DATABASE_URL=postgres://localhost/pinmaker_test cargo test -p pinmaker-store`.
 
 macOS note: if linking fails with "You have not agreed to the Xcode license agreements",
 either accept it (`sudo xcodebuild -license`) or build with the Command Line Tools:

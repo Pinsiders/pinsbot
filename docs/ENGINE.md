@@ -49,3 +49,57 @@ Verified against PopDEX mainnet (docs, the web app's ABI, and live read-only pro
   needs the referee share raised on PopDEX's referral page, and that applies to every
   PINSIDER invitee.
 - **Fees** (VIP 0) are 1.0 bps maker and 3.2 bps taker, the same on all four markets.
+
+## Engine design (milestone 4)
+
+- **One actor.** A single task owns every session, the paper venues and both schedulers, and
+  ticks every 50 ms. A decision takes about 2 µs, so one task serves hundreds of sessions.
+  Store writes go through a separate task so the database never delays a decision.
+- **Shared market data.** One PopDEX feed per market (4 connections) fans out to every
+  session. References: Binance futures book tickers (BTC, ETH) and the TradingView sidecar
+  (US500, US100). US500 and US100 pause while the TradingView feed is down and outside their
+  session (5 min buffer).
+- **Transaction scheduler** (`crates/engine/src/scheduler.rs`):
+  - Budget: 100 tx/min per IP for all live users, leaving room for reads inside the 1,200
+    weight per minute.
+  - Order: risk transactions first (cancel all, exits), then cancels, then quotes;
+    round robin across users within each class.
+  - Per user: at most 60 tx/min; a user whose write quota runs low may only cancel.
+  - Waste: a cancel for a quote still in the queue removes both; a quote queued for more
+    than 1.5 s is dropped.
+  - Paper sessions use their own scheduler with the same limits, so they show what the same
+    users would get live on one IP.
+- **Paper venue** (`crates/engine/src/paper.rs`): the Phase 2 queue model on live data.
+  - Post-only rejection.
+  - Back of the queue, capped by displayed size; only trades advance it, and a trade
+    through the price fills.
+  - 150 ms order and event latency.
+  - PopDEX block order: places, then cancels, then takers.
+  - Exits: reduce-only, at the touch plus slippage.
+- **Live venue** (`crates/engine/src/live.rs`):
+  - One sender per session, so timestamp nonces arrive in order.
+  - Client order ids `pm-{session}-{oid}` map account-channel pushes back to orders.
+  - Gas limit cached (50,000,000, gas price 0).
+- **Capacity.** Live sessions are capped at 10 per server (PopDEX's account-channel limit
+  per IP). More needs builder terms or more IPs, and the latter only if PopDEX allows it.
+
+## Mainnet paper dry runs (2026-11-24, home connection)
+
+Three paper sessions on live PopDEX mainnet data (BTC, ETH, US500; $25 quotes; read-only,
+nothing signed). The home connection was unstable, so each run ended early, always through
+the kill switch, always verified flat, with an intact audit chain:
+
+| Run | Ended after | Cause | Fills | Volume |
+|---|---|---|---|---|
+| 1 | 0.3 min | ETH socket dropped, no reconnect within 10 s (feed-loss policy was then one-stage) | 0 | $0 |
+| 2 | 1.3 min | BTC socket dead ("no pong"), 10 s dark while holding BTC | 7 | $193 |
+| 3 | 0.8 min | whole connection down ("connection reset by peer" on reconnect) | 9 | $288 |
+
+Changes from these runs:
+- Feed loss is now two-stage: 3 s quiet pauses the market, and only 10 s dark while exposed
+  trips the kill switch.
+- BTC and ETH sockets count as dead after 6 s without data (was 30 s).
+
+The Binance reference socket was also reset every few seconds from this connection; the
+Phase 2 recorder logs show the same (279 disconnects). Cost figures from runs this short
+(9 fills, half of them exits) mean nothing yet; the measurement needs a stable server.

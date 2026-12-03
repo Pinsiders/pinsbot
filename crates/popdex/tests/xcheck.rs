@@ -51,6 +51,9 @@ fn calldata_matches_viem() {
     let approve = calls::approve_agent(agent, delegator, "PINMAKER", 1_798_000_000_000, 1_795_500_000_000).unwrap();
     assert_eq!(approve.data, bytes(&c["approve_agent"]), "approveAgent");
     assert_eq!(calls::revoke_agent(agent).data, bytes(&c["revoke_agent"]), "revokeAgent");
+    assert_eq!(calls::bind_referral("PINSIDER").unwrap().data, bytes(&c["bind_referral"]), "bind");
+    assert_eq!(calls::referral_code_string(calls::referral_code_bytes("PINSIDER").unwrap()).as_deref(), Some("PINSIDER"));
+    assert!(calls::referral_code_bytes("pinsider").is_err() && calls::referral_code_bytes("TOOLONGCODE").is_err());
 }
 
 #[test]

@@ -1,0 +1,154 @@
+//! Store rules on both backends. Postgres runs when `PINMAKER_TEST_DATABASE_URL` is set
+//! (each run uses a fresh schema), otherwise only the in-memory backend is tested.
+
+use pinmaker_store::crypto::{MasterKey, agent_aad};
+use pinmaker_store::{
+    AgentRecord, AgentRole, AgentStatus, Error, FillRecord, MemStore, PgStore, SessionMode, Store, verify_audit_chain,
+};
+use serde_json::json;
+
+const W: &str = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8";
+const W2: &str = "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc";
+
+fn mk() -> MasterKey {
+    MasterKey::from_hex(&"11".repeat(32)).unwrap()
+}
+
+fn agent(mk: &MasterKey, address: &str, wallet: &str, role: AgentRole, status: AgentStatus) -> AgentRecord {
+    let sealed = mk.seal(&[7u8; 32], &agent_aad(wallet, address, role.as_str())).unwrap();
+    AgentRecord { address: address.into(), wallet: wallet.into(), role, status, sealed, expires_at_ms: 1_000, created_ms: 1, updated_ms: 1 }
+}
+
+#[test]
+fn envelope_encryption_round_trips_and_binds_its_row() {
+    let k = mk();
+    let aad = agent_aad(W, "0xabc", "trading");
+    let s = k.seal(b"secret key bytes", &aad).unwrap();
+    assert_eq!(k.open(&s, &aad).unwrap().as_slice(), b"secret key bytes");
+    // fresh nonce and data key every time
+    assert_ne!(k.seal(b"secret key bytes", &aad).unwrap().ciphertext, s.ciphertext);
+    // another row's associated data, a flipped bit, or another master key all fail
+    assert!(k.open(&s, &agent_aad(W2, "0xabc", "trading")).is_err());
+    assert!(k.open(&s, &agent_aad(W, "0xabc", "safety")).is_err());
+    let mut bad = s.clone();
+    bad.ciphertext[20] ^= 1;
+    assert!(k.open(&bad, &aad).is_err());
+    let other = MasterKey::from_hex(&"22".repeat(32)).unwrap();
+    assert!(matches!(other.open(&s, &aad), Err(Error::Crypto(m)) if m.contains("sealed with")));
+    let mut same_id = s.clone();
+    same_id.kek_id = other.id().to_string();
+    assert!(other.open(&same_id, &aad).is_err());
+    // no key material in debug output
+    assert!(!format!("{k:?}{s:?}").contains("1111"));
+    assert!(MasterKey::from_hex("abcd").is_err());
+}
+
+async fn exercise(store: &dyn Store) {
+    let k = mk();
+    store.upsert_user(W, 10).await.unwrap();
+    store.upsert_user(W2, 10).await.unwrap();
+
+    // agents: one live per role per wallet
+    store.insert_agent(&agent(&k, "0xa1", W, AgentRole::Trading, AgentStatus::Pending)).await.unwrap();
+    store.insert_agent(&agent(&k, "0xa2", W, AgentRole::Safety, AgentStatus::Pending)).await.unwrap();
+    let dup = store.insert_agent(&agent(&k, "0xa3", W, AgentRole::Trading, AgentStatus::Pending)).await;
+    assert!(matches!(dup, Err(Error::Conflict(_))), "{dup:?}");
+    store.set_agent_status("0xa1", AgentStatus::Revoked, None, 20).await.unwrap();
+    store.insert_agent(&agent(&k, "0xa3", W, AgentRole::Trading, AgentStatus::Pending)).await.unwrap();
+    store.set_agent_status("0xa3", AgentStatus::Active, Some(9_999), 21).await.unwrap();
+    let agents = store.agents(W).await.unwrap();
+    assert_eq!(agents.len(), 3);
+    let a3 = agents.iter().find(|a| a.address == "0xa3").unwrap();
+    assert_eq!((a3.status, a3.expires_at_ms), (AgentStatus::Active, 9_999));
+    assert_eq!(k.open(&a3.sealed, &a3.aad()).unwrap().as_slice(), &[7u8; 32]);
+    assert!(matches!(store.set_agent_status("0xnone", AgentStatus::Active, None, 1).await, Err(Error::NotFound(_))));
+
+    // sessions: one running per wallet
+    let id = store.create_session(W, SessionMode::Paper, &json!({"markets": ["BTCUSDT"]}), 100).await.unwrap();
+    assert!(matches!(store.create_session(W, SessionMode::Paper, &json!({}), 101).await, Err(Error::Conflict(_))));
+    let id2 = store.create_session(W2, SessionMode::Live, &json!({}), 102).await.unwrap();
+    store.set_session_state(id, "quoting").await.unwrap();
+    assert_eq!(store.running_sessions().await.unwrap().len(), 2);
+    store.finish_session(id, 200, "stopped", "user stop", &json!({"volume": 1250.5})).await.unwrap();
+    let s = store.session(id).await.unwrap();
+    assert_eq!((s.state.as_str(), s.stopped_ms, s.stats.unwrap()["volume"].as_f64()), ("stopped", Some(200), Some(1250.5)));
+    assert_eq!(s.config["markets"][0], "BTCUSDT");
+    assert_eq!(store.running_sessions().await.unwrap().iter().map(|s| s.id).collect::<Vec<_>>(), vec![id2]);
+    store.create_session(W, SessionMode::Paper, &json!({}), 300).await.unwrap(); // allowed again after stop
+    assert_eq!(store.sessions(W, 10).await.unwrap().len(), 2);
+
+    // fills: idempotent on exec id
+    let f = FillRecord {
+        session_id: id,
+        exec_id: "131".into(),
+        wallet: W.into(),
+        market: "BTCUSDT".into(),
+        side: -1,
+        px: 61_000.0,
+        qty: 0.0004,
+        fee: 0.00244,
+        maker: true,
+        ts_ms: 150,
+        mid: Some(61_000.5),
+        markout_5s: None,
+    };
+    assert!(store.insert_fill(&f).await.unwrap());
+    assert!(!store.insert_fill(&f).await.unwrap());
+    store.set_markout(id, "131", -0.0012).await.unwrap();
+    let fills = store.fills(W, 0, 10).await.unwrap();
+    assert_eq!((fills.len(), fills[0].side, fills[0].markout_5s), (1, -1, Some(-0.0012)));
+    assert!(store.fills(W, 151, 10).await.unwrap().is_empty());
+
+    // nonces: once, and only while fresh
+    store.issue_nonce("n1", 1_000).await.unwrap();
+    store.issue_nonce("n2", 1_000).await.unwrap();
+    assert!(store.consume_nonce("n1", 1_500, 600_000).await.unwrap());
+    assert!(!store.consume_nonce("n1", 1_600, 600_000).await.unwrap());
+    assert!(!store.consume_nonce("n2", 700_000, 600_000).await.unwrap());
+    assert!(!store.consume_nonce("missing", 1_000, 600_000).await.unwrap());
+
+    // audit: hash chain verifies, and any edit breaks it
+    for i in 0..5 {
+        store.audit(1_000 + i, Some(W), "tx.sent", &json!({"i": i, "kind": "place"})).await.unwrap();
+    }
+    store.audit(2_000, None, "engine.start", &json!({"network": "testnet"})).await.unwrap();
+    let all = store.audit_all().await.unwrap();
+    assert_eq!(verify_audit_chain(&all), Ok(6));
+    let mut tampered = all.clone();
+    tampered[2].detail = r#"{"i":2,"kind":"cancel"}"#.into();
+    assert_eq!(verify_audit_chain(&tampered), Err(3));
+    let mut dropped = all.clone();
+    dropped.remove(1);
+    assert_eq!(verify_audit_chain(&dropped), Err(3));
+    assert_eq!(store.audit_for(W, 3).await.unwrap().iter().map(|e| e.seq).collect::<Vec<_>>(), vec![5, 4, 3]);
+}
+
+#[tokio::test]
+async fn mem_store_rules() {
+    exercise(&MemStore::new()).await;
+}
+
+#[tokio::test]
+async fn postgres_store_rules() {
+    let Ok(base) = std::env::var("PINMAKER_TEST_DATABASE_URL") else {
+        eprintln!("PINMAKER_TEST_DATABASE_URL not set: skipping the Postgres backend");
+        return;
+    };
+    // a fresh schema per run, so migrations and the append-only triggers are exercised too
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    let schema = format!("pm_test_{}", std::process::id());
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))).execute(&admin).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}"))).execute(&admin).await.unwrap();
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let url = format!("{base}{sep}options=-c%20search_path%3D{schema}");
+    let store = PgStore::connect(&url).await.unwrap();
+    exercise(&store).await;
+
+    // the database itself refuses to rewrite history
+    for sql in ["UPDATE audit_log SET kind = 'x' WHERE seq = 1", "DELETE FROM audit_log WHERE seq = 1", "TRUNCATE audit_log"] {
+        let err = sqlx::query(sql).execute(store.pool()).await.unwrap_err();
+        assert!(err.to_string().contains("append-only"), "{sql}: {err}");
+    }
+    assert_eq!(verify_audit_chain(&store.audit_all().await.unwrap()), Ok(6));
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"))).execute(&admin).await.unwrap();
+}

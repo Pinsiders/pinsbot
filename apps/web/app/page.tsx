@@ -15,13 +15,13 @@ export default function Home(): ReactNode {
         </h1>
         <p className="pd-body max-w-form">
           Pinmaker quotes for you on BTC, ETH, US500 and US100. No Pinmaker fee: you pay only PopDEX's
-          trading fees, and get 30% of them back through Pinsider.
+          trading fees, and get 24% of them back through Pinsider.
         </p>
       </div>
       <StatRow
         items={[
             { label: 'Pinmaker fee', value: '$0' },
-            { label: 'Fees per $1M', value: '$70', sub: 'maker, VIP 0, after cashback' },
+            { label: 'Fees per $1M', value: '$76', sub: 'maker, VIP 0, after cashback' },
             { label: 'Typical bot', value: '$110', sub: 'PopDEX fee plus bot fee' },
             { label: 'Markets', value: '4' },
           ]}

@@ -6,7 +6,7 @@ use alloy_primitives::{Address, B256, Bytes};
 use alloy_sol_types::SolCall;
 use serde_json::{Value, json};
 
-use crate::abi::{IMegaPop, MegaPopEpochInfo, PoolTokenAmountView};
+use crate::abi::{IMegaPop, IReferral, MegaPopEpochInfo, PoolTokenAmountView};
 use crate::config::{Network, precompile};
 use crate::error::{Error, Result};
 use crate::rest::{SharedBudget, header_u32};
@@ -138,6 +138,17 @@ impl RpcClient {
             write_quota: header_u32(&headers, "x-ratelimit-writequota"),
             cancel_quota: header_u32(&headers, "x-ratelimit-cancelquota"),
         })
+    }
+
+    /// Pending-nonce for a main wallet (EIP-712 and standard transactions share it).
+    pub async fn transaction_count(&self, account: Address) -> Result<u64> {
+        Ok(Self::hex_u128(&self.call("eth_getTransactionCount", json!([account, "pending"])).await?)? as u64)
+    }
+
+    /// The referral code a user is bound to, read on chain (no login needed).
+    pub async fn referral_bound_code(&self, user: Address) -> Result<Option<String>> {
+        let out = self.eth_call(precompile::REFERRAL, IReferral::getBoundCodeCall { user }.abi_encode().into()).await?;
+        Ok(crate::calls::referral_code_string(IReferral::getBoundCodeCall::abi_decode_returns(&out)?))
     }
 
     // -- MegaPop reads -------------------------------------------------------------------

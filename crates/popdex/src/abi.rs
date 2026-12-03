@@ -71,6 +71,13 @@ sol! {
     #[derive(Debug, PartialEq)]
     struct PoolTokenAmountView { address tokenAddress; uint256 totalAmount; uint256 cumulativeInjectAmount; uint256 rolloverFromPrevAmount; uint256 rolloverToNextAmount; uint256 totalPayoutAmount; }
 
+    /// Referral precompile (0x...1011). `bind` is signed by the user's main wallet (EIP-712).
+    interface IReferral {
+        function bind(bytes8 code) external;
+        function getBoundCode(address user) external view returns (bytes8 code);
+        event CodeBound(address indexed user, bytes8 referralCode, bool succeeded, uint32 code);
+    }
+
     /// MegaPop precompile (0x...1013), read-only use.
     interface IMegaPop {
         function getLatestEpochId() external view returns (uint16 epochId);
