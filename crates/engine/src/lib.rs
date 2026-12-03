@@ -16,7 +16,7 @@ pub mod types;
 pub mod watchdog;
 
 pub use config::EngineConfig;
-pub use runtime::{EngineDeps, EngineHandle, EngineHealth, EngineInputs, LiveDeps, spawn_engine};
+pub use runtime::{CloseAck, EngineDeps, EngineHandle, EngineHealth, EngineInputs, LiveDeps, TradeAck, spawn_engine};
 pub use session::{SessionSnapshot, SessionState};
 pub use types::{SessionConfig, SessionMode};
 

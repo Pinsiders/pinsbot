@@ -80,6 +80,16 @@ Verified against PopDEX mainnet (docs, the web app's ABI, and live read-only pro
   - One sender per session, so timestamp nonces arrive in order.
   - Client order ids `pm-{session}-{oid}` map account-channel pushes back to orders.
   - Gas limit cached (50,000,000, gas price 0).
+- **Trades sessions** (`SessionKind::Trades`, from posts on X):
+  - They quote nothing; market status `manual`.
+  - `Trade` and `Close` commands place market orders (`OrderParams::market`, cloid
+    `pm-{session}-m{n}`) or reduce-only closes on the risk lane, the same lane as exits.
+  - Leverage is set per market with the first live trade at a new leverage.
+  - The paper venue fills market orders at the touch, plus slippage beyond the displayed
+    size, at the taker fee.
+  - A first trade is checked on a throwaway session core before anything is stored.
+  - New sessions are seeded with the feed's latest message time, so a quiet top of book does
+    not read as a dead feed.
 - **Capacity.** Live sessions are capped at 10 per server (PopDEX's account-channel limit
   per IP). More needs builder terms or more IPs, and the latter only if PopDEX allows it.
 

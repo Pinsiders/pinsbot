@@ -251,6 +251,7 @@ async fn estimate_plan(State(s): State<AppState>, Query(q): Query<EstimateQuery>
         mode: SessionMode::Paper,
         target_volume_usd: None,
         origin: Default::default(),
+        kind: Default::default(),
     };
     plan.validate(&s.config)?;
     Ok(Json(serde_json::to_value(estimate::estimate(&s.config, &plan, q.vip.unwrap_or(0), now_ms())).unwrap_or(Value::Null)))

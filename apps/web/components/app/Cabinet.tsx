@@ -38,6 +38,7 @@ const STATE: Record<SessionState, { label: string; variant: PillVariant | undefi
 
 const MARKET_STATUS: Record<MarketView['status'], string> = {
   quoting: 'Quoting',
+  manual: 'Trades by post',
   closed_session: 'Closed session',
   reference_down: 'Paused: no reference price',
   feed_down: 'Paused: no market data',
@@ -206,7 +207,8 @@ export function Cabinet(): ReactNode {
   }
 
   const t = current?.totals;
-  const st = current ? STATE[current.state] : null;
+  // a trades session is "open", not quoting: it places nothing until a post asks
+  const st = current ? (current.state === 'quoting' && current.config.kind === 'trades' ? { label: 'Open', variant: 'success' as const } : STATE[current.state]) : null;
 
   return (
     <div className="flex flex-col gap-[22px] pt-8">
@@ -214,6 +216,7 @@ export function Cabinet(): ReactNode {
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <Pill variant="muted">{current?.mode === 'live' ? 'Live' : 'Paper'}</Pill>
+            {current?.config.kind === 'trades' ? <Pill variant="muted">Trades by post</Pill> : null}
             {st ? (
               <Pill variant={st.variant}>
                 {current?.state === 'quoting' ? (
@@ -327,14 +330,23 @@ export function Cabinet(): ReactNode {
                   <Progress value={current.risk.loss_used_pct / 100} label="Daily loss limit used" />
                 </div>
                 <div className="mt-4">
-                  <div className="pd-kv">
-                    <Caption>Position cap per market</Caption>
-                    <span className="pd-mono text-[14px] text-text">{usdWhole(current.risk.max_position_usd)}</span>
-                  </div>
-                  <div className="pd-kv">
-                    <Caption>Order size</Caption>
-                    <span className="pd-mono text-[14px] text-text">{usdWhole(current.config.order_usd)}</span>
-                  </div>
+                  {current.config.kind === 'trades' ? (
+                    <div className="pd-kv">
+                      <Caption>Most open, all markets</Caption>
+                      <span className="pd-mono text-[14px] text-text">{usdWhole(current.config.margin_usd * current.config.leverage)}</span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="pd-kv">
+                        <Caption>Position cap per market</Caption>
+                        <span className="pd-mono text-[14px] text-text">{usdWhole(current.risk.max_position_usd)}</span>
+                      </div>
+                      <div className="pd-kv">
+                        <Caption>Order size</Caption>
+                        <span className="pd-mono text-[14px] text-text">{usdWhole(current.config.order_usd)}</span>
+                      </div>
+                    </>
+                  )}
                   <div className="pd-kv">
                     <Caption>Leverage</Caption>
                     <span className="pd-mono text-[14px] text-text">{current.config.leverage}x</span>

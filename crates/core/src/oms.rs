@@ -47,7 +47,10 @@ pub enum TxKind {
     Place,
     Cancel,
     CancelAll,
+    /// Reduce-only market order (exits).
     Taker,
+    /// Market order that may open a position (a trade the user asked for).
+    Market,
 }
 
 impl TxKind {
@@ -57,6 +60,7 @@ impl TxKind {
             Self::Cancel => "cancel",
             Self::CancelAll => "cancel_all",
             Self::Taker => "taker",
+            Self::Market => "market",
         }
     }
 }
@@ -224,6 +228,15 @@ impl OrderManager {
             return vec![];
         }
         let tx = Tx { kind: TxKind::Taker, market: Some(market.to_string()), send_ms: now, places: vec![], cancels: vec![], taker: Some((side, size)) };
+        vec![self.send(tx)]
+    }
+
+    /// A market order that may open a position; `side` +1 buys, -1 sells.
+    pub fn market(&mut self, now: i64, market: &str, side: i8, size: f64) -> Vec<Tx> {
+        if size <= 0.0 || !self.budget.take(now) {
+            return vec![];
+        }
+        let tx = Tx { kind: TxKind::Market, market: Some(market.to_string()), send_ms: now, places: vec![], cancels: vec![], taker: Some((side, size)) };
         vec![self.send(tx)]
     }
 

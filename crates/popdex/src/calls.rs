@@ -108,6 +108,25 @@ pub fn cancel_all(account: Address, symbol_id: u16) -> Call {
     Call { to: precompile::ORDER, data: data.into() }
 }
 
+/// A market order that may open a position (a trade the user asked for), with a slippage cap
+/// (e.g. "0.01" = 1%) and STP CancelMaker so it cancels our own resting quote instead of
+/// trading with it.
+pub fn market_order(account: Address, m: &MarketRef, client_id: B256, side_: i8, qty: f64, slippage: &str) -> Result<Call> {
+    let data = IOrder::placeOrderCall {
+        account,
+        clientOrderId: client_id,
+        symbolId: m.symbol_id,
+        orderParams: OrderParams::market(side_byte(side_)?).pack(Function::PlaceOrder)?.into(),
+        price: U256::ZERO,
+        qty: f64_to_u256(qty, m.qty_decimals)?,
+        slippage: dec_to_u256(slippage)?,
+        builder: Address::ZERO,
+        builderFeeRate: U256::ZERO,
+    }
+    .abi_encode();
+    Ok(Call { to: precompile::ORDER, data: data.into() })
+}
+
 /// Emergency exit: reduce-only market order with a slippage cap (e.g. "0.01" = 1%),
 /// STP CancelMaker so it cancels our own resting quote instead of trading with it.
 pub fn reduce_only_market(account: Address, m: &MarketRef, client_id: B256, side_: i8, qty: f64, slippage: &str) -> Result<Call> {

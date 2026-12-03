@@ -46,6 +46,8 @@ fn calldata_matches_viem() {
 
     let exit = calls::reduce_only_market(delegator, &eth, client_order_id("pm-1-exit").unwrap(), -1, 0.015, "0.01").unwrap();
     assert_eq!(exit.data, bytes(&c["reduce_only"]), "placeOrder reduce-only market");
+    let open = calls::market_order(delegator, &eth, client_order_id("pm-7-m1").unwrap(), 1, 0.032, "0.01").unwrap();
+    assert_eq!(open.data, bytes(&c["market_buy"]), "placeOrder market (opening)");
     assert_eq!(calls::update_leverage(delegator, 20000, 3).data, bytes(&c["update_leverage"]), "updateLeverage");
 
     let approve = calls::approve_agent(agent, delegator, "PINMAKER", 1_798_000_000_000, 1_795_500_000_000).unwrap();

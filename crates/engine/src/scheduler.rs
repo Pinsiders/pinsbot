@@ -74,7 +74,7 @@ pub struct Scheduler {
 
 pub fn class(kind: TxKind) -> usize {
     match kind {
-        TxKind::CancelAll | TxKind::Taker => 0,
+        TxKind::CancelAll | TxKind::Taker | TxKind::Market => 0,
         TxKind::Cancel => 1,
         TxKind::Place => 2,
     }
@@ -157,7 +157,7 @@ impl Scheduler {
                 match i.tx.kind {
                     TxKind::Place => gone.extend(i.tx.places.iter().map(|p| p.0)),
                     TxKind::Cancel | TxKind::CancelAll => {}
-                    TxKind::Taker => keep.push_back(i),
+                    TxKind::Taker | TxKind::Market => keep.push_back(i),
                 }
             }
             self.user(session).queue = keep;

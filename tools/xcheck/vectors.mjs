@@ -33,6 +33,7 @@ const op = (bytes) => '0x' + bytes.map((b) => b.toString(16).padStart(2, '0')).j
 const POST_ONLY_BUY = op([2, 0, 0, 4]);
 const POST_ONLY_SELL = op([2, 0, 1, 4]);
 const REDUCE_MKT_SELL = op([2, 1, 1, 1, 0, 0, 1, 0, 0, 2]);
+const MKT_BUY = op([2, 1, 0, 1, 0, 0, 0, 0, 0, 2]);
 
 const calldata = {
   batch_place: encodeFunctionData({ abi, functionName: 'batchPlaceOrders', args: [DELEGATOR, 2, 20000, [
@@ -42,6 +43,7 @@ const calldata = {
   batch_cancel: encodeFunctionData({ abi, functionName: 'batchCancelOrders', args: [DELEGATOR, 20000, [], [cloid('pm-1-1'), cloid('pm-1-2')]] }),
   cancel_all: encodeFunctionData({ abi, functionName: 'cancelAllOrders', args: [DELEGATOR, 0, { isSome: true, value: 2 }, { isSome: false, value: 0 }, { isSome: false, value: false }] }),
   reduce_only: encodeFunctionData({ abi, functionName: 'placeOrder', args: [DELEGATOR, cloid('pm-1-exit'), 20001, REDUCE_MKT_SELL, 0n, parseUnits('0.015', 18), parseUnits('0.01', 18), zeroAddress, 0n] }),
+  market_buy: encodeFunctionData({ abi, functionName: 'placeOrder', args: [DELEGATOR, cloid('pm-7-m1'), 20001, MKT_BUY, 0n, parseUnits('0.032', 18), parseUnits('0.01', 18), zeroAddress, 0n] }),
   update_leverage: encodeFunctionData({ abi, functionName: 'updateLeverage', args: [DELEGATOR, { newLeverage: 3, symbolId: 20000, tokenAddress: zeroAddress, category: 2 }] }),
   approve_agent: encodeFunctionData({ abi, functionName: 'approveAgent', args: [account.address, DELEGATOR, stringToHex('PINMAKER', { size: 32 }), 1798000000000n, 1795500000000n, false] }),
   revoke_agent: encodeFunctionData({ abi, functionName: 'revokeAgent', args: [account.address] }),

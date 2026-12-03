@@ -191,3 +191,51 @@ async fn rate_limit_keeps_the_bot_quiet() {
     let last = r.store.x_mentions_for(ALICE, 1).await.unwrap();
     assert_eq!((last[0].text.as_str(), last[0].outcome.as_str()), ("@pinmaker help", "rate_limited"));
 }
+
+#[tokio::test]
+async fn trades_by_post_within_the_caps() {
+    let mut r = rig(100).await;
+    r.book(61_000.0, 61_002.0).await;
+    r.store.x_issue_code("PM7K4Q", W, now_ms(), 900_000).await.unwrap();
+    assert!(text(r.post(ALICE, "@pinmaker link PM7K4Q").await).starts_with("Linked."));
+
+    // off by default; closing is always allowed
+    assert!(text(r.post(ALICE, "@pinmaker long btc 100").await).starts_with("Trades by post are off"));
+    assert!(text(r.post(ALICE, "@pinmaker close all").await).starts_with("No open trades"));
+
+    r.store.x_put_settings(W, &XSettings { trades_enabled: true, max_trade_usd: 200.0, leverage: 3, ..XSettings::default() }, now_ms()).await.unwrap();
+    assert!(text(r.post(ALICE, "@pinmaker long btc 500").await).contains("above your limit of $200 per trade"));
+    assert!(text(r.post(ALICE, "@pinmaker long btc 100 5x").await).starts_with("Your leverage limit is 3x"));
+    assert!(text(r.post(ALICE, "@pinmaker short btc 5").await).contains("smallest order on PopDEX is $10"));
+    assert!(r.engine.snapshot(W).await.unwrap().is_none(), "refused trades open nothing");
+
+    let sent = text(r.post(ALICE, "@pinmaker BTC Long 100 2x").await);
+    assert_eq!(sent, "Long BTC (paper): buying 0.0016 BTC (about $97.60) at market, 2x. Post close btc to exit, or status to see it.");
+    for _ in 0..40 {
+        if r.engine.snapshot(W).await.unwrap().is_some_and(|s| s.totals.fills == 1) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    r.book(61_000.0, 61_002.0).await;
+    let status = text(r.post(ALICE, "@pinmaker status").await);
+    assert!(status.starts_with("Trades (paper): long BTC 0.0016 (about $97."), "{status}");
+    assert!(text(r.post(ALICE, "@pinmaker vol btc 2k").await).starts_with("You have a trades session open"));
+    assert!(text(r.post(ALICE, "@pinmaker close eth").await).starts_with("No open ETH position"));
+
+    let closing = text(r.post(ALICE, "@pinmaker close all").await);
+    assert!(closing.starts_with("Closing all: selling 0.0016 BTC at market"), "{closing}");
+    for _ in 0..80 {
+        if r.engine.snapshot(W).await.unwrap().is_some_and(|s| s.state.is_final()) {
+            break;
+        }
+        r.book(61_000.0, 61_002.0).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let snap = r.engine.snapshot(W).await.unwrap().unwrap();
+    assert!(snap.state.is_final() && snap.flat_verified, "{}", snap.reason);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let report = r.post(ALICE, "@pinmaker report").await.expect("a report reply");
+    assert!(report.text.starts_with("Session report: Trades $"), "{}", report.text);
+    assert!(report.text.ends_with("Ended: you closed your trades."), "{}", report.text);
+}

@@ -30,6 +30,7 @@ fn plan(markets: &[&str], margin: f64) -> SessionConfig {
         mode: SessionMode::Paper,
         target_volume_usd: None,
         origin: Default::default(),
+        kind: Default::default(),
     }
 }
 

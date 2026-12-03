@@ -8,15 +8,15 @@
 use std::sync::Arc;
 
 use alloy_primitives::Address;
-use pinmaker_engine::types::{MIN_TARGET_USD, Origin};
+use pinmaker_engine::types::{MIN_TARGET_USD, Origin, SessionKind};
 use pinmaker_engine::{EngineConfig, EngineHandle, SessionConfig, SessionMode, estimate};
 use pinmaker_popdex::rpc::RpcClient;
 use pinmaker_store::{SessionRecord, Store, XMention};
 use serde_json::{Value, json};
 
 use crate::cards::{self, ReportCard, StatsCard};
-use crate::grammar::{Command, Market, ParseError, Range, parse};
-use crate::replies::{self, Started};
+use crate::grammar::{Command, Market, ParseError, Range, Side, parse};
+use crate::replies::{self, Started, TradeSent};
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
@@ -101,6 +101,8 @@ fn ended_words(reason: &str) -> String {
         "daily loss limit reached".into()
     } else if r.contains("user stop") || r.contains("from x") || r.contains("unlinked") {
         "you stopped it".into()
+    } else if r.contains("positions closed") {
+        "you closed your trades".into()
     } else if r.contains("restart") {
         "server restarted".into()
     } else if r.starts_with("risk") {
@@ -211,6 +213,15 @@ impl Executor {
                 },
             },
             Command::Status => match self.engine.snapshot(&wallet).await.ok().flatten().filter(|s| !s.state.is_final()) {
+                Some(s) if s.config.kind == SessionKind::Trades => {
+                    let open: Vec<(&str, f64, f64)> = s
+                        .markets
+                        .iter()
+                        .filter(|v| v.position.abs() > 1e-12)
+                        .map(|v| (Market::from_symbol(&v.market).map_or(market_of(&v.market), |x| x.name()), v.position, v.position_usd))
+                        .collect();
+                    done(Reply::text(replies::trades_status(&open, s.totals.pnl_usd, s.totals.fees_usd, s.mode == SessionMode::Paper)))
+                }
                 Some(s) => {
                     let running = cards::duration(s.updated_ms - s.started_ms);
                     let cost = s.totals.markout_cost_per_million_usd.filter(|_| s.totals.fills >= 10);
@@ -248,7 +259,24 @@ impl Executor {
                 };
                 done(Reply::text(replies::tickets(tickets, paper, pool, draw.as_deref(), self.cfg.usd_per_ticket)))
             }
-            Command::Trade { .. } | Command::Close { .. } => refused(replies::trades_soon()),
+            Command::Trade { market, side, usd, leverage, .. } => self.trade(&wallet, &settings, *market, *side, *usd, *leverage, now, &canon).await,
+            // closing is always allowed, even with trades turned off since
+            Command::Close { market, .. } => match self.engine.close(&wallet, market.map(Market::symbol)).await {
+                Ok(ack) => {
+                    let list: Vec<(&str, f64)> = ack.closing.iter().map(|(m, q)| (Market::from_symbol(m).map_or(market_of(m), |x| x.name()), *q)).collect();
+                    done(Reply::text(replies::closing(&list, ack.all)))
+                }
+                Err(pinmaker_engine::Error::NotFound(_)) => refused(replies::no_trades()),
+                Err(pinmaker_engine::Error::Conflict(_)) => refused(replies::volume_not_trades()),
+                Err(pinmaker_engine::Error::Invalid(msg)) if msg.contains("no position") => refused(replies::no_position(market.map_or("", Market::name))),
+                Err(pinmaker_engine::Error::Invalid(msg)) => refused(replies::trade_refused(&msg)),
+                Err(e) => Handled {
+                    command: Some(canon.clone()),
+                    outcome: "error",
+                    wallet: Some(wallet.clone()),
+                    reply: Some(Reply::text(replies::failed(&e.to_string()))),
+                },
+            },
         };
         if handled.outcome == "done" {
             self.audit(now, Some(&wallet), "x.command", json!({"command": canon, "tweet": m.tweet_id})).await;
@@ -290,6 +318,7 @@ impl Executor {
             mode: s.mode,
             target_volume_usd: Some(target),
             origin: Origin::X,
+            kind: SessionKind::Volume,
         };
         match self.engine.start(wallet, cfg.clone()).await {
             Ok(id) => {
@@ -308,9 +337,81 @@ impl Executor {
                 tracing::info!("x: session {id} started for {wallet} ({canon})");
                 Handled { command: Some(canon.to_string()), outcome: "done", wallet: Some(wallet.to_string()), reply: Some(Reply::text(text)) }
             }
-            Err(pinmaker_engine::Error::Conflict(_)) => refused(replies::already_running()),
+            Err(pinmaker_engine::Error::Conflict(_)) => {
+                let trades = self.engine.snapshot(wallet).await.ok().flatten().is_some_and(|s| s.config.kind == SessionKind::Trades && !s.state.is_final());
+                refused(if trades { replies::trades_running() } else { replies::already_running() })
+            }
             Err(pinmaker_engine::Error::Locked(_)) => refused(replies::live_locked()),
             Err(pinmaker_engine::Error::Invalid(msg)) => refused(replies::failed(&msg)),
+            Err(e) => Handled {
+                command: Some(canon.to_string()),
+                outcome: "error",
+                wallet: Some(wallet.to_string()),
+                reply: Some(Reply::text(replies::failed(&e.to_string()))),
+            },
+        }
+    }
+
+    /// A market order inside the caps set on the site. The first trade opens the wallet's
+    /// trades session (all four markets, quoting nothing, every risk check on).
+    #[allow(clippy::too_many_arguments)]
+    async fn trade(
+        &self,
+        wallet: &str,
+        s: &pinmaker_store::XSettings,
+        market: Market,
+        side: Side,
+        usd: u64,
+        leverage: Option<u8>,
+        now: i64,
+        canon: &str,
+    ) -> Handled {
+        let refused =
+            |text: String| Handled { command: Some(canon.to_string()), outcome: "refused", wallet: Some(wallet.to_string()), reply: Some(Reply::text(text)) };
+        if !s.trades_enabled {
+            return refused(replies::trades_off());
+        }
+        let usd = usd as f64;
+        if usd > s.max_trade_usd {
+            return refused(replies::over_cap("per trade", s.max_trade_usd));
+        }
+        let lev = leverage.unwrap_or(s.leverage);
+        if lev == 0 || lev > s.leverage {
+            return refused(replies::leverage_cap(s.leverage));
+        }
+        let today = now - now.rem_euclid(DAY_MS);
+        let done_today = self.store.fill_totals(wallet, today, Some(s.mode), None).await.map(|t| t.volume_usd).unwrap_or(0.0);
+        if done_today + usd > s.daily_cap_usd {
+            return refused(replies::over_cap("per day", s.daily_cap_usd));
+        }
+        let cfg = SessionConfig {
+            markets: Market::ALL.iter().map(|m| m.symbol().to_string()).collect(),
+            margin_usd: s.margin_usd,
+            leverage: s.leverage,
+            order_usd: s.order_usd,
+            daily_loss_limit_pct: s.loss_limit_pct,
+            mode: s.mode,
+            target_volume_usd: None,
+            origin: Origin::X,
+            kind: SessionKind::Trades,
+        };
+        let sign: i8 = if side == Side::Long { 1 } else { -1 };
+        match self.engine.trade(wallet, cfg, market.symbol(), sign, usd, lev).await {
+            Ok(ack) => {
+                tracing::info!("x: trade in session {} for {wallet} ({canon})", ack.session_id);
+                let text = replies::trade_sent(&TradeSent {
+                    market,
+                    long: sign > 0,
+                    qty: ack.info.qty,
+                    notional_usd: ack.info.notional,
+                    leverage: lev,
+                    paper: s.mode == SessionMode::Paper,
+                });
+                Handled { command: Some(canon.to_string()), outcome: "done", wallet: Some(wallet.to_string()), reply: Some(Reply::text(text)) }
+            }
+            Err(pinmaker_engine::Error::Conflict(_)) => refused(replies::volume_not_trades()),
+            Err(pinmaker_engine::Error::Locked(_)) => refused(replies::live_locked()),
+            Err(pinmaker_engine::Error::Invalid(msg)) => refused(replies::trade_refused(&msg)),
             Err(e) => Handled {
                 command: Some(canon.to_string()),
                 outcome: "error",
@@ -393,7 +494,11 @@ impl Executor {
         let st = last.stats.unwrap_or(Value::Null);
         let t = &st["totals"];
         let f = |k: &str| t[k].as_f64().unwrap_or(0.0);
-        let market = st["config"]["markets"][0].as_str().map_or("Session".to_string(), |s| market_of(s).to_string());
+        let market = if st["config"]["kind"].as_str() == Some("trades") {
+            "Trades".to_string()
+        } else {
+            st["config"]["markets"][0].as_str().map_or("Session".to_string(), |s| market_of(s).to_string())
+        };
         let card = ReportCard {
             handle: handle.to_string(),
             market,

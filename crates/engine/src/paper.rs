@@ -52,12 +52,14 @@ struct Resting {
     queue_ahead: f64,
 }
 
+/// What the venue is asked to do. `Taker` is a reduce-only exit; `Market` may open a position.
 #[derive(Debug, Clone)]
 enum Op {
     Place { oid: u64, market: String, side: i8, px: f64, sz: f64 },
     Cancel { oids: Vec<u64> },
     CancelAll,
     Taker { market: String, side: i8, size: f64 },
+    Market { market: String, side: i8, size: f64 },
 }
 
 impl Op {
@@ -65,7 +67,7 @@ impl Op {
         match self {
             Self::Place { .. } => 0,
             Self::Cancel { .. } | Self::CancelAll => 1,
-            Self::Taker { .. } => 2,
+            Self::Taker { .. } | Self::Market { .. } => 2,
         }
     }
 }
@@ -132,6 +134,11 @@ impl PaperVenue {
             TxKind::Taker => {
                 if let (Some(market), Some((side, size))) = (tx.market.clone(), tx.taker) {
                     self.push_op(at, Op::Taker { market, side, size });
+                }
+            }
+            TxKind::Market => {
+                if let (Some(market), Some((side, size))) = (tx.market.clone(), tx.taker) {
+                    self.push_op(at, Op::Market { market, side, size });
                 }
             }
         }
@@ -202,6 +209,14 @@ impl PaperVenue {
                     self.stats.cancelled += 1;
                     self.emit(t, VenueEvent::Cancelled { oid });
                 }
+            }
+            Op::Market { market, side, size } => {
+                let Some(b) = self.books.get(&market).copied() else { return };
+                let (touch, touch_sz) = if side > 0 { (b.ask, b.ask_sz) } else { (b.bid, b.bid_sz) };
+                let slip = if size > touch_sz { self.cfg.exit_slippage_bps / 1e4 } else { 0.0 };
+                let px = touch * (1.0 + f64::from(side) * slip);
+                self.stats.taker_fills += 1;
+                self.fill(t, None, &market, side, px, size, false);
             }
             Op::Taker { market, side, size } => {
                 // reduce-only: never more than the position, never opening the other way
@@ -370,6 +385,22 @@ mod tests {
         // a second exit with no position does nothing
         v.submit(500, &exit);
         assert!(v.poll(700).is_empty());
+    }
+
+    #[test]
+    fn market_orders_open_positions_at_the_touch() {
+        let mut v = venue();
+        v.on_market(&book(0, 100.0, 1.0, 101.0, 1.0));
+        let buy = Tx { kind: TxKind::Market, market: Some("BTC".into()), send_ms: 0, places: vec![], cancels: vec![], taker: Some((1, 0.5)) };
+        v.submit(0, &buy);
+        let ev = v.poll(200);
+        assert!(matches!(&ev[0], VenueEvent::Filled { oid: None, side: 1, px, qty, maker: false, .. } if *px == 101.0 && (*qty - 0.5).abs() < 1e-12), "{ev:?}");
+        // larger than the displayed size: one step of slippage
+        let sell = Tx { kind: TxKind::Market, market: Some("BTC".into()), send_ms: 300, places: vec![], cancels: vec![], taker: Some((-1, 2.0)) };
+        v.submit(300, &sell);
+        let ev = v.poll(500);
+        assert!(matches!(&ev[0], VenueEvent::Filled { px, .. } if (*px - 100.0 * (1.0 - 1e-4)).abs() < 1e-9), "{ev:?}");
+        assert_eq!(v.check().positions, vec![("BTC".into(), -1.5)], "a market order may flip the position");
     }
 
     #[test]

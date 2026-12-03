@@ -1,6 +1,7 @@
 // End-to-end test of Pinmaker on X against a running web app and an API started with
 // `pinmaker serve --x sim`: sign in, get a link code, "post" it (simulator), see the link,
-// post a volume command, watch the session in the cabinet, ask for stats (image), stop.
+// post a volume command, watch the session in the cabinet, ask for stats (image), stop; then
+// turn trades on in the cabinet, go long by post, see the trades session, and close all.
 //
 //   node scripts/e2e-x.mjs [http://localhost:3100] [--api http://127.0.0.1:8787] [--shots dir]
 import { mkdirSync } from 'node:fs';
@@ -55,6 +56,11 @@ try {
       await page.evaluate(() => fetch('/api/x/unlink', { method: 'POST' }));
       await page.reload({ waitUntil: 'networkidle' });
     }
+    // and may have turned trades on: start from the defaults' "off"
+    await page.evaluate(async () => {
+      const cur = await (await fetch('/api/x/settings')).json();
+      await fetch('/api/x/settings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...cur, trades_enabled: false, max_trade_usd: 100 }) });
+    });
   });
   let linkPost = '';
   await step('get a link code', async () => {
@@ -95,6 +101,34 @@ try {
     const r = await post('@pinmaker stop');
     if (!String(r.reply).startsWith('Stopping')) throw new Error(`stop: ${JSON.stringify(r)}`);
     await page.waitForFunction(() => /New session/.test(document.body.innerText), null, { timeout: 30000 });
+  });
+  await step('trades are off until turned on', async () => {
+    const r = await post('@pinmaker long btc 100');
+    if (!String(r.reply).startsWith('Trades by post are off')) throw new Error(`long: ${JSON.stringify(r)}`);
+  });
+  await step('turn trades on in the cabinet', async () => {
+    await page.getByRole('tablist', { name: 'Trades by post' }).getByRole('tab', { name: /^On/ }).click();
+    await page.getByText('Largest trade').waitFor();
+    await page.getByRole('button', { name: 'Save limits' }).click();
+    await page.getByText('Saved', { exact: true }).waitFor({ timeout: 15000 });
+    await page.getByText(/Trades by post are on: up to \$100 each/).waitFor();
+  });
+  await step('go long by post', async () => {
+    const r = await post('@pinmaker Long BTC 100 2x');
+    if (!/^Long BTC \(paper\): buying 0\.\d+ BTC \(about \$\d+\.\d\d\) at market, 2x\./.test(String(r.reply))) throw new Error(`long: ${JSON.stringify(r)}`);
+  });
+  await step('see the trades session in the cabinet', async () => {
+    await page.getByText('Trades by post', { exact: true }).first().waitFor({ timeout: 30000 });
+    await page.waitForFunction(() => /\b1 fill\b/.test(document.body.innerText), null, { timeout: 30000 });
+    const r = await post('@pinmaker status');
+    if (!String(r.reply).startsWith('Trades (paper): long BTC')) throw new Error(`status: ${JSON.stringify(r)}`);
+  });
+  await step('close all by post', async () => {
+    const r = await post('@pinmaker close all');
+    if (!String(r.reply).startsWith('Closing all: selling')) throw new Error(`close: ${JSON.stringify(r)}`);
+    await page.waitForFunction(() => /New session/.test(document.body.innerText), null, { timeout: 30000 });
+    const rep = await post('@pinmaker report');
+    if (!String(rep.reply).startsWith('Session report: Trades')) throw new Error(`report: ${JSON.stringify(rep)}`);
   });
   if (errors.length) throw new Error(`page errors:\n  ${errors.join('\n  ')}`);
   console.log('e2e x passed');

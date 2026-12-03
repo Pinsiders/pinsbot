@@ -26,8 +26,8 @@ use crate::live::{Broadcaster, LiveCtx, LiveJob, SendOutcome, check_account, map
 use crate::paper::{PaperConfig, PaperVenue};
 use crate::refs::RefEvent;
 use crate::scheduler::{Scheduler, SchedulerConfig, SchedulerStats};
-use crate::session::{Action, SessionCore, SessionSnapshot, VenueCheck};
-use crate::types::{SessionConfig, VenueEvent};
+use crate::session::{Action, SessionCore, SessionSnapshot, TradeInfo, VenueCheck};
+use crate::types::{SessionConfig, SessionKind, VenueEvent};
 use crate::{Error, Result};
 
 pub const TICK_MS: u64 = 50;
@@ -63,8 +63,31 @@ pub struct EngineInputs {
     pub refs: mpsc::Receiver<RefEvent>,
 }
 
+/// A trade the engine accepted (sized; the fill arrives from the venue).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TradeAck {
+    pub session_id: i64,
+    /// True when this trade opened the wallet's trades session.
+    pub new_session: bool,
+    pub info: TradeInfo,
+}
+
+/// What a close is doing. `all` means the trades session is stopping (cancel, close, verify).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CloseAck {
+    pub session_id: i64,
+    pub all: bool,
+    /// (market, signed base quantity being closed)
+    pub closing: Vec<(String, f64)>,
+}
+
+/// What the engine can be asked. `Trade` is a market order whose `cfg` opens the wallet's
+/// trades session when it has none; `Close` closes one market (reduce-only), or everything
+/// when `market` is None.
 pub enum Command {
     Start { wallet: String, cfg: SessionConfig, reply: oneshot::Sender<Result<i64>> },
+    Trade { wallet: String, cfg: SessionConfig, market: String, side: i8, usd: f64, leverage: u8, reply: oneshot::Sender<Result<TradeAck>> },
+    Close { wallet: String, market: Option<String>, reply: oneshot::Sender<Result<CloseAck>> },
     Stop { wallet: String, reason: String, flatten: bool, reply: oneshot::Sender<Result<i64>> },
     StopAll { reason: String, reply: oneshot::Sender<usize> },
     Snapshot { wallet: String, reply: oneshot::Sender<Option<SessionSnapshot>> },
@@ -119,6 +142,13 @@ impl EngineHandle {
     }
     pub async fn start(&self, wallet: &str, cfg: SessionConfig) -> Result<i64> {
         self.ask(|reply| Command::Start { wallet: wallet.to_string(), cfg, reply }).await?
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn trade(&self, wallet: &str, cfg: SessionConfig, market: &str, side: i8, usd: f64, leverage: u8) -> Result<TradeAck> {
+        self.ask(|reply| Command::Trade { wallet: wallet.to_string(), cfg, market: market.to_string(), side, usd, leverage, reply }).await?
+    }
+    pub async fn close(&self, wallet: &str, market: Option<&str>) -> Result<CloseAck> {
+        self.ask(|reply| Command::Close { wallet: wallet.to_string(), market: market.map(str::to_string), reply }).await?
     }
     pub async fn stop(&self, wallet: &str, reason: &str, flatten: bool) -> Result<i64> {
         self.ask(|reply| Command::Stop { wallet: wallet.to_string(), reason: reason.to_string(), flatten, reply }).await?
@@ -227,7 +257,12 @@ impl Engine {
                 f.last_ms = Some(*recv_ms);
                 (market.clone(), false)
             }
-            MarketEvent::Ticker { market, .. } => (market.clone(), false),
+            MarketEvent::Ticker { market, recv_ms, .. } => {
+                // sessions count tickers as signs of life too; keep the two in step
+                let f = self.feeds.entry(market.clone()).or_default();
+                f.last_ms = Some(f.last_ms.map_or(*recv_ms, |t| t.max(*recv_ms)));
+                (market.clone(), false)
+            }
             MarketEvent::Status { market, connected, detail } => {
                 tracing::info!("feed {market}: {} ({detail})", if *connected { "connected" } else { "disconnected" });
                 self.feeds.entry(market.clone()).or_default().connected = *connected;
@@ -354,6 +389,25 @@ impl Engine {
 
     // -- commands -------------------------------------------------------------------------
 
+    /// Feed state, reference state and the last book for each market, as a new session needs.
+    fn replay_into(&self, core: &mut SessionCore, markets: &[String]) {
+        for (k, r) in &self.refs {
+            core.on_ref_status(k, r.connected);
+        }
+        for m in markets {
+            if let Some(f) = self.feeds.get(m) {
+                core.on_market(&MarketEvent::Status { market: m.clone(), connected: f.connected, detail: String::new() });
+            }
+            if let Some(b) = self.last_book.get(m) {
+                core.on_market(b);
+            }
+            // the book may be older than the feed's latest message (a quiet top of book)
+            if let Some(t) = self.feeds.get(m).and_then(|f| f.last_ms) {
+                core.on_feed_heard(m, t);
+            }
+        }
+    }
+
     async fn start(&mut self, wallet: String, cfg: SessionConfig) -> Result<i64> {
         let now = now_ms();
         cfg.validate(&self.deps.config)?;
@@ -380,17 +434,7 @@ impl Engine {
         }
         let id = self.deps.store.create_session(&wallet, cfg.mode, &serde_json::to_value(&cfg).unwrap_or(Value::Null), now).await?;
         let mut core = SessionCore::new(id, &wallet, cfg.clone(), &self.deps.config, now);
-        for (k, r) in &self.refs {
-            core.on_ref_status(k, r.connected);
-        }
-        for m in &cfg.markets {
-            if let Some(f) = self.feeds.get(m) {
-                core.on_market(&MarketEvent::Status { market: m.clone(), connected: f.connected, detail: String::new() });
-            }
-            if let Some(b) = self.last_book.get(m) {
-                core.on_market(b);
-            }
-        }
+        self.replay_into(&mut core, &cfg.markets);
         match live_ctx {
             None => {
                 let mut v = PaperVenue::new(id, self.deps.paper);
@@ -416,6 +460,64 @@ impl Engine {
         Ok(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn trade(&mut self, wallet: String, cfg: SessionConfig, market: String, side: i8, usd: f64, leverage: u8) -> Result<TradeAck> {
+        let now = now_ms();
+        let (id, new_session) = match self.by_wallet.get(&wallet) {
+            Some(&id) => {
+                if self.sessions.get(&id).is_some_and(|s| s.cfg.kind != SessionKind::Trades) {
+                    return Err(Error::Conflict("a volume session is running".into()));
+                }
+                (id, false)
+            }
+            None => {
+                if cfg.kind != SessionKind::Trades {
+                    return Err(Error::Invalid("a trade needs a trades session".into()));
+                }
+                cfg.validate(&self.deps.config)?;
+                // check the trade on a throwaway core first, so a refused trade opens nothing
+                let mut probe = SessionCore::new(0, &wallet, cfg.clone(), &self.deps.config, now);
+                self.replay_into(&mut probe, &cfg.markets);
+                probe.trade(now, &market, side, usd, leverage).map_err(Error::Invalid)?;
+                (self.start(wallet.clone(), cfg).await?, true)
+            }
+        };
+        let Some(core) = self.sessions.get_mut(&id) else { return Err(Error::NotFound("no session".into())) };
+        match core.trade(now, &market, side, usd, leverage) {
+            Ok((acts, info)) => {
+                self.handle(id, acts, now);
+                Ok(TradeAck { session_id: id, new_session, info })
+            }
+            Err(e) => {
+                if new_session {
+                    // nothing was traded: end the empty session at once
+                    let acts = core.request_stop(now, "trade refused", false);
+                    self.handle(id, acts, now);
+                }
+                Err(Error::Invalid(e))
+            }
+        }
+    }
+
+    fn close(&mut self, wallet: &str, market: Option<String>, now: i64) -> Result<CloseAck> {
+        let id = *self.by_wallet.get(wallet).ok_or_else(|| Error::NotFound("no open trades".into()))?;
+        let core = self.sessions.get_mut(&id).ok_or_else(|| Error::NotFound("no open trades".into()))?;
+        if core.cfg.kind != SessionKind::Trades {
+            return Err(Error::Conflict("a volume session is running".into()));
+        }
+        let open = core.open_positions();
+        let all = market.as_ref().is_none_or(|m| open.iter().all(|(x, _)| x == m)) && (market.is_none() || !open.is_empty());
+        if all {
+            let acts = core.request_stop(now, "positions closed", true);
+            self.handle(id, acts, now);
+            return Ok(CloseAck { session_id: id, all: true, closing: open });
+        }
+        let m = market.expect("checked");
+        let (acts, q) = core.close_market(now, &m).map_err(Error::Invalid)?;
+        self.handle(id, acts, now);
+        Ok(CloseAck { session_id: id, all: false, closing: vec![(m, q)] })
+    }
+
     fn stop(&mut self, wallet: &str, reason: &str, flatten: bool, now: i64) -> Result<i64> {
         let id = *self.by_wallet.get(wallet).ok_or_else(|| Error::NotFound("no running session".into()))?;
         let acts = self.sessions.get_mut(&id).map(|s| s.request_stop(now, reason, flatten)).unwrap_or_default();
@@ -430,6 +532,13 @@ impl Engine {
             Command::Start { wallet, cfg, reply } => {
                 let r = self.start(wallet, cfg).await;
                 let _ = reply.send(r);
+            }
+            Command::Trade { wallet, cfg, market, side, usd, leverage, reply } => {
+                let r = self.trade(wallet, cfg, market, side, usd, leverage).await;
+                let _ = reply.send(r);
+            }
+            Command::Close { wallet, market, reply } => {
+                let _ = reply.send(self.close(&wallet, market, now));
             }
             Command::Stop { wallet, reason, flatten, reply } => {
                 let _ = reply.send(self.stop(&wallet, &reason, flatten, now));

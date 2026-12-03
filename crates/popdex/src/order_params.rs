@@ -93,6 +93,12 @@ impl OrderParams {
         Self { category: category::FUTURES, order_type: order_type::LIMIT, side: side_, time_in_force: tif::POST_ONLY, ..Default::default() }
     }
 
+    /// Futures market order that may open or add to a position, cancelling our own resting
+    /// orders it would hit.
+    pub fn market(side_: u8) -> Self {
+        Self { reduce_only: false, ..Self::reduce_only_market(side_) }
+    }
+
     /// Futures market order, reduce-only, cancelling our own resting orders it would hit.
     pub fn reduce_only_market(side_: u8) -> Self {
         Self {
@@ -172,5 +178,7 @@ mod tests {
         assert!(OrderParams::reduce_only_market(side::SELL).pack(Function::PlaceTpslOrder).is_err());
         assert_eq!(OrderParams::post_only(side::SELL).pack(Function::BatchPlaceOrders).unwrap()[..4], [2, 0, 1, 4]);
         assert_eq!(OrderParams::reduce_only_market(side::BUY).pack(Function::PlaceOrder).unwrap()[..10], [2, 1, 0, 1, 0, 0, 1, 0, 0, 2]);
+        // the opening market order differs from the exit only in the reduce-only byte
+        assert_eq!(OrderParams::market(side::SELL).pack(Function::PlaceOrder).unwrap()[..10], [2, 1, 1, 1, 0, 0, 0, 0, 0, 2]);
     }
 }

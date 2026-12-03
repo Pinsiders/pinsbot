@@ -23,7 +23,8 @@ decimals round up to the next dollar. The venue is optional (`popdex` is the def
 | `@bot tickets` | Text: Pop Tickets this epoch, pool, draw |
 | `@bot link PM7K4Q2X` | Text: linked |
 | `@bot help`, `mute`, `unmute`, `unlink` | Text |
-| `@bot long eth 100 3x`, `short`, `close eth`, `close all` | Phase C (parsed now; the reply says "coming soon") |
+| `@bot long eth 100 3x`, `@bot short btc 50` | Text: the market order sent, its size and leverage (only with trades turned on) |
+| `@bot close eth`, `@bot close all` | Text: what is being closed, reduce-only; `close all` ends the trades session flat and verified |
 
 Only results are images (Report and Stats); everything else is one short line. No reply ever
 holds a wallet address or a link.
@@ -37,11 +38,26 @@ holds a wallet address or a link.
 - **Limits** (cabinet, "On X"):
   - paper or live;
   - margin, leverage, loss limit and order size;
-  - the largest target per post, and a daily volume cap.
+  - the largest target per post, and a daily volume cap;
+  - trades by post on or off (off by default), and the largest trade.
   - Every post is checked against them.
 - **Sessions** started by post are ordinary engine sessions with `target_volume_usd` and
   `origin: x`. They stop themselves at the target: cancel everything, close what is open, and
   check that PopDEX shows the account flat.
+- **Trades by post** (`long`, `short`, `close`):
+  - The first trade opens the wallet's trades session: all four markets, quoting nothing,
+    every risk check on (loss limit, feed loss, mark/index, the kill switch).
+  - Each trade is a market order sized from the mid and floored to the lot. It must be at
+    least PopDEX's $10 minimum and at most the largest trade set on the site.
+  - Leverage defaults to the site setting, and a post may ask for less, never more.
+  - All open positions together stay within margin x leverage. The kill switch sits at 1.5x
+    that, to allow for price moves.
+  - A refused trade opens nothing.
+  - A wallet runs a volume session or a trades session, never both.
+  - `close` is always allowed, even with trades turned off since; `stop` works too.
+  - Closing the last open market, or `close all`, ends the session: cancel all, close,
+    verify flat. `report` then shows a "Trades" card.
+  - Live trades need the same gates and agents as live volume, plus the owner's go.
 - **Exactly once.** Each mention is claimed in the store before anything happens, so a crash or
   a restart never acts twice. The cursor (`since_id`) is stored too.
 - **Rules X sets:**

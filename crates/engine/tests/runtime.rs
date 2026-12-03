@@ -39,6 +39,7 @@ fn plan(mode: SessionMode) -> SessionConfig {
         mode,
         target_volume_usd: None,
         origin: Default::default(),
+        kind: Default::default(),
     }
 }
 
@@ -182,4 +183,89 @@ async fn live_sessions_need_the_gate_and_both_agents() {
     assert!(rec.0.lock().unwrap().len() >= 2, "sent {}", rec.0.lock().unwrap().len());
     let audit = store.audit_all().await.unwrap();
     assert!(audit.iter().any(|e| e.kind == "tx.sent"), "every live transaction is audited");
+}
+
+fn trades_plan() -> SessionConfig {
+    SessionConfig { kind: pinmaker_engine::types::SessionKind::Trades, origin: pinmaker_engine::types::Origin::X, ..plan(SessionMode::Paper) }
+}
+
+#[tokio::test]
+async fn paper_trades_open_and_close_without_quoting() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    store.upsert_user(W, now_ms()).await.unwrap();
+    let (h, market, _refs) = engine(store.clone(), None).await;
+    market.send(book(61_000.0, 61_002.0)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // a refused first trade opens no session at all
+    assert!(matches!(h.trade(W, trades_plan(), "BTCUSDT", 1, 5.0, 3).await, Err(Error::Invalid(m)) if m.contains("smallest order")));
+    assert!(h.snapshot(W).await.unwrap().is_none());
+    assert!(store.sessions(W, 10).await.unwrap().is_empty(), "nothing persisted for a refused trade");
+
+    let ack = h.trade(W, trades_plan(), "BTCUSDT", 1, 100.0, 3).await.unwrap();
+    assert!(ack.new_session);
+    assert!((ack.info.qty - 0.0016).abs() < 1e-12 && ack.info.notional <= 100.0, "{:?}", ack.info);
+    let snap = wait_for(&h, |s| s.totals.fills == 1).await;
+    assert_eq!(snap.markets[0].status, "manual");
+    assert!((snap.markets[0].position - 0.0016).abs() < 1e-12, "bought at the touch");
+    assert!(snap.markets[0].bid.is_none() && snap.markets[0].ask.is_none(), "a trades session never quotes");
+    market.send(book(61_000.0, 61_002.0)).await.unwrap();
+
+    // one session per wallet, either way round; exposure is capped at margin x leverage
+    assert!(matches!(h.start(W, plan(SessionMode::Paper)).await, Err(Error::Conflict(_))));
+    let again = h.trade(W, trades_plan(), "BTCUSDT", -1, 50.0, 3).await.unwrap();
+    assert!(!again.new_session && again.session_id == ack.session_id);
+    assert!(matches!(h.trade(W, trades_plan(), "BTCUSDT", 1, 4_000.0, 3).await, Err(Error::Invalid(m)) if m.contains("margin x leverage")));
+    assert!(matches!(h.trade(W, trades_plan(), "ETHUSDT", 1, 100.0, 3).await, Err(Error::Invalid(m)) if m.contains("not in the trades session")));
+    let snap = wait_for(&h, |s| s.totals.fills == 2).await;
+    assert!((snap.markets[0].position - 0.0008).abs() < 1e-12, "the short trade reduced the long");
+
+    // closing the only open market ends the session flat and verified
+    let close = h.close(W, Some("BTCUSDT")).await.unwrap();
+    assert!(close.all && close.closing.len() == 1);
+    let snap = wait_for(&h, |s| s.state.is_final()).await;
+    assert_eq!((snap.state, snap.reason.as_str()), (SessionState::Stopped, "positions closed"));
+    assert!(snap.flat_verified && snap.markets[0].position.abs() < 1e-12);
+    assert_eq!(snap.totals.fills, 3);
+    assert!(matches!(h.close(W, None).await, Err(Error::NotFound(_))));
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let audit = store.audit_all().await.unwrap();
+    assert_eq!(verify_audit_chain(&audit), Ok(audit.len()));
+    let kinds: Vec<&str> = audit.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds.iter().filter(|k| **k == "trade.open").count(), 2, "{kinds:?}");
+}
+
+#[tokio::test]
+async fn a_trade_is_refused_while_a_volume_session_runs() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    store.upsert_user(W, now_ms()).await.unwrap();
+    let (h, market, _refs) = engine(store.clone(), None).await;
+    market.send(book(61_000.0, 61_002.0)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.start(W, plan(SessionMode::Paper)).await.unwrap();
+    assert!(matches!(h.trade(W, trades_plan(), "BTCUSDT", 1, 100.0, 3).await, Err(Error::Conflict(_))));
+    assert!(matches!(h.close(W, None).await, Err(Error::Conflict(_))));
+    h.stop(W, "user stop", true).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_quiet_book_with_a_live_feed_still_takes_a_first_trade() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    store.upsert_user(W, now_ms()).await.unwrap();
+    let (h, market, _refs) = engine(store.clone(), None).await;
+    // the top of book last changed 5 s ago; the feed itself spoke just now
+    let mut old = book(61_000.0, 61_002.0);
+    if let MarketEvent::Book { recv_ms, .. } = &mut old {
+        *recv_ms -= 5_000;
+    }
+    market.send(old).await.unwrap();
+    market
+        .send(MarketEvent::Ticker { market: "BTCUSDT".into(), recv_ms: now_ms(), mark: Some(61_001.0), index: Some(61_001.0), funding_rate: None })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let ack = h.trade(W, trades_plan(), "BTCUSDT", 1, 100.0, 3).await.unwrap();
+    assert!(ack.new_session && ack.info.qty > 0.0);
+    h.close(W, None).await.unwrap();
 }

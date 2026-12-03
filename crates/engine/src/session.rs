@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::config::EngineConfig;
 use crate::stats::{Stats, Totals};
-use crate::types::{SessionConfig, SessionMode, VenueEvent};
+use crate::types::{SessionConfig, SessionKind, SessionMode, VenueEvent};
 
 pub const CANCEL_CONFIRM_MS: i64 = 5_000;
 /// A market with no feed message for this long stops quoting until data returns.
@@ -100,6 +100,16 @@ struct StopPlan {
     verify_attempts: u32,
 }
 
+/// What a market order was sized to (the fill price arrives later from the venue).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TradeInfo {
+    pub market: String,
+    pub side: i8,
+    pub qty: f64,
+    pub approx_px: f64,
+    pub notional: f64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MarketView {
     pub market: String,
@@ -163,6 +173,9 @@ pub struct SessionCore {
     ref_connected: HashMap<String, bool>,
     session_open: HashMap<String, Box<dyn Fn(i64) -> bool + Send + Sync>>,
     lots: HashMap<String, f64>,
+    min_notional: HashMap<String, f64>,
+    /// Leverage last set per market by a trade (live trades sessions only).
+    trade_leverage: HashMap<String, u8>,
     seen_exec: HashSet<String>,
     venue_positions: BTreeMap<String, f64>,
     flat_verified: bool,
@@ -196,6 +209,7 @@ impl SessionCore {
         });
         let stats = Stats::new(&cfg.markets, engine.fees.referral.cashback_rate(), engine.estimate.usd_per_ticket);
         let lots = cfg.markets.iter().map(|m| (m.clone(), engine.markets[m].lot)).collect();
+        let min_notional = cfg.markets.iter().map(|m| (m.clone(), engine.markets[m].min_notional)).collect();
         Self {
             id,
             wallet: wallet.to_string(),
@@ -217,6 +231,8 @@ impl SessionCore {
             ref_connected: HashMap::new(),
             session_open,
             lots,
+            min_notional,
+            trade_leverage: HashMap::new(),
             seen_exec: HashSet::new(),
             venue_positions: BTreeMap::new(),
             flat_verified: false,
@@ -237,6 +253,14 @@ impl SessionCore {
     }
 
     // -- inputs ---------------------------------------------------------------------------
+
+    /// The feed was heard from at `ms` (any message), for a session that starts mid-stream.
+    pub fn on_feed_heard(&mut self, market: &str, ms: i64) {
+        if self.lots.contains_key(market) {
+            let t = self.last_msg_ms.entry(market.to_string()).or_insert(ms);
+            *t = (*t).max(ms);
+        }
+    }
 
     pub fn on_market(&mut self, ev: &MarketEvent) {
         match ev {
@@ -375,6 +399,9 @@ impl SessionCore {
         if self.state != SessionState::Quoting {
             return "stopped";
         }
+        if self.cfg.kind == SessionKind::Trades {
+            return "manual";
+        }
         if !self.open_now(market, now_ms) {
             return "closed_session";
         }
@@ -420,7 +447,8 @@ impl SessionCore {
         }
         match self.state {
             SessionState::Starting => {
-                if self.mode == SessionMode::Live {
+                // a trades session sets leverage per trade, with the order
+                if self.mode == SessionMode::Live && self.cfg.kind == SessionKind::Volume {
                     for m in self.cfg.markets.clone() {
                         out.push(Action::SetLeverage { market: m, leverage: self.cfg.leverage });
                     }
@@ -480,7 +508,7 @@ impl SessionCore {
             out.extend(self.stopping(now_ms));
             return out;
         }
-        if !can_send {
+        if !can_send || self.cfg.kind == SessionKind::Trades {
             return vec![];
         }
         let mut out = Vec::new();
@@ -591,6 +619,82 @@ impl SessionCore {
         let mut out = self.set_state(SessionState::Stopping, &format!("{reason} (retry {attempts})"), now_ms);
         out.extend(self.stopping(now_ms));
         out
+    }
+
+    // -- trades the user asked for (trades sessions) ----------------------------------------
+
+    /// A market order for about `usd` of notional. Sized at the mid and rounded down to the
+    /// lot; refused below PopDEX's minimum notional or before the market has a price.
+    pub fn trade(&mut self, now_ms: i64, market: &str, side: i8, usd: f64, leverage: u8) -> Result<(Vec<Action>, TradeInfo), String> {
+        if self.cfg.kind != SessionKind::Trades {
+            return Err("this session quotes for volume; it does not take trades".into());
+        }
+        if !matches!(self.state, SessionState::Starting | SessionState::Quoting) {
+            return Err("the session is stopping".into());
+        }
+        let (Some(&lot), Some(&min)) = (self.lots.get(market), self.min_notional.get(market)) else {
+            return Err("this market is not in the trades session".into());
+        };
+        if !(side == 1 || side == -1) || !usd.is_finite() || usd <= 0.0 {
+            return Err("invalid trade".into());
+        }
+        if !self.open_now(market, now_ms) {
+            return Err("this market is closed right now".into());
+        }
+        if !self.feed_ok(market, now_ms) || self.reference_down(market) {
+            return Err("no live price for this market right now".into());
+        }
+        let mid = self.strat.mid(market).ok_or("no live price for this market right now")?;
+        let qty = ((usd / mid) / lot + 1e-9).floor() * lot;
+        let notional = qty * mid;
+        if qty <= 0.0 || notional < min {
+            return Err(format!("the smallest order on PopDEX is ${min:.0}"));
+        }
+        // total exposure across markets stays within margin x leverage (the kill switch sits
+        // at 1.5x that, for price moves)
+        let after = self.strat.position_usd(market) + f64::from(side) * notional;
+        let others: f64 = self.cfg.markets.iter().filter(|m| m.as_str() != market).map(|m| self.strat.position_usd(m).abs()).sum();
+        let cap = self.cfg.trade_exposure_usd();
+        if others + after.abs() > cap + 1e-6 {
+            return Err(format!("this would put more than ${cap:.0} in open positions (margin x leverage)"));
+        }
+        let mut out = Vec::new();
+        if self.mode == SessionMode::Live && self.trade_leverage.get(market) != Some(&leverage) {
+            out.push(Action::SetLeverage { market: market.to_string(), leverage });
+            self.trade_leverage.insert(market.to_string(), leverage);
+        }
+        let txs = self.oms.market(now_ms, market, side, qty);
+        if txs.is_empty() {
+            return Err("too many orders in the last minute; try again shortly".into());
+        }
+        out.extend(txs.into_iter().map(Action::Tx));
+        out.push(Action::Audit {
+            kind: "trade.open",
+            detail: json!({"session": self.id, "market": market, "side": side, "qty": qty, "approx_px": mid, "leverage": leverage}),
+        });
+        Ok((out, TradeInfo { market: market.to_string(), side, qty, approx_px: mid, notional }))
+    }
+
+    /// Reduce-only close of one market's position.
+    pub fn close_market(&mut self, now_ms: i64, market: &str) -> Result<(Vec<Action>, f64), String> {
+        let q = self.strat.position(market);
+        let lot = self.lots.get(market).copied().ok_or("this market is not in the trades session")?;
+        if q.abs() < lot / 2.0 {
+            return Err("no position in this market".into());
+        }
+        let side: i8 = if q > 0.0 { -1 } else { 1 };
+        let txs = self.oms.taker(now_ms, market, side, q.abs());
+        if txs.is_empty() {
+            return Err("too many orders in the last minute; try again shortly".into());
+        }
+        let mut out: Vec<Action> = txs.into_iter().map(Action::Tx).collect();
+        out.push(Action::Audit { kind: "trade.close", detail: json!({"session": self.id, "market": market, "qty": q.abs()}) });
+        Ok((out, q))
+    }
+
+    /// Markets with an open position (base quantity, signed).
+    pub fn open_positions(&self) -> Vec<(String, f64)> {
+        self.cfg.markets.iter().filter(|m| self.strat.position(m).abs() >= self.lots[*m] / 2.0).map(|m| (m.clone(), self.strat.position(m))).collect()
     }
 
     // -- views ----------------------------------------------------------------------------

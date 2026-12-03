@@ -16,6 +16,16 @@ pub enum Origin {
     X,
 }
 
+/// A volume session quotes maker orders; a trades session holds positions the user opened by
+/// post (market orders) and quotes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionKind {
+    #[default]
+    Volume,
+    Trades,
+}
+
 /// What the user sets in the wizard, or what a command on X asks for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionConfig {
@@ -33,6 +43,8 @@ pub struct SessionConfig {
     pub target_volume_usd: Option<f64>,
     #[serde(default)]
     pub origin: Origin,
+    #[serde(default)]
+    pub kind: SessionKind,
 }
 
 /// Smallest volume target: a few fills of the smallest order.
@@ -66,7 +78,12 @@ impl SessionConfig {
         if !(MIN_ORDER_USD..=MAX_ORDER_USD).contains(&self.order_usd) {
             return Err(Error::Invalid(format!("order size must be ${MIN_ORDER_USD:.0} to ${MAX_ORDER_USD:.0}")));
         }
-        if !(self.margin_usd.is_finite() && self.margin_usd >= 2.0 * self.order_usd * self.markets.len() as f64 / f64::from(self.leverage)) {
+        // a trades session quotes nothing; its exposure cap is margin x leverage
+        let quotes = match self.kind {
+            SessionKind::Volume => 2.0 * self.order_usd * self.markets.len() as f64,
+            SessionKind::Trades => MIN_ORDER_USD,
+        };
+        if !(self.margin_usd.is_finite() && self.margin_usd >= quotes / f64::from(self.leverage)) {
             return Err(Error::Invalid("margin is too small for two quotes per market at this leverage".into()));
         }
         if !(self.daily_loss_limit_pct > 0.0 && self.daily_loss_limit_pct <= MAX_LOSS_LIMIT_PCT) {
@@ -90,9 +107,18 @@ impl SessionConfig {
         per_market.clamp(4.0 * self.order_usd, 2_000.0_f64.max(4.0 * self.order_usd))
     }
 
-    /// Hard position cap per market (kill switch): 1.5 x the skew scale.
+    /// Hard position cap per market (kill switch): 1.5 x the skew scale, or for a trades
+    /// session 1.5 x the exposure cap.
     pub fn max_position_usd(&self) -> f64 {
-        self.qmax_usd() * 1.5
+        match self.kind {
+            SessionKind::Volume => self.qmax_usd() * 1.5,
+            SessionKind::Trades => self.trade_exposure_usd() * 1.5,
+        }
+    }
+
+    /// Most a trades session may hold in open positions, all markets together.
+    pub fn trade_exposure_usd(&self) -> f64 {
+        self.margin_usd * f64::from(self.leverage)
     }
 }
 
@@ -108,7 +134,8 @@ pub enum VenueEvent {
     Connected { connected: bool },
 }
 
-/// `pm-{session}-{oid}` for quotes, `pm-{session}-x{n}` for exits (PopDEX allows 32 chars).
+/// `pm-{session}-{oid}` for quotes, `pm-{session}-x{n}` for exits, `pm-{session}-m{n}` for
+/// trades the user asked for (PopDEX allows 32 chars).
 pub fn quote_cloid(session: i64, oid: u64) -> String {
     format!("pm-{session}-{oid}")
 }
@@ -122,7 +149,7 @@ pub fn parse_cloid(s: &str) -> Option<(i64, Option<u64>)> {
     let rest = s.strip_prefix("pm-")?;
     let (sid, tail) = rest.split_once('-')?;
     let sid = sid.parse().ok()?;
-    if let Some(n) = tail.strip_prefix('x') {
+    if let Some(n) = tail.strip_prefix('x').or_else(|| tail.strip_prefix('m')) {
         n.parse::<u64>().ok()?;
         return Some((sid, None));
     }
@@ -139,6 +166,7 @@ mod tests {
         assert!(s.len() <= 32, "{s}");
         assert_eq!(parse_cloid(&s), Some((9_999_999_999, Some(99_999_999_999_999_999))));
         assert_eq!(parse_cloid(&exit_cloid(7, 2)), Some((7, None)));
+        assert_eq!(parse_cloid("pm-7-m3"), Some((7, None)));
         assert_eq!(parse_cloid("vesper-1-2"), None);
         assert_eq!(parse_cloid("pm-1-abc"), None);
         assert!(pinmaker_popdex::calls::client_order_id(&s).is_ok());

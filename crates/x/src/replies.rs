@@ -31,7 +31,7 @@ fn hours(h: f64) -> String {
 }
 
 pub fn help() -> String {
-    "Post: vol btc 50k to make $50k of volume on BTC (any order: btc 50k vol works too). Also: status, stop, stats, report, tickets, mute, unlink. Link your wallet first on the Pinmaker site, link in bio.".into()
+    "Post: vol btc 50k to make $50k of volume on BTC (any order works). Also: status, stop, stats, report, tickets, mute, unlink, and if you turn trades on: long eth 100, short btc 50 3x, close all. Link your wallet first on the Pinmaker site, link in bio.".into()
 }
 
 pub fn not_linked() -> String {
@@ -154,8 +154,85 @@ pub fn live_locked() -> String {
     "Your settings ask for live sessions, which are not open yet. Switch to paper on the Pinmaker site to try it now.".into()
 }
 
-pub fn trades_soon() -> String {
-    "Trades by post (long, short, close) are coming soon. Volume sessions work now: vol btc 50k".into()
+/// Base quantity with no trailing zeros (0.0016, 0.032, 2).
+fn qty(q: f64) -> String {
+    let s = format!("{:.6}", q.abs());
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+pub fn trades_off() -> String {
+    "Trades by post are off for your account. Turn them on in your settings on the Pinmaker site, where you also set the largest trade.".into()
+}
+
+pub fn leverage_cap(max: u8) -> String {
+    format!("Your leverage limit is {max}x, set on the Pinmaker site. Ask for {max}x or less, or raise it there.")
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TradeSent {
+    pub market: Market,
+    pub long: bool,
+    pub qty: f64,
+    pub notional_usd: f64,
+    pub leverage: u8,
+    pub paper: bool,
+}
+
+pub fn trade_sent(t: &TradeSent) -> String {
+    let mode = if t.paper { " (paper)" } else { "" };
+    let (side, verb) = if t.long { ("Long", "buying") } else { ("Short", "selling") };
+    let m = t.market.name();
+    format!(
+        "{side} {m}{mode}: {verb} {} {m} (about {}) at market, {}x. Post close {} to exit, or status to see it.",
+        qty(t.qty),
+        usd(t.notional_usd),
+        t.leverage,
+        m.to_lowercase()
+    )
+}
+
+pub fn trade_refused(reason: &str) -> String {
+    let r: String = reason.chars().take(150).collect();
+    format!("Trade not sent: {r}. Nothing was changed.")
+}
+
+/// `closing` holds (market name, signed base quantity).
+pub fn closing(closing: &[(&str, f64)], all: bool) -> String {
+    let what: Vec<String> = closing.iter().map(|(m, q)| format!("{} {} {m}", if *q > 0.0 { "selling" } else { "buying back" }, qty(*q))).collect();
+    match (all, what.is_empty()) {
+        (true, true) => "No open positions. Your trades session is ending; post report in a minute for the result.".into(),
+        (true, false) => {
+            format!("Closing all: {} at market, reduce-only, then checking you are flat. Post report in a minute for the result.", what.join(", "))
+        }
+        (false, _) => format!("Closing: {} at market, reduce-only. Post status to see what is still open.", what.join(", ")),
+    }
+}
+
+pub fn no_trades() -> String {
+    "No open trades. Open one with: long eth 100".into()
+}
+
+pub fn no_position(market: &str) -> String {
+    format!("No open {market} position. Post status to see what is open.")
+}
+
+pub fn volume_not_trades() -> String {
+    "A volume session is running, so trades by post wait until it ends. Post stop to end it first.".into()
+}
+
+pub fn trades_running() -> String {
+    "You have a trades session open. Post close all to end it first, then start volume.".into()
+}
+
+/// `open` holds (market name, signed base quantity, position in USD).
+pub fn trades_status(open: &[(&str, f64, f64)], pnl_usd: f64, fees_usd: f64, paper: bool) -> String {
+    let mode = if paper { " (paper)" } else { "" };
+    if open.is_empty() {
+        return format!("Trades{mode}: nothing open. P&L {}, fees {}. Post close all to end the session.", usd(pnl_usd), usd(fees_usd));
+    }
+    let list: Vec<String> =
+        open.iter().map(|(m, q, u)| format!("{} {m} {} (about {})", if *q > 0.0 { "long" } else { "short" }, qty(*q), usd(u.abs()))).collect();
+    format!("Trades{mode}: {}. P&L {}, fees {}. Post close all to exit.", list.join(", "), usd(pnl_usd), usd(fees_usd))
 }
 
 pub fn failed(reason: &str) -> String {
@@ -197,7 +274,23 @@ mod tests {
             over_cap("per command", 10_000_000.0),
             below_min(100.0),
             live_locked(),
-            trades_soon(),
+            trades_off(),
+            leverage_cap(10),
+            trade_sent(&TradeSent { market: Market::Us100, long: false, qty: 123.456789, notional_usd: 99_999.0, leverage: 10, paper: true }),
+            trade_refused(&"x".repeat(500)),
+            closing(&[("US500", 12.3456), ("US100", -99.123), ("BTC", 0.0016), ("ETH", -1.234567)], true),
+            closing(&[], true),
+            closing(&[("US500", 12.3456)], false),
+            no_trades(),
+            no_position("US500"),
+            volume_not_trades(),
+            trades_running(),
+            trades_status(
+                &[("US500", 12.3456, 99_999.0), ("US100", -99.123, -99_999.0), ("BTC", 0.0016, 99_999.0), ("ETH", -1.234567, -99_999.0)],
+                -99_999.0,
+                9_999.0,
+                true,
+            ),
             failed(&"x".repeat(500)),
         ]
     }
@@ -206,11 +299,24 @@ mod tests {
     fn every_reply_fits_a_post_and_carries_no_address_or_link() {
         for r in all_samples() {
             assert!(r.chars().count() <= MAX_LEN, "{} chars: {r}", r.chars().count());
-            assert!(!r.contains("0x"), "{r}");
+            // no hex address (a leverage like 10x is fine)
+            assert!(!r.as_bytes().windows(3).any(|w| w[0] == b'0' && w[1] == b'x' && w[2].is_ascii_hexdigit()), "{r}");
             assert!(!r.contains("http"), "{r}");
             assert!(!r.chars().any(|c| c == '\u{2013}' || c == '\u{2014}'), "{r}");
             assert!(!r.contains('!'), "no exclamation marks: {r}");
         }
+    }
+
+    #[test]
+    fn trade_lines_read_well() {
+        let t = TradeSent { market: Market::Eth, long: true, qty: 0.032, notional_usd: 99.84, leverage: 3, paper: true };
+        assert_eq!(trade_sent(&t), "Long ETH (paper): buying 0.032 ETH (about $99.84) at market, 3x. Post close eth to exit, or status to see it.");
+        assert_eq!(closing(&[("BTC", -0.0016)], false), "Closing: buying back 0.0016 BTC at market, reduce-only. Post status to see what is still open.");
+        assert_eq!(
+            trades_status(&[("BTC", 0.0016, 97.6)], -0.12, 0.05, false),
+            "Trades: long BTC 0.0016 (about $97.60). P&L -$0.12, fees $0.05. Post close all to exit."
+        );
+        assert_eq!(qty(2.0), "2");
     }
 
     #[test]

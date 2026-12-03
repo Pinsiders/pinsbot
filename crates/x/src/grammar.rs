@@ -49,6 +49,12 @@ pub enum Market {
 }
 
 impl Market {
+    pub const ALL: [Market; 4] = [Market::Btc, Market::Eth, Market::Us500, Market::Us100];
+
+    /// From a PopDEX symbol (BTCUSDT, TECH100USDT).
+    pub fn from_symbol(symbol: &str) -> Option<Market> {
+        Self::ALL.into_iter().find(|m| m.symbol() == symbol)
+    }
     /// PopDEX symbol.
     pub fn symbol(self) -> &'static str {
         match self {

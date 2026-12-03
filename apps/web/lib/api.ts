@@ -162,13 +162,18 @@ export interface SessionConfig {
   order_usd: number;
   daily_loss_limit_pct: number;
   mode: Mode;
+  /** Volume sessions started by post stop themselves here. */
+  target_volume_usd?: number | null;
+  origin?: 'web' | 'x';
+  /** `trades`: long, short and close by post; quotes nothing. */
+  kind?: 'volume' | 'trades';
 }
 
 export type SessionState = 'starting' | 'quoting' | 'stopping' | 'flattening' | 'verifying' | 'stopped' | 'needs_attention';
 
 export interface MarketView {
   market: string;
-  status: 'quoting' | 'closed_session' | 'reference_down' | 'feed_down' | 'waiting_for_book' | 'stopped';
+  status: 'quoting' | 'manual' | 'closed_session' | 'reference_down' | 'feed_down' | 'waiting_for_book' | 'stopped';
   mid: number | null;
   position: number;
   position_usd: number;

@@ -158,9 +158,16 @@ export function XPanel(): ReactNode {
     }
   }, []);
 
+  // stable, or the link widget's effect would fire on every render and reload over edits;
+  // a new link updates our status, and the effect below then loads the settings
+  const onLinked = useCallback(() => void refresh(), [refresh]);
+
+  // keyed on the handle, not the status object: the link status is polled, and reloading
+  // the settings on every poll would wipe edits not saved yet
+  const linkedHandle = linked?.handle ?? null;
   useEffect(() => {
-    if (linked) void load();
-  }, [linked, load]);
+    if (linkedHandle) void load();
+  }, [linkedHandle, load]);
 
   if (off) return null;
 
@@ -177,7 +184,7 @@ export function XPanel(): ReactNode {
 
   return (
     <div className="flex flex-col gap-5">
-      <XLink onLinked={() => void load()} />
+      <XLink onLinked={onLinked} />
       {linked && settings ? (
         <>
           <div>
@@ -194,6 +201,20 @@ export function XPanel(): ReactNode {
               />
             </div>
           </div>
+          <div>
+            <Caption>Trades by post (long, short, close)</Caption>
+            <div className="mt-2 max-w-[420px]">
+              <Segmented
+                label="Trades by post"
+                active={settings.trades_enabled ? 'on' : 'off'}
+                onChange={(id) => setSettings({ ...settings, trades_enabled: id === 'on' })}
+                options={[
+                  { id: 'off', label: 'Off', value: 'Volume only' },
+                  { id: 'on', label: 'On', value: 'Market orders' },
+                ]}
+              />
+            </div>
+          </div>
           <div className="grid gap-4 sm:grid-cols-3">
             <NumberField label="Largest target per post" value={settings.max_target_usd} onChange={(n) => setSettings({ ...settings, max_target_usd: n })} suffix="USD" />
             <NumberField label="Daily volume cap" value={settings.daily_cap_usd} onChange={(n) => setSettings({ ...settings, daily_cap_usd: n })} suffix="USD" />
@@ -201,6 +222,9 @@ export function XPanel(): ReactNode {
             <NumberField label="Order size" value={settings.order_usd} onChange={(n) => setSettings({ ...settings, order_usd: n })} suffix="USD" />
             <NumberField label="Leverage" value={settings.leverage} onChange={(n) => setSettings({ ...settings, leverage: Math.round(n) })} suffix="x" />
             <NumberField label="Daily loss limit" value={settings.loss_limit_pct} onChange={(n) => setSettings({ ...settings, loss_limit_pct: n })} suffix="%" />
+            {settings.trades_enabled ? (
+              <NumberField label="Largest trade" value={settings.max_trade_usd} onChange={(n) => setSettings({ ...settings, max_trade_usd: n })} suffix="USD" />
+            ) : null}
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <Button onClick={() => void save(settings)}>Save limits</Button>
@@ -222,6 +246,9 @@ export function XPanel(): ReactNode {
           <p className="pd-body text-[13px]">
             A post can ask for at most {usdWhole(settings.max_target_usd)} and all posts together {usdWhole(settings.daily_cap_usd)} a day. Sessions use{' '}
             {usdWhole(settings.margin_usd)} margin at {settings.leverage}x and stop if they lose {settings.loss_limit_pct}% of it.
+            {settings.trades_enabled
+              ? ` Trades by post are on: up to ${usdWhole(settings.max_trade_usd)} each, at most ${settings.leverage}x, and ${usdWhole(settings.margin_usd * settings.leverage)} open in all. Close all ends them.`
+              : ' Trades by post are off.'}
           </p>
 
           <div>

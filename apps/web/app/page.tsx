@@ -22,6 +22,8 @@ const COMMANDS: [string, string, string | null][] = [
   ['status', 'The running session, in one line', null],
   ['stop', 'Cancel every order, close, and confirm flat', null],
   ['tickets', 'Your Pop Tickets this epoch', null],
+  ['long eth 100', 'A market order within your trade limit, once you turn trades on', 'short btc 50 3x'],
+  ['close all', 'Close your trades at market and confirm flat', 'close eth'],
   ['help', 'The commands, in a reply', 'mute, unmute, unlink'],
 ];
 

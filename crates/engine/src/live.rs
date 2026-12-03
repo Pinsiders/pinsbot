@@ -46,11 +46,12 @@ pub struct LiveCtx {
     pub gas: GasParams,
     nonce: NonceClock,
     exits: u64,
+    trades: u64,
 }
 
 impl LiveCtx {
     pub fn new(session: i64, signer: AgentSigner, markets: HashMap<String, MarketRef>, gas: GasParams) -> Self {
-        Self { session, signer, markets, gas, nonce: NonceClock::default(), exits: 0 }
+        Self { session, signer, markets, gas, nonce: NonceClock::default(), exits: 0, trades: 0 }
     }
 
     fn market(&self, m: &Option<String>) -> Result<(String, MarketRef), String> {
@@ -85,6 +86,13 @@ impl LiveCtx {
                 self.exits += 1;
                 let id = client_order_id(&exit_cloid(self.session, self.exits)).map_err(e)?;
                 calls::reduce_only_market(account, &r, id, side, size, EXIT_SLIPPAGE).map_err(e)
+            }
+            TxKind::Market => {
+                let (_, r) = self.market(&tx.market)?;
+                let (side, size) = tx.taker.ok_or("trade without size")?;
+                self.trades += 1;
+                let id = client_order_id(&format!("pm-{}-m{}", self.session, self.trades)).map_err(e)?;
+                calls::market_order(account, &r, id, side, size, EXIT_SLIPPAGE).map_err(e)
             }
         }
     }

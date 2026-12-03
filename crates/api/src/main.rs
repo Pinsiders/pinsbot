@@ -329,6 +329,7 @@ async fn paper(a: PaperArgs) -> Result<(), String> {
         mode: SessionMode::Paper,
         target_volume_usd: None,
         origin: Default::default(),
+        kind: Default::default(),
     };
     println!("waiting for books ...");
     for _ in 0..100 {
