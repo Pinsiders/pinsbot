@@ -4,8 +4,37 @@
     {
       "name": "web",
       "runtimeExecutable": "pnpm",
-      "runtimeArgs": ["--dir", "apps/web", "dev"],
+      "runtimeArgs": [
+        "--dir",
+        "apps/web",
+        "dev"
+      ],
       "port": 3100
+    },
+    {
+      "name": "stageshow",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        ".claude/skills/stageshow/node_modules/vite/bin/vite.js",
+        ".claude/skills/stageshow/playground",
+        "--config",
+        ".claude/skills/stageshow/playground/vite.config.ts",
+        "--port",
+        "5174",
+        "--strictPort"
+      ],
+      "port": 5174
+    },
+    {
+      "name": "api",
+      "runtimeExecutable": "target/debug/pinmaker",
+      "runtimeArgs": [
+        "serve",
+        "--network",
+        "mainnet"
+      ],
+      "port": 8787,
+      "url": "http://127.0.0.1:8787"
     }
   ]
 }

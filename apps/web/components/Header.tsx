@@ -2,6 +2,9 @@ import Link from 'next/link';
 import type { ReactNode } from 'react';
 
 import { PRODUCT_LABEL, SECTION_LABEL } from '@/lib/brand';
+import { feeTerms } from '@/lib/server/api';
+
+import { NavLinks } from './client/NavLinks';
 
 import { Pill } from './ui';
 
@@ -24,10 +27,13 @@ const NAV = [
   { href: '/', label: 'Overview' },
   { href: '/fees', label: 'Fees' },
   { href: '/safety', label: 'Safety' },
+  { href: '/start', label: 'Start' },
   { href: '/app', label: 'Cabinet' },
 ] as const;
 
-export function Header(): ReactNode {
+/** The network the API runs on, so nobody mistakes a testnet preview for the real thing. */
+export async function Header(): Promise<ReactNode> {
+  const { network, liveOpen } = await feeTerms();
   return (
     <header className="pd-header flex-wrap gap-4">
       <div className="pd-brand-row">
@@ -38,14 +44,14 @@ export function Header(): ReactNode {
         </Link>
       </div>
       <nav className="pd-nav" aria-label="Sections">
-        {NAV.map((n) => (
-          <Link key={n.href} href={n.href}>
-            {n.label}
-          </Link>
-        ))}
+        <NavLinks items={NAV} />
       </nav>
       <div className="pd-counter">
-        <Pill variant="muted">Testnet preview</Pill>
+        {network === 'mainnet' && liveOpen ? (
+          <Pill variant="success">Mainnet</Pill>
+        ) : (
+          <Pill variant="muted">{liveOpen && network === 'testnet' ? 'Testnet' : 'Paper preview'}</Pill>
+        )}
       </div>
     </header>
   );

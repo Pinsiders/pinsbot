@@ -10,8 +10,9 @@ orders on a user's own PopDEX account through a trade-only agent key.
 - **Limits the user sets.** Daily loss limit, kill switch, closed-session pause, and a signer
   that can only trade.
 
-**Status:** milestone 4 (engine, API and store). Paper sessions run on live PopDEX data;
-live sessions are built and tested against a recording broadcaster but have never sent a
+**Status:** milestone 5 (web app: landing, fees, safety, onboarding wizard, cabinet) on the
+milestone 4 engine, API and store. Paper sessions run end to end on live PopDEX data; live
+sessions are built and tested against a recording broadcaster but have never sent a
 transaction. Nothing is sent without the owner's explicit go: live sessions need both
 `pinmaker serve --live` and `PINMAKER_ALLOW_SEND=<network>`.
 
@@ -19,7 +20,7 @@ transaction. Nothing is sent without the owner's explicit go: live sessions need
 
 | Path | Contents |
 |---|---|
-| `apps/web` | Next.js 16 interface on the vendored Pinsider design pack (see `docs/DESIGN.md`) |
+| `apps/web` | Next.js 16 on the vendored Pinsider design pack (`docs/DESIGN.md`): landing with the Stageshow hero, fees, safety, the `/start` wizard (wallet sign-in, PINSIDER referral, agent approval, plan with live estimate) and the `/app` cabinet. The browser talks only to `/api` on its own origin (proxied to the Rust API) and to PopDEX's RPC for the wallet's own setup transactions |
 | `crates/core` | Pure strategy, ported from popdex-maker; 141,084 parity checks against the Python reference; about 2 µs per decision |
 | `crates/popdex` | PopDEX REST (weight budget), JSON-RPC, MegaPop reads, market and account WebSocket feeds, calldata and agent signing with an allowlist, EIP-712 `0x7f` encoding. See `docs/ENGINE.md` |
 | `crates/engine` | Sessions on shared feeds, fair transaction scheduler, paper venue (queue model), live sender, kill switch with a verified-flat stop, safety watchdog, cost analytics, estimates |
@@ -44,13 +45,14 @@ POPDEX_MAKER=~/Desktop/popdex-maker ~/Desktop/popdex-maker/.venv/bin/python tool
 
 ```bash
 pnpm install
-pnpm dev:web          # http://localhost:3100
+pnpm dev:web          # http://localhost:3100 (proxies /api to PINMAKER_API_URL, default :8787)
 pnpm tv:smoke         # one SPX and NDX quote from TradingView
 cargo test --workspace
 cargo run --release -p pinmaker-core --example bench   # decision latency
 cargo run -p pinmaker-popdex --example probe           # read-only live check, signs nothing
 cargo run -p pinmaker-api --bin pinmaker -- paper --network mainnet --minutes 10   # paper run on live data
 cargo run -p pinmaker-api --bin pinmaker -- serve --network testnet                # API on :8787
+pnpm --filter @pinmaker/web exec node scripts/e2e-paper.mjs                        # sign in, paper session, stop (needs both running)
 pnpm --filter @pinmaker/xcheck vectors                 # regenerate viem cross-check vectors
 ```
 

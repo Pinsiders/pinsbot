@@ -9,6 +9,7 @@ import { PRODUCT_LABEL } from '@/lib/brand';
 // The pack first, then the vendored site layer (which overrides the pack's font variables).
 import './styles/popdex-ui.css';
 import './globals.css';
+import './pinmaker.css';
 
 const manrope = Manrope({
   subsets: ['latin', 'latin-ext'],
