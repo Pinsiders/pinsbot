@@ -1,0 +1,11 @@
+{
+  "name": "pinmaker",
+  "private": true,
+  "packageManager": "pnpm@10.23.0",
+  "scripts": {
+    "dev:web": "pnpm --filter @pinmaker/web dev",
+    "build:web": "pnpm --filter @pinmaker/web build",
+    "tv:smoke": "pnpm --filter @pinmaker/tv-feed smoke",
+    "check": "cargo test --workspace && pnpm -r typecheck"
+  }
+}

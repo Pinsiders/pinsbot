@@ -1,0 +1,12 @@
+# Default per-user limits. Users can tighten these, never loosen past the caps.
+
+[defaults]
+leverage = 3
+max_leverage = 10
+order_usd = 25.0              # per quote, like Vesper's cap
+daily_loss_limit_pct = 5.0    # of the session's margin
+max_feed_silence_ms = 10000
+max_mark_index_bps = 50.0
+
+[agents]
+expiry_days = 30              # trading and safety agents must be renewed

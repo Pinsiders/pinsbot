@@ -1,0 +1,17 @@
+# Pinmaker fee terms. Launch policy: Pinmaker takes nothing.
+#
+# PopDEX VIP 0 maker fee is 1.0 bps ($100 per $1M). MegaPop takes 40% of net fees;
+# the PINSIDER referral share is 50% of the remaining 60%, i.e. 30% of the fee.
+# Passing all of it back means users pay $70 per $1M in maker fees.
+
+[platform]
+# Builder fee added to each fill, in bps. 0 = no Pinmaker fee. Non-zero requires the
+# user to authorize Pinmaker as a PopDEX builder with at least this cap.
+builder_fee_bps = 0.0
+
+[referral]
+code = "PINSIDER"
+# Share of the fee that reaches the referrer after MegaPop's cut (0.5 * 0.6).
+effective_rebate_rate = 0.30
+# Fraction of that rebate passed back to the user (configured on PopDEX's referral page).
+share_back = 1.0

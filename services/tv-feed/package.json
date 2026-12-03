@@ -1,0 +1,15 @@
+{
+  "name": "@pinmaker/tv-feed",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Reference prices from TradingView for markets PopDEX cannot price itself (US500, US100). Unofficial API: best effort only.",
+  "scripts": {
+    "start": "node src/index.mjs",
+    "smoke": "node src/smoke.mjs"
+  },
+  "dependencies": {
+    "@mathieuc/tradingview": "^4.1.2",
+    "ws": "^8.18.3"
+  }
+}

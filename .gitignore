@@ -1,0 +1,21 @@
+# Rust
+target/
+
+# Node
+node_modules/
+.next/
+dist/
+*.tsbuildinfo
+
+# Secrets: only from env vars, never committed
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Runtime output
+data/
+logs/
+*.log
+.DS_Store

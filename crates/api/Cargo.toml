@@ -1,0 +1,15 @@
+[package]
+name = "pinmaker-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "pinmaker"
+path = "src/main.rs"
+
+[dependencies]
