@@ -8,6 +8,25 @@ edition = "2024"
 license = "UNLICENSED"
 publish = false
 
+[workspace.dependencies]
+alloy-primitives = { version = "1.7", features = ["serde"] }
+alloy-sol-types = { version = "1.7", features = ["json", "eip712-serde"] }
+alloy-signer = "2.6"
+alloy-signer-local = "2.6"
+alloy-consensus = "2.6"
+alloy-eips = "2.6"
+alloy-rlp = { version = "0.3", features = ["derive"] }
+reqwest = { version = "0.13", features = ["json", "query"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "2"
+tracing = "0.1"
+rand = "0.9"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

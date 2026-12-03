@@ -9,8 +9,9 @@ orders on a user's own PopDEX account through a trade-only agent key.
 - **Limits the user sets.** Daily loss limit, kill switch, closed-session pause, and a signer
   that can only trade.
 
-**Status:** milestone 2 (strategy core in Rust, proven identical to the backtested Python
-strategy). No transaction is signed and no order is placed without the owner's explicit go.
+**Status:** milestone 3 (PopDEX client: reads, feeds, and transaction building that matches
+viem byte for byte). No transaction is sent without the owner's explicit go: sending is
+locked unless `PINMAKER_ALLOW_SEND` names the network.
 
 ## Layout
 
@@ -18,13 +19,14 @@ strategy). No transaction is signed and no order is placed without the owner's e
 |---|---|
 | `apps/web` | Next.js 16 interface on the vendored Pinsider design pack (see `docs/DESIGN.md`) |
 | `crates/core` | Pure strategy, ported from popdex-maker; 141,084 parity checks against the Python reference; about 2 µs per decision |
-| `crates/popdex` | PopDEX REST, WebSocket and transaction client (milestone 3) |
+| `crates/popdex` | PopDEX REST (weight budget), JSON-RPC, MegaPop reads, market and account WebSocket feeds, calldata and agent signing with an allowlist, EIP-712 `0x7f` encoding. See `docs/ENGINE.md` |
 | `crates/engine` | User sessions, transaction scheduler, kill switch (milestone 4) |
 | `crates/api` | axum API for the web app (milestone 4) |
 | `crates/store` | Postgres persistence and the audit log (milestone 4) |
 | `services/tv-feed` | TradingView reference prices for US500/US100 (unofficial API, best effort) |
 | `config` | Fee terms, market specs and sessions, risk defaults |
-| `docs` | Design provenance, security model |
+| `docs` | Design provenance, security model, PopDEX engine notes |
+| `tools` | Golden-vector generators (Python parity, viem cross-check) |
 
 ## Strategy parity
 
@@ -44,6 +46,8 @@ pnpm dev:web          # http://localhost:3100
 pnpm tv:smoke         # one SPX and NDX quote from TradingView
 cargo test --workspace
 cargo run --release -p pinmaker-core --example bench   # decision latency
+cargo run -p pinmaker-popdex --example probe           # read-only live check, signs nothing
+pnpm --filter @pinmaker/xcheck vectors                 # regenerate viem cross-check vectors
 ```
 
 macOS note: if linking fails with "You have not agreed to the Xcode license agreements",

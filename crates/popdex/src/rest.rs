@@ -1,0 +1,191 @@
+//! PopDEX REST under the shared per-IP weight budget (1,200 per 60 s, shared by REST and
+//! RPC from this machine). The client trusts `X-RateLimit-Weight-Used` over its own
+//! arithmetic: optional calls are skipped near a soft limit, 429 blocks for Retry-After
+//! (or exponential backoff), and a WAF 403 blocks for five minutes.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use alloy_primitives::Address;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::config::Network;
+use crate::error::{Error, Result};
+
+#[derive(Debug)]
+pub struct WeightBudget {
+    pub soft_limit: u32,
+    pub last_used: Option<u32>,
+    last_seen: Option<Instant>,
+    blocked_until: Option<Instant>,
+    backoff_attempt: u32,
+    pub max_used: u32,
+}
+
+impl WeightBudget {
+    pub fn new(soft_limit: u32) -> Self {
+        Self { soft_limit, last_used: None, last_seen: None, blocked_until: None, backoff_attempt: 0, max_used: 0 }
+    }
+
+    pub fn allow(&self, optional: bool, now: Instant) -> std::result::Result<(), Error> {
+        if let Some(until) = self.blocked_until
+            && now < until
+        {
+            return Err(Error::RateLimited((until - now).as_secs_f64()));
+        }
+        if optional
+            && let (Some(used), Some(seen)) = (self.last_used, self.last_seen)
+            && now.duration_since(seen) < Duration::from_secs(60)
+            && used >= self.soft_limit
+        {
+            return Err(Error::BudgetSkipped);
+        }
+        Ok(())
+    }
+
+    pub fn observe(&mut self, used: Option<u32>, now: Instant) {
+        if let Some(u) = used {
+            self.last_used = Some(u);
+            self.last_seen = Some(now);
+            self.max_used = self.max_used.max(u);
+            self.backoff_attempt = 0;
+        }
+    }
+
+    pub fn on_throttled(&mut self, retry_after_s: Option<f64>, now: Instant) -> f64 {
+        let wait = retry_after_s.unwrap_or_else(|| {
+            let w = 2f64.powi(self.backoff_attempt as i32).min(60.0) * (1.0 + rand::random::<f64>() * 0.25);
+            self.backoff_attempt += 1;
+            w
+        });
+        let until = now + Duration::from_secs_f64(wait);
+        self.blocked_until = Some(self.blocked_until.map_or(until, |b| b.max(until)));
+        wait
+    }
+}
+
+pub type SharedBudget = Arc<Mutex<WeightBudget>>;
+
+pub fn shared_budget(soft_limit: u32) -> SharedBudget {
+    Arc::new(Mutex::new(WeightBudget::new(soft_limit)))
+}
+
+pub(crate) fn header_u32(h: &reqwest::header::HeaderMap, name: &str) -> Option<u32> {
+    h.get(name)?.to_str().ok()?.trim().parse().ok()
+}
+
+#[derive(Clone)]
+pub struct RestClient {
+    http: reqwest::Client,
+    base: String,
+    pub budget: SharedBudget,
+}
+
+/// A configured futures market (`GET /api/v1/config/symbols`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SymbolConfig {
+    pub symbol_id: String,
+    pub symbol: String,
+    pub status: String,
+    pub tick_size: String,
+    pub lot_size: String,
+    pub min_qty: String,
+    pub min_notional: String,
+    pub default_leverage: String,
+    pub funding_interval: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRow {
+    pub agent: String,
+    pub expires_at: String,
+    pub name: Option<String>,
+    pub is_expired: Option<bool>,
+    pub agent_type: Option<String>,
+}
+
+impl RestClient {
+    pub fn new(network: Network, budget: SharedBudget) -> Result<Self> {
+        let http = reqwest::Client::builder().user_agent("pinmaker/0.1").timeout(Duration::from_secs(15)).build()?;
+        Ok(Self { http, base: network.rest_url().to_string(), budget })
+    }
+
+    /// Full response body (`code`, `msg`, `data`, paging fields).
+    pub async fn get(&self, path: &str, query: &[(&str, String)], optional: bool) -> Result<Value> {
+        self.budget.lock().expect("budget lock").allow(optional, Instant::now())?;
+        let resp = self.http.get(format!("{}{}", self.base, path)).query(query).send().await?;
+        let status = resp.status();
+        let used = header_u32(resp.headers(), "x-ratelimit-weight-used");
+        let retry = header_u32(resp.headers(), "retry-after").map(f64::from);
+        let now = Instant::now();
+        {
+            let mut b = self.budget.lock().expect("budget lock");
+            // The /config/* endpoints report a different counter (observed 300 to 1,160
+            // while every other endpoint showed this IP under 15), so they are not used
+            // to judge the budget. 429s from them still count.
+            if !path.starts_with("/api/v1/config/") {
+                b.observe(used, now);
+            }
+            if status.as_u16() == 429 {
+                return Err(Error::RateLimited(b.on_throttled(retry, now)));
+            }
+            if status.as_u16() == 403 {
+                return Err(Error::RateLimited(b.on_throttled(Some(300.0), now)));
+            }
+        }
+        let body: Value = resp.json().await?;
+        if !status.is_success() || body.get("code").and_then(|c| c.as_str()) != Some("200") {
+            return Err(Error::Api {
+                code: body.get("code").map_or_else(|| status.as_str().to_string(), |c| c.to_string()),
+                msg: body.get("msg").and_then(|m| m.as_str()).unwrap_or_default().to_string(),
+            });
+        }
+        Ok(body)
+    }
+
+    pub async fn data<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)], optional: bool) -> Result<T> {
+        let body = self.get(path, query, optional).await?;
+        Ok(serde_json::from_value(body.get("data").cloned().unwrap_or(Value::Null))?)
+    }
+
+    pub async fn server_time_ms(&self) -> Result<i64> {
+        let d: Value = self.data("/api/v1/time", &[], false).await?;
+        d.get("systemTs").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).ok_or_else(|| Error::Invalid("no systemTs".into()))
+    }
+
+    pub async fn symbols(&self) -> Result<Vec<SymbolConfig>> {
+        self.data("/api/v1/config/symbols", &[("category", "Futures".into())], false).await
+    }
+
+    pub async fn fee_rates(&self, symbol: &str) -> Result<Value> {
+        self.data("/api/v1/config/fee-rate", &[("category", "Futures".into()), ("symbol", symbol.into())], true).await
+    }
+
+    pub async fn agents(&self, wallet: Address) -> Result<Vec<AgentRow>> {
+        self.data(&format!("/api/v1/account/{wallet}/agents"), &[], false).await
+    }
+
+    pub async fn usdt_balance(&self, wallet: Address) -> Result<Value> {
+        self.data(&format!("/api/v1/account/{wallet}/token/USDT/balance"), &[], false).await
+    }
+
+    pub async fn positions(&self, wallet: Address) -> Result<Value> {
+        self.data(&format!("/api/v1/account/{wallet}/positions"), &[("category", "Futures".into())], false).await
+    }
+
+    pub async fn open_orders(&self, wallet: Address) -> Result<Value> {
+        self.data(&format!("/api/v1/account/{wallet}/orders"), &[("category", "Futures".into())], false).await
+    }
+
+    pub async fn settings(&self, wallet: Address) -> Result<Value> {
+        self.data(&format!("/api/v1/account/{wallet}/settings"), &[], true).await
+    }
+
+    pub async fn referral_code(&self, code: &str) -> Result<Value> {
+        self.data(&format!("/api/v1/referral/codes/{code}"), &[], true).await
+    }
+}

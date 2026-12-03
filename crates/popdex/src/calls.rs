@@ -1,0 +1,164 @@
+//! Calldata for the calls Pinmaker makes. Agent-signed: batch place (post-only), batch
+//! cancel, cancel all, reduce-only market exit, leverage. Wallet-signed setup calls
+//! (approve, revoke and rotate agents) are built here too but never go through the agent
+//! signer.
+
+use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_sol_types::SolCall;
+
+use crate::abi::{
+    BatchPlaceOrderItem, IAccount, IOrder, IUserConfig, OptionalBool, OptionalCategory, OptionalOrderCategory,
+    UpdateLeverageRequest,
+};
+use crate::config::precompile;
+use crate::error::{Error, Result};
+use crate::fixed::{dec_to_u256, f64_to_u256};
+use crate::order_params::{Function, OrderParams, category, side};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub to: Address,
+    pub data: Bytes,
+}
+
+/// What the client needs to know about a market to encode orders.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MarketRef {
+    pub symbol_id: u16,
+    pub price_decimals: usize,
+    pub qty_decimals: usize,
+}
+
+/// One resting quote to place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewQuote {
+    pub client_id: B256,
+    /// +1 bid, -1 ask
+    pub side: i8,
+    pub px: f64,
+    pub sz: f64,
+}
+
+/// `clientOrderId`: raw ASCII right-padded with zeros, at most 32 of `0-9 a-z A-Z - + , _ #`.
+pub fn client_order_id(s: &str) -> Result<B256> {
+    if s.is_empty() || s.len() > 32 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-+,_#".contains(&b)) {
+        return Err(Error::Invalid(format!("invalid clientOrderId {s:?}")));
+    }
+    let mut out = [0u8; 32];
+    out[..s.len()].copy_from_slice(s.as_bytes());
+    Ok(B256::from(out))
+}
+
+fn bytes32_ascii(s: &str) -> Result<B256> {
+    if s.len() > 32 || !s.is_ascii() {
+        return Err(Error::Invalid(format!("name must be ASCII, at most 32 bytes: {s:?}")));
+    }
+    let mut out = [0u8; 32];
+    out[..s.len()].copy_from_slice(s.as_bytes());
+    Ok(B256::from(out))
+}
+
+fn side_byte(s: i8) -> Result<u8> {
+    match s {
+        1 => Ok(side::BUY),
+        -1 => Ok(side::SELL),
+        _ => Err(Error::Invalid(format!("side must be +1 or -1, got {s}"))),
+    }
+}
+
+/// Post-only quotes for one market in one transaction (`batchPlaceOrders`, V1: one symbol).
+pub fn batch_place_post_only(account: Address, m: &MarketRef, quotes: &[NewQuote]) -> Result<Call> {
+    if quotes.is_empty() {
+        return Err(Error::Invalid("no quotes to place".into()));
+    }
+    let items = quotes
+        .iter()
+        .map(|q| {
+            Ok(BatchPlaceOrderItem {
+                clientOrderId: q.client_id,
+                orderParams: OrderParams::post_only(side_byte(q.side)?).pack(Function::BatchPlaceOrders)?.into(),
+                price: f64_to_u256(q.px, m.price_decimals)?,
+                qty: f64_to_u256(q.sz, m.qty_decimals)?,
+                slippage: U256::ZERO,
+                builder: Address::ZERO,
+                builderFeeRate: U256::ZERO,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let data = IOrder::batchPlaceOrdersCall { account, category: category::FUTURES, symbolId: m.symbol_id, items }.abi_encode();
+    Ok(Call { to: precompile::ORDER, data: data.into() })
+}
+
+/// Cancel our quotes in one market by the client ids we gave them (`batchCancelOrders`).
+pub fn batch_cancel_by_client_id(account: Address, symbol_id: u16, client_ids: &[B256]) -> Result<Call> {
+    if client_ids.is_empty() {
+        return Err(Error::Invalid("no orders to cancel".into()));
+    }
+    let data = IOrder::batchCancelOrdersCall { account, symbolId: symbol_id, orderIds: vec![], clientOrderIds: client_ids.to_vec() }
+        .abi_encode();
+    Ok(Call { to: precompile::ORDER, data: data.into() })
+}
+
+/// Cancel every active futures order; `symbol_id = 0` means every market (one tx).
+pub fn cancel_all(account: Address, symbol_id: u16) -> Call {
+    let data = IOrder::cancelAllOrdersCall {
+        account,
+        symbolId: symbol_id,
+        category: OptionalCategory { isSome: true, value: category::FUTURES },
+        orderCategory: OptionalOrderCategory { isSome: false, value: 0 },
+        isFullPositionTpsl: OptionalBool { isSome: false, value: false },
+    }
+    .abi_encode();
+    Call { to: precompile::ORDER, data: data.into() }
+}
+
+/// Emergency exit: reduce-only market order with a slippage cap (e.g. "0.01" = 1%),
+/// STP CancelMaker so it cancels our own resting quote instead of trading with it.
+pub fn reduce_only_market(account: Address, m: &MarketRef, client_id: B256, side_: i8, qty: f64, slippage: &str) -> Result<Call> {
+    let data = IOrder::placeOrderCall {
+        account,
+        clientOrderId: client_id,
+        symbolId: m.symbol_id,
+        orderParams: OrderParams::reduce_only_market(side_byte(side_)?).pack(Function::PlaceOrder)?.into(),
+        price: U256::ZERO,
+        qty: f64_to_u256(qty, m.qty_decimals)?,
+        slippage: dec_to_u256(slippage)?,
+        builder: Address::ZERO,
+        builderFeeRate: U256::ZERO,
+    }
+    .abi_encode();
+    Ok(Call { to: precompile::ORDER, data: data.into() })
+}
+
+pub fn update_leverage(account: Address, symbol_id: u16, leverage: u8) -> Call {
+    let data = IUserConfig::updateLeverageCall {
+        account,
+        request: UpdateLeverageRequest { newLeverage: leverage, symbolId: symbol_id, tokenAddress: Address::ZERO, category: category::FUTURES },
+    }
+    .abi_encode();
+    Call { to: precompile::USER_CONFIG, data: data.into() }
+}
+
+/// Wallet-signed: authorize a trade-only agent for `delegator` (single account, not global).
+pub fn approve_agent(agent: Address, delegator: Address, name: &str, expires_at_ms: u64, initial_nonce: u64) -> Result<Call> {
+    let data = IAccount::approveAgentCall {
+        agent,
+        delegator,
+        name: bytes32_ascii(name)?,
+        expiresAt: expires_at_ms,
+        initialNonce: initial_nonce,
+        isGlobal: false,
+    }
+    .abi_encode();
+    Ok(Call { to: precompile::ACCOUNT, data: data.into() })
+}
+
+pub fn revoke_agent(agent: Address) -> Call {
+    Call { to: precompile::ACCOUNT, data: IAccount::revokeAgentCall { agent }.abi_encode().into() }
+}
+
+pub fn replace_agent(old_agent: Address, new_agent: Address, expires_at_ms: u64, initial_nonce: u64) -> Call {
+    let data = IAccount::replaceAgentCall { oldAgent: old_agent, newAgent: new_agent, expiresAt: expires_at_ms, initialNonce: initial_nonce }
+        .abi_encode();
+    Call { to: precompile::ACCOUNT, data: data.into() }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "@pinmaker/xcheck",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Generates cross-check vectors with viem (the library PopDEX's docs use) for the Rust popdex crate.",
+  "scripts": { "vectors": "node vectors.mjs" },
+  "dependencies": { "viem": "^2.39.4" }
+}
