@@ -36,9 +36,13 @@ added in `act.ts`, `measure.ts`, `motion/Count.tsx` and `stage.tsx` for the app'
 `noUncheckedIndexedAccess` (no behaviour change). The kit folder is excluded from the app's
 typecheck and lint except for the files the hero imports, which are checked.
 
-The landing hero (`apps/web/components/hero/PinmakerHero.tsx`) was built and filmed in the
-skill's preview (`.claude/skills/stageshow/examples/pinmaker-hero`, `REHEARSAL.md`), passing
-the rehearsal gate at 960 and 390 wide.
+The landing hero (`apps/web/components/hero/PinmakerXHero.tsx`) shows the X flow: a post,
+Pinmaker's reply, and the session card rolling to its target. The cabinet illustration
+(`apps/web/components/hero/PinmakerHero.tsx`) now sits lower, under "Watch it work". Both were
+built and filmed in the skill's preview (`.claude/skills/stageshow/examples/pinmaker-x` and
+`pinmaker-hero`, each with its `REHEARSAL.md`), passing the rehearsal gate at 960 and 390 wide.
+The site's ground is transparent, so a stage's edge is invisible there: frame the product
+whole or fading at its foot, never bled off a side.
 
 ## Pinmaker additions
 

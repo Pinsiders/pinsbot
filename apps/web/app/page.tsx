@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 
 import { HowItWorks } from '@/components/landing/HowItWorks';
 import { PinmakerHero } from '@/components/hero/PinmakerHero';
+import { PinmakerXHero } from '@/components/hero/PinmakerXHero';
 import { ButtonLink, Card, Code, Pill, SectionHead, StatRow } from '@/components/ui';
 import { usdWhole } from '@/lib/format';
 import { X_HANDLE } from '@/lib/x';
@@ -84,8 +85,12 @@ export default async function Home(): Promise<ReactNode> {
         </div>
       </section>
 
-      <div className="relative -mx-2 sm:mx-0" aria-label="Illustration of the Pinmaker cabinet" role="img">
-        <PinmakerHero />
+      <div
+        className="relative -mx-2 sm:mx-0"
+        aria-label={`Illustration: a post asking @${X_HANDLE} for $50,000 of BTC volume, Pinmaker's reply, and the session reaching its target and stopping flat`}
+        role="img"
+      >
+        <PinmakerXHero handle={X_HANDLE} />
       </div>
 
       <StatRow
@@ -121,6 +126,17 @@ export default async function Home(): Promise<ReactNode> {
       </section>
 
       <HowItWorks />
+
+      <section>
+        <SectionHead
+          pill="Cabinet"
+          title="Watch it work"
+          lead="Every session, started by post or on the site, runs in your cabinet: the quotes, each fill, volume and Pop Tickets as they happen."
+        />
+        <div className="relative -mx-2 sm:mx-0" aria-label="Illustration of the Pinmaker cabinet: quotes on three markets, maker fills landing, volume and Pop Tickets rising" role="img">
+          <PinmakerHero />
+        </div>
+      </section>
 
       <section>
         <SectionHead pill="Safety" title="Limits you set, and a key that can only trade" lead="Everything Pinmaker can do on your account, and everything it stops on its own." />
