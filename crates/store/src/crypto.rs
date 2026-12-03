@@ -48,8 +48,7 @@ fn seal_with(key: &LessSafeKey, rng: &SystemRandom, plain: &[u8], aad: &[u8]) ->
     let mut nonce = [0u8; NONCE_LEN];
     rng.fill(&mut nonce).map_err(|_| Error::Crypto("rng failed".into()))?;
     let mut buf = plain.to_vec();
-    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf)
-        .map_err(|_| Error::Crypto("seal failed".into()))?;
+    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf).map_err(|_| Error::Crypto("seal failed".into()))?;
     let mut out = nonce.to_vec();
     out.extend_from_slice(&buf);
     buf.zeroize();

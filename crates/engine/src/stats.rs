@@ -67,12 +67,7 @@ pub struct Stats {
 
 impl Stats {
     pub fn new(markets: &[String], cashback_rate: f64, usd_per_ticket: f64) -> Self {
-        Self {
-            markets: markets.iter().map(|m| (m.clone(), MarketStats::default())).collect(),
-            cashback_rate,
-            usd_per_ticket,
-            pending: VecDeque::new(),
-        }
+        Self { markets: markets.iter().map(|m| (m.clone(), MarketStats::default())).collect(), cashback_rate, usd_per_ticket, pending: VecDeque::new() }
     }
 
     #[allow(clippy::too_many_arguments)]

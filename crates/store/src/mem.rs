@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::{
-    AUDIT_GENESIS, AgentRecord, AgentStatus, AuditEntry, Error, FillRecord, FillTotals, Result, SessionMode, SessionRecord, Store, XLink,
-    XMention, XSettings, audit_hash,
+    AUDIT_GENESIS, AgentRecord, AgentStatus, AuditEntry, Error, FillRecord, FillTotals, Result, SessionMode, SessionRecord, Store, XLink, XMention, XSettings,
+    audit_hash,
 };
 
 #[derive(Default)]

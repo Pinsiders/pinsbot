@@ -106,7 +106,9 @@ impl Server {
 
 fn siwe(domain: &str, address: Address, nonce: &str) -> String {
     let issued = chrono_now();
-    format!("{domain} wants you to sign in with your Ethereum account:\n{address}\n\nSign in to Pinmaker.\n\nURI: http://{domain}\nVersion: 1\nChain ID: 1\nNonce: {nonce}\nIssued At: {issued}")
+    format!(
+        "{domain} wants you to sign in with your Ethereum account:\n{address}\n\nSign in to Pinmaker.\n\nURI: http://{domain}\nVersion: 1\nChain ID: 1\nNonce: {nonce}\nIssued At: {issued}"
+    )
 }
 
 fn chrono_now() -> String {
@@ -234,7 +236,16 @@ async fn paper_session_with_stream_and_gates() {
     let s = server().await;
     let key = PrivateKeySigner::from_str(KEY).unwrap();
     let token = sign_in(&s, &key).await;
-    let book = || MarketEvent::Book { market: "BTCUSDT".into(), recv_ms: now_ms(), block_ts_ms: None, block: None, best_bid: 61_000.0, bid_sz: 0.5, best_ask: 61_002.0, ask_sz: 0.5 };
+    let book = || MarketEvent::Book {
+        market: "BTCUSDT".into(),
+        recv_ms: now_ms(),
+        block_ts_ms: None,
+        block: None,
+        best_bid: 61_000.0,
+        bid_sz: 0.5,
+        best_ask: 61_002.0,
+        ask_sz: 0.5,
+    };
     s.market.send(book()).await.unwrap();
 
     let (code, h) = s.get("/health", None).await;
@@ -290,13 +301,21 @@ async fn paper_session_with_stream_and_gates() {
     assert_eq!(s.get("/account", Some(&token)).await.0, 503, "no PopDEX reads in this test server");
 }
 
-
 #[tokio::test]
 async fn x_link_settings_and_commands_over_http() {
     let s = server_with(true).await;
     let key = PrivateKeySigner::from_str(KEY).unwrap();
     let token = sign_in(&s, &key).await;
-    let book = MarketEvent::Book { market: "BTCUSDT".into(), recv_ms: now_ms(), block_ts_ms: None, block: None, best_bid: 61_000.0, bid_sz: 0.5, best_ask: 61_002.0, ask_sz: 0.5 };
+    let book = MarketEvent::Book {
+        market: "BTCUSDT".into(),
+        recv_ms: now_ms(),
+        block_ts_ms: None,
+        block: None,
+        best_bid: 61_000.0,
+        bid_sz: 0.5,
+        best_ask: 61_002.0,
+        ask_sz: 0.5,
+    };
     s.market.send(book).await.unwrap();
 
     assert_eq!(s.post("/x/link-code", None, json!({})).await.0, 401);
@@ -309,7 +328,8 @@ async fn x_link_settings_and_commands_over_http() {
     assert_eq!(s.get("/x/link", Some(&token)).await.1["link"], Value::Null);
 
     // the user posts the code on X (here: the simulator)
-    let (code, r) = s.post("/x/sim", None, json!({"author_id": "4242", "handle": "alice", "text": format!("@pinmaker link {}", link_code.to_lowercase())})).await;
+    let (code, r) =
+        s.post("/x/sim", None, json!({"author_id": "4242", "handle": "alice", "text": format!("@pinmaker link {}", link_code.to_lowercase())})).await;
     assert_eq!(code, 200, "{r}");
     assert_eq!(r["outcome"], "done");
     assert_eq!(s.get("/x/link", Some(&token)).await.1["link"]["handle"], "alice");

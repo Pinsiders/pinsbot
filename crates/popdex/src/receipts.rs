@@ -31,7 +31,15 @@ pub fn decode(log: &RawLog) -> Result<OrderEvent> {
     let ev = match t0 {
         Some(t) if t == IOrder::OrderCreate::SIGNATURE_HASH => {
             let e = IOrder::OrderCreate::decode_raw_log(log.topics.iter().copied(), &log.data)?;
-            OrderEvent::Created { account: e.account, symbol: e.symbol, order_id: e.orderId, client_id: e.clientOid, status: e.status, succeeded: e.succeeded, code: e.code }
+            OrderEvent::Created {
+                account: e.account,
+                symbol: e.symbol,
+                order_id: e.orderId,
+                client_id: e.clientOid,
+                status: e.status,
+                succeeded: e.succeeded,
+                code: e.code,
+            }
         }
         Some(t) if t == IOrder::OrderCancel::SIGNATURE_HASH => {
             let e = IOrder::OrderCancel::decode_raw_log(log.topics.iter().copied(), &log.data)?;
@@ -39,11 +47,27 @@ pub fn decode(log: &RawLog) -> Result<OrderEvent> {
         }
         Some(t) if t == IOrder::OrderBatchCreate::SIGNATURE_HASH => {
             let e = IOrder::OrderBatchCreate::decode_raw_log(log.topics.iter().copied(), &log.data)?;
-            OrderEvent::BatchCreated { account: e.account, symbol: e.symbol, order_ids: e.orderIds, client_ids: e.clientOids, ok: e.succeededCount, failed: e.failedCount, succeeded: e.succeeded, code: e.code }
+            OrderEvent::BatchCreated {
+                account: e.account,
+                symbol: e.symbol,
+                order_ids: e.orderIds,
+                client_ids: e.clientOids,
+                ok: e.succeededCount,
+                failed: e.failedCount,
+                succeeded: e.succeeded,
+                code: e.code,
+            }
         }
         Some(t) if t == IOrder::OrderBatchCancel::SIGNATURE_HASH => {
             let e = IOrder::OrderBatchCancel::decode_raw_log(log.topics.iter().copied(), &log.data)?;
-            OrderEvent::BatchCancelled { account: e.account, symbol: e.symbol, order_ids: e.orderIds, client_ids: e.clientOids, succeeded: e.succeeded, code: e.code }
+            OrderEvent::BatchCancelled {
+                account: e.account,
+                symbol: e.symbol,
+                order_ids: e.orderIds,
+                client_ids: e.clientOids,
+                succeeded: e.succeeded,
+                code: e.code,
+            }
         }
         Some(t) if t == IOrder::OrderAllCancel::SIGNATURE_HASH => {
             let e = IOrder::OrderAllCancel::decode_raw_log(log.topics.iter().copied(), &log.data)?;

@@ -259,12 +259,24 @@ mod tests {
     #[tokio::test]
     async fn engine_transactions_become_the_calls_the_signer_allows() {
         let mut c = ctx();
-        let place = Tx { kind: TxKind::Place, market: Some("BTCUSDT".into()), send_ms: 0, places: vec![(1, 1, 61_000.0, 0.0004), (2, -1, 61_002.0, 0.0004)], cancels: vec![], taker: None };
+        let place = Tx {
+            kind: TxKind::Place,
+            market: Some("BTCUSDT".into()),
+            send_ms: 0,
+            places: vec![(1, 1, 61_000.0, 0.0004), (2, -1, 61_002.0, 0.0004)],
+            cancels: vec![],
+            taker: None,
+        };
         let cancel = Tx { kind: TxKind::Cancel, market: Some("BTCUSDT".into()), send_ms: 0, places: vec![], cancels: vec![1, 2], taker: None };
         let all = Tx { kind: TxKind::CancelAll, market: None, send_ms: 0, places: vec![], cancels: vec![], taker: None };
         let exit = Tx { kind: TxKind::Taker, market: Some("BTCUSDT".into()), send_ms: 0, places: vec![], cancels: vec![], taker: Some((-1, 0.0008)) };
         let user: Address = USER.parse().unwrap();
-        let q = |oid| NewQuote { client_id: client_order_id(&quote_cloid(7, oid)).unwrap(), side: if oid == 1 { 1 } else { -1 }, px: if oid == 1 { 61_000.0 } else { 61_002.0 }, sz: 0.0004 };
+        let q = |oid| NewQuote {
+            client_id: client_order_id(&quote_cloid(7, oid)).unwrap(),
+            side: if oid == 1 { 1 } else { -1 },
+            px: if oid == 1 { 61_000.0 } else { 61_002.0 },
+            sz: 0.0004,
+        };
         let btc = c.markets["BTCUSDT"];
         assert_eq!(c.build(&place).unwrap(), calls::batch_place_post_only(user, &btc, &[q(1), q(2)]).unwrap());
         assert_eq!(c.build(&cancel).unwrap(), calls::batch_cancel_by_client_id(user, 20000, &[q(1).client_id, q(2).client_id]).unwrap());
@@ -300,7 +312,10 @@ mod tests {
         };
         let none = |_: &str| None;
         assert_eq!(map_account(&order("New", None), none), vec![(7, VenueEvent::Accepted { oid: 12 })]);
-        assert_eq!(map_account(&order("Cancelled", Some("PostOnlyWouldTrade")), none), vec![(7, VenueEvent::Rejected { oid: 12, reason: "PostOnlyWouldTrade".into() })]);
+        assert_eq!(
+            map_account(&order("Cancelled", Some("PostOnlyWouldTrade")), none),
+            vec![(7, VenueEvent::Rejected { oid: 12, reason: "PostOnlyWouldTrade".into() })]
+        );
         assert_eq!(map_account(&order("Cancelled", None), none), vec![(7, VenueEvent::Cancelled { oid: 12 })]);
         assert!(map_account(&order("PendingNew", None), none).is_empty());
         let fill = AccountEvent::Fill(FillUpdate {

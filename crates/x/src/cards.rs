@@ -124,7 +124,8 @@ fn pill(x: f64, y: f64, label: &str, tone: PillTone) -> (String, f64) {
 }
 
 fn frame(handle: &str, body: &str) -> String {
-    let mark = "M315.16 610.42h393.67v196.84H315.16zM708.84 216.74h196.84v393.67H708.84zM315.16 19.91h393.67v196.84H315.16zM118.33 216.74h196.84v787.35H118.33z";
+    let mark =
+        "M315.16 610.42h393.67v196.84H315.16zM708.84 216.74h196.84v393.67H708.84zM315.16 19.91h393.67v196.84H315.16zM118.33 216.74h196.84v787.35H118.33z";
     let lockup_x = 90.0;
     let word_w = measure("Pinsider", Face::Sans800, 26.0, -0.52);
     format!(
@@ -267,7 +268,8 @@ pub fn report_svg(c: &ReportCard) -> String {
     }
     b.push_str(&caption(84.0 + col * 2.0, 500.0, "Ended", Anchor::Start));
     b.push_str(&text(84.0 + col * 2.0, 538.0, &c.ended, Face::Sans700, 24.0, TEXT, 0.0, Anchor::Start));
-    let note = if c.paper { "Paper session on live PopDEX prices. Cashback is an estimate." } else { "Live on PopDEX. Cashback is an estimate until PopDEX pays it." };
+    let note =
+        if c.paper { "Paper session on live PopDEX prices. Cashback is an estimate." } else { "Live on PopDEX. Cashback is an estimate until PopDEX pays it." };
     b.push_str(&text(84.0, 604.0, note, Face::Sans500, 15.0, DIM, 0.0, Anchor::Start));
     b.push_str(&text(1116.0, 604.0, &when(c.finished_ms), Face::Mono500, 15.0, DIM, 0.0, Anchor::End));
     frame(&c.handle, &b)
@@ -333,7 +335,11 @@ pub fn stats_svg(c: &StatsCard) -> String {
     for (i, (l, v, f)) in row2.iter().enumerate() {
         b.push_str(&cell(84.0 + col * i as f64, 500.0, l, v, f));
     }
-    let note = if c.paper { "Paper sessions on live PopDEX prices. Fees and cost are all time." } else { "Live on PopDEX. Fees and cost are all time; cashback is an estimate." };
+    let note = if c.paper {
+        "Paper sessions on live PopDEX prices. Fees and cost are all time."
+    } else {
+        "Live on PopDEX. Fees and cost are all time; cashback is an estimate."
+    };
     b.push_str(&text(84.0, 604.0, note, Face::Sans500, 15.0, DIM, 0.0, Anchor::Start));
     b.push_str(&text(1116.0, 604.0, &when(c.generated_ms), Face::Mono500, 15.0, DIM, 0.0, Anchor::End));
     frame(&c.handle, &b)

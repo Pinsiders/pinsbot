@@ -62,13 +62,25 @@ impl SessionState {
 pub enum Action {
     Tx(Tx),
     /// Live only: set the account's leverage on a market before quoting.
-    SetLeverage { market: String, leverage: u8 },
+    SetLeverage {
+        market: String,
+        leverage: u8,
+    },
     Fill(FillRecord),
-    Markout { exec_id: String, markout_usd: f64 },
+    Markout {
+        exec_id: String,
+        markout_usd: f64,
+    },
     /// Ask the venue for open orders and positions (answer with `on_verify`).
     Verify,
-    State { state: SessionState, reason: String },
-    Audit { kind: &'static str, detail: Value },
+    State {
+        state: SessionState,
+        reason: String,
+    },
+    Audit {
+        kind: &'static str,
+        detail: Value,
+    },
 }
 
 /// Venue truth used to confirm a stop.
@@ -356,10 +368,7 @@ impl SessionCore {
     fn reference_down(&self, market: &str) -> bool {
         // US500/US100 need the TradingView reference; crypto quotes on without Binance
         // (lead-lag just switches off)
-        self.refs
-            .get(market)
-            .filter(|k| k.starts_with("tradingview:"))
-            .is_some_and(|k| !self.ref_connected.get(k).copied().unwrap_or(false))
+        self.refs.get(market).filter(|k| k.starts_with("tradingview:")).is_some_and(|k| !self.ref_connected.get(k).copied().unwrap_or(false))
     }
 
     fn market_status(&self, market: &str, now_ms: i64) -> &'static str {
@@ -464,7 +473,10 @@ impl SessionCore {
             && self.volume_usd() >= target
         {
             let mut out = self.request_stop(now_ms, "volume target reached", true);
-            out.push(Action::Audit { kind: "session.target_reached", detail: json!({"session": self.id, "target_usd": target, "volume_usd": self.volume_usd()}) });
+            out.push(Action::Audit {
+                kind: "session.target_reached",
+                detail: json!({"session": self.id, "target_usd": target, "volume_usd": self.volume_usd()}),
+            });
             out.extend(self.stopping(now_ms));
             return out;
         }
@@ -560,8 +572,15 @@ impl SessionCore {
         }
         let attempts = self.stop.as_ref().map_or(0, |s| s.verify_attempts) + 1;
         if attempts >= MAX_VERIFY_ATTEMPTS {
-            let mut out = self.set_state(SessionState::NeedsAttention, &format!("{reason}; venue still shows {} orders, positions {:?}", check.open_orders, check.positions), now_ms);
-            out.push(Action::Audit { kind: "session.needs_attention", detail: json!({"session": self.id, "open_orders": check.open_orders, "positions": check.positions}) });
+            let mut out = self.set_state(
+                SessionState::NeedsAttention,
+                &format!("{reason}; venue still shows {} orders, positions {:?}", check.open_orders, check.positions),
+                now_ms,
+            );
+            out.push(Action::Audit {
+                kind: "session.needs_attention",
+                detail: json!({"session": self.id, "open_orders": check.open_orders, "positions": check.positions}),
+            });
             return out;
         }
         if let Some(s) = self.stop.as_mut() {

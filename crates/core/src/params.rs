@@ -84,13 +84,6 @@ impl StrategyParams {
     /// hysteresis, no own-mid filter (it cut volume without lowering cost), lead-lag
     /// pull on, $25 quotes.
     pub fn pinmaker_v1() -> Self {
-        Self {
-            skew_k: 0.8,
-            requote_ticks: 3,
-            filter_enabled: false,
-            leadlag_enabled: true,
-            order_usd: 25.0,
-            ..Self::default()
-        }
+        Self { skew_k: 0.8, requote_ticks: 3, filter_enabled: false, leadlag_enabled: true, order_usd: 25.0, ..Self::default() }
     }
 }

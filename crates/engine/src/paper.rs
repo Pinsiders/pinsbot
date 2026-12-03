@@ -328,7 +328,10 @@ mod tests {
         assert!(v.poll(300).is_empty());
         v.on_market(&trade(400, 100.0, 1.0, -1)); // 0.5 fills us
         let ev = v.poll(500);
-        assert!(matches!(&ev[0], VenueEvent::Filled { oid: Some(2), qty, maker: true, fee, .. } if (*qty - 0.5).abs() < 1e-12 && (*fee - 100.0 * 0.5 * 1e-4).abs() < 1e-12), "{ev:?}");
+        assert!(
+            matches!(&ev[0], VenueEvent::Filled { oid: Some(2), qty, maker: true, fee, .. } if (*qty - 0.5).abs() < 1e-12 && (*fee - 100.0 * 0.5 * 1e-4).abs() < 1e-12),
+            "{ev:?}"
+        );
         assert!(matches!(&ev[1], VenueEvent::Position { qty, .. } if (*qty - 0.5).abs() < 1e-12));
         // a trade through the price fills the rest
         v.on_market(&trade(600, 99.0, 3.0, -1));

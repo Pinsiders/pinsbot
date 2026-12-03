@@ -65,13 +65,7 @@ pub fn compute_quotes(p: &StrategyParams, x: &QuoteInputs) -> Quotes {
 
     // At |q| = qmax drop the side that would grow the position; otherwise cap the size
     // so a fill cannot push |q| past qmax.
-    let bid = (!x.pull_bid && q_usd < p.qmax_usd)
-        .then(|| sized(p.qmax_usd - q_usd))
-        .flatten()
-        .map(|sz| Quote { px: bid_px, sz });
-    let ask = (!x.pull_ask && q_usd > -p.qmax_usd)
-        .then(|| sized(p.qmax_usd + q_usd))
-        .flatten()
-        .map(|sz| Quote { px: ask_px, sz });
+    let bid = (!x.pull_bid && q_usd < p.qmax_usd).then(|| sized(p.qmax_usd - q_usd)).flatten().map(|sz| Quote { px: bid_px, sz });
+    let ask = (!x.pull_ask && q_usd > -p.qmax_usd).then(|| sized(p.qmax_usd + q_usd)).flatten().map(|sz| Quote { px: ask_px, sz });
     Quotes { bid, ask }
 }

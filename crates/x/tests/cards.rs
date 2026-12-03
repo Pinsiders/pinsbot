@@ -74,9 +74,27 @@ fn report_card() {
 
 #[test]
 fn report_card_extremes() {
-    let huge = ReportCard { volume_usd: 9_999_999.0, fills: 9_999_999, fees_usd: 99_999.0, total_cost_usd: 99_999.0, cost_per_million_usd: Some(9_999.0), market: "US100".into(), paper: false, ended: "daily loss limit reached".into(), ..report() };
+    let huge = ReportCard {
+        volume_usd: 9_999_999.0,
+        fills: 9_999_999,
+        fees_usd: 99_999.0,
+        total_cost_usd: 99_999.0,
+        cost_per_million_usd: Some(9_999.0),
+        market: "US100".into(),
+        paper: false,
+        ended: "daily loss limit reached".into(),
+        ..report()
+    };
     snapshot("report-huge", &report_svg(&huge));
-    let profit = ReportCard { total_cost_usd: -1.23, volume_usd: 412.0, fills: 9, cost_per_million_usd: None, ended: "you stopped it".into(), duration_ms: 90_000, ..report() };
+    let profit = ReportCard {
+        total_cost_usd: -1.23,
+        volume_usd: 412.0,
+        fills: 9,
+        cost_per_million_usd: None,
+        ended: "you stopped it".into(),
+        duration_ms: 90_000,
+        ..report()
+    };
     let svg = report_svg(&profit);
     assert!(svg.contains(">Result<") || svg.contains(">RESULT<"));
     assert!(svg.contains("+$1.23"));

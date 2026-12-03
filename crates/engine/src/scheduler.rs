@@ -255,7 +255,14 @@ mod tests {
     use super::*;
 
     fn place(market: &str, oids: &[u64]) -> Tx {
-        Tx { kind: TxKind::Place, market: Some(market.into()), send_ms: 0, places: oids.iter().map(|&o| (o, 1, 100.0, 1.0)).collect(), cancels: vec![], taker: None }
+        Tx {
+            kind: TxKind::Place,
+            market: Some(market.into()),
+            send_ms: 0,
+            places: oids.iter().map(|&o| (o, 1, 100.0, 1.0)).collect(),
+            cancels: vec![],
+            taker: None,
+        }
     }
     fn cancel(market: &str, oids: &[u64]) -> Tx {
         Tx { kind: TxKind::Cancel, market: Some(market.into()), send_ms: 0, places: vec![], cancels: oids.to_vec(), taker: None }

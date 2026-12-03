@@ -104,11 +104,22 @@ pub enum Side {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Link this X account to the wallet that made the code on the site.
-    Link { code: String },
+    Link {
+        code: String,
+    },
     /// A maker volume session that stops itself at `target_usd`.
-    Volume { venue: Venue, market: Market, target_usd: u64, order_usd: Option<u64> },
+    Volume {
+        venue: Venue,
+        market: Market,
+        target_usd: u64,
+        order_usd: Option<u64>,
+    },
     /// How much volume the user has made (an image reply).
-    Stats { venue: Venue, market: Option<Market>, range: Option<Range> },
+    Stats {
+        venue: Venue,
+        market: Option<Market>,
+        range: Option<Range>,
+    },
     /// What the last finished session did and cost (an image reply).
     Report,
     Status,
@@ -119,9 +130,18 @@ pub enum Command {
     Unmute,
     Unlink,
     /// Phase C: a market order within the user's caps.
-    Trade { venue: Venue, market: Market, side: Side, usd: u64, leverage: Option<u8> },
+    Trade {
+        venue: Venue,
+        market: Market,
+        side: Side,
+        usd: u64,
+        leverage: Option<u8>,
+    },
     /// Phase C: reduce-only close of one market, or of all of them.
-    Close { venue: Venue, market: Option<Market> },
+    Close {
+        venue: Venue,
+        market: Option<Market>,
+    },
 }
 
 impl fmt::Display for Command {
@@ -167,7 +187,10 @@ pub enum ParseError {
     /// A word the bot does not know.
     Unknown(String),
     /// Two words of the same kind; holds the kind and the second word.
-    Ambiguous { kind: &'static str, word: String },
+    Ambiguous {
+        kind: &'static str,
+        word: String,
+    },
     MissingMarket,
     MissingAmount,
     MissingCode,
@@ -246,8 +269,8 @@ fn range(w: &str) -> Option<Range> {
 /// Words that carry no meaning in a command and are skipped.
 /// Question words let "how much vol did I make today?" read as the stats question.
 const FILLER: &[&str] = &[
-    "please", "pls", "plz", "for", "me", "my", "on", "of", "in", "a", "an", "the", "worth", "usd", "usdt", "$", "do", "make", "run", "start",
-    "gm", "how", "much", "did", "i", "have", "has", "done", "made", "what", "whats", "is", "was", "so", "far", "mine",
+    "please", "pls", "plz", "for", "me", "my", "on", "of", "in", "a", "an", "the", "worth", "usd", "usdt", "$", "do", "make", "run", "start", "gm", "how",
+    "much", "did", "i", "have", "has", "done", "made", "what", "whats", "is", "was", "so", "far", "mine",
 ];
 
 /// Dollar amount, rounded up to a whole dollar: `50k`, `50,000`, `$1.5m`, `50000usd`, `12,345.2`.

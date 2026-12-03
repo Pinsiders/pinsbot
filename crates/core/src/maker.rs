@@ -150,11 +150,7 @@ impl MakerStrategy {
 
     pub fn desired(&mut self, t_ms: i64, market: &str) -> Quotes {
         let q_usd = self.position_usd(market);
-        let other_usd = self
-            .pairs
-            .get(market)
-            .filter(|o| self.markets.contains_key(*o))
-            .map(|o| self.position_usd(o));
+        let other_usd = self.pairs.get(market).filter(|o| self.markets.contains_key(*o)).map(|o| self.position_usd(o));
         let open = self.tradeable.get(market).is_none_or(|f| f(t_ms));
         let p = &self.params;
         let Some(s) = self.markets.get_mut(market) else { return Quotes::none() };

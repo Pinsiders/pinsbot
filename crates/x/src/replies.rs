@@ -12,11 +12,7 @@ fn usd(v: f64) -> String {
     // rounded first, so -0.004 reads $0.00, never -$0.00
     let neg = v <= -0.005;
     let r = v.abs();
-    let s = if r >= 100.0 {
-        group(r.round() as u64)
-    } else {
-        format!("{r:.2}")
-    };
+    let s = if r >= 100.0 { group(r.round() as u64) } else { format!("{r:.2}") };
     format!("{}${s}", if neg { "-" } else { "" })
 }
 
@@ -172,7 +168,14 @@ mod tests {
     use super::*;
 
     fn all_samples() -> Vec<String> {
-        let s = Started { market: Market::Us500, target_usd: 9_999_999, paper: true, est_hours: Some(123.4), est_cost: Some((12_345.67, 98_765.43)), loss_limit_usd: 12_345.0 };
+        let s = Started {
+            market: Market::Us500,
+            target_usd: 9_999_999,
+            paper: true,
+            est_hours: Some(123.4),
+            est_cost: Some((12_345.67, 98_765.43)),
+            loss_limit_usd: 12_345.0,
+        };
         vec![
             help(),
             not_linked(),

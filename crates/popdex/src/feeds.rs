@@ -45,11 +45,7 @@ fn int(v: Option<&Value>) -> Option<i64> {
 
 fn levels(v: Option<&Value>) -> Vec<Level> {
     v.and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|l| Some((price_key(l.get(0)?.as_str()?)?, l.get(1)?.as_str()?.parse::<f64>().ok()?)))
-                .collect()
-        })
+        .map(|a| a.iter().filter_map(|l| Some((price_key(l.get(0)?.as_str()?)?, l.get(1)?.as_str()?.parse::<f64>().ok()?))).collect())
         .unwrap_or_default()
 }
 
@@ -121,7 +117,16 @@ impl MarketState {
                     && self.last_top != Some((bb, bs, ba, as_))
                 {
                     self.last_top = Some((bb, bs, ba, as_));
-                    out.push(MarketEvent::Book { market: self.market.clone(), recv_ms, block_ts_ms: block_ts, block, best_bid: bb, bid_sz: bs, best_ask: ba, ask_sz: as_ });
+                    out.push(MarketEvent::Book {
+                        market: self.market.clone(),
+                        recv_ms,
+                        block_ts_ms: block_ts,
+                        block,
+                        best_bid: bb,
+                        bid_sz: bs,
+                        best_ask: ba,
+                        ask_sz: as_,
+                    });
                 }
             }
             "books5" => {
@@ -333,7 +338,9 @@ pub fn parse_account(text: &str) -> Vec<AccountEvent> {
                 unrealized_pnl: num(d.get("unPnl")),
                 mark: num(d.get("markPrice")),
             })),
-            "account" => Some(AccountEvent::Balance { wallet: wallet.clone(), equity: num(d.get("accountEquity")), available_margin: num(d.get("availableMargin")) }),
+            "account" => {
+                Some(AccountEvent::Balance { wallet: wallet.clone(), equity: num(d.get("accountEquity")), available_margin: num(d.get("availableMargin")) })
+            }
             _ => None,
         })
         .collect()
@@ -345,10 +352,8 @@ pub fn spawn_account_feed(network: Network, wallets: &[Address]) -> Result<mpsc:
     if wallets.is_empty() || wallets.len() > MAX_WALLETS_PER_IP {
         return Err(Error::Invalid(format!("account feed takes 1 to {MAX_WALLETS_PER_IP} wallets")));
     }
-    let args: Vec<Value> = wallets
-        .iter()
-        .flat_map(|w| ["order", "fill", "position", "account"].map(|t| json!({"walletId": w.to_string(), "topic": t})))
-        .collect();
+    let args: Vec<Value> =
+        wallets.iter().flat_map(|w| ["order", "fill", "position", "account"].map(|t| json!({"walletId": w.to_string(), "topic": t}))).collect();
     let sub = json!({"op": "subscribe", "args": args}).to_string();
     let (tx, rx) = mpsc::channel(4096);
     tokio::spawn(async move {

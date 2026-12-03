@@ -198,10 +198,7 @@ impl EngineConfig {
     pub fn validate(&self) -> Result<()> {
         let r = &self.fees.referral;
         if !(r.share_back_min..=r.share_back_max).contains(&r.share_back) || r.share_back_min < 0.0 || r.share_back_max > 1.0 {
-            return Err(Error::Config(format!(
-                "referral share_back {} must be inside [{}, {}] and [0, 1]",
-                r.share_back, r.share_back_min, r.share_back_max
-            )));
+            return Err(Error::Config(format!("referral share_back {} must be inside [{}, {}] and [0, 1]", r.share_back, r.share_back_min, r.share_back_max)));
         }
         if !(0.0..=1.0).contains(&r.rebate_rate) || !(0.0..1.0).contains(&r.megapop_share) {
             return Err(Error::Config("referral rebate_rate and megapop_share must be fractions".into()));

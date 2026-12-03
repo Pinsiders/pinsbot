@@ -45,7 +45,8 @@ fn now() -> i64 {
 async fn link_code(State(s): State<AppState>, Authed(w): Authed) -> ApiResult<Json<Value>> {
     let xs = x(&s)?;
     let bytes = random_bytes::<6>()?;
-    let code: String = std::iter::once("PM".to_string()).chain(bytes.iter().map(|b| (CODE_ALPHABET[*b as usize % CODE_ALPHABET.len()] as char).to_string())).collect();
+    let code: String =
+        std::iter::once("PM".to_string()).chain(bytes.iter().map(|b| (CODE_ALPHABET[*b as usize % CODE_ALPHABET.len()] as char).to_string())).collect();
     let t = now();
     s.store.x_issue_code(&code, &w, t, CODE_TTL_MS).await?;
     s.store.audit(t, Some(&w), "x.link_code", &json!({"expires_ms": t + CODE_TTL_MS})).await?;

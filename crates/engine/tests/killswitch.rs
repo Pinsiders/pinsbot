@@ -21,7 +21,16 @@ fn engine_cfg() -> EngineConfig {
 }
 
 fn plan(markets: &[&str], margin: f64) -> SessionConfig {
-    SessionConfig { markets: markets.iter().map(|s| s.to_string()).collect(), margin_usd: margin, leverage: 3, order_usd: 25.0, daily_loss_limit_pct: 5.0, mode: SessionMode::Paper, target_volume_usd: None, origin: Default::default() }
+    SessionConfig {
+        markets: markets.iter().map(|s| s.to_string()).collect(),
+        margin_usd: margin,
+        leverage: 3,
+        order_usd: 25.0,
+        daily_loss_limit_pct: 5.0,
+        mode: SessionMode::Paper,
+        target_volume_usd: None,
+        origin: Default::default(),
+    }
 }
 
 struct Sim {
@@ -47,7 +56,8 @@ impl Sim {
     }
 
     fn book(&mut self, m: &str, bid: f64, ask: f64) {
-        let ev = MarketEvent::Book { market: m.into(), recv_ms: self.now, block_ts_ms: None, block: None, best_bid: bid, bid_sz: 0.5, best_ask: ask, ask_sz: 0.5 };
+        let ev =
+            MarketEvent::Book { market: m.into(), recv_ms: self.now, block_ts_ms: None, block: None, best_bid: bid, bid_sz: 0.5, best_ask: ask, ask_sz: 0.5 };
         self.market(ev);
     }
 
@@ -163,7 +173,6 @@ fn mark_index_divergence_and_feed_silence_trip_it_too() {
     s.run(500);
     assert!(s.core.state.is_final());
     assert!(s.core.snapshot(s.now).reason.contains("divergence"));
-
 }
 
 #[test]

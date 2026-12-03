@@ -1,0 +1,3 @@
+# Matches the hand-formatted style the code started with: wide lines, compact literals.
+max_width = 160
+use_small_heuristics = "Max"

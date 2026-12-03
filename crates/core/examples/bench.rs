@@ -33,12 +33,5 @@ fn main() {
     }
     lat.sort_unstable();
     let pct = |p: f64| lat[((lat.len() as f64 * p) as usize).min(lat.len() - 1)];
-    println!(
-        "{} decisions: p50 {} ns, p99 {} ns, max {} ns ({} quoted)",
-        lat.len(),
-        pct(0.50),
-        pct(0.99),
-        lat[lat.len() - 1],
-        quoted
-    );
+    println!("{} decisions: p50 {} ns, p99 {} ns, max {} ns ({} quoted)", lat.len(), pct(0.50), pct(0.99), lat[lat.len() - 1], quoted);
 }

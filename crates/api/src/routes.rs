@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use alloy_primitives::{Address, Bytes};
 use alloy_primitives::hex;
+use alloy_primitives::{Address, Bytes};
 use alloy_sol_types::SolCall;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Query, State};
@@ -303,8 +303,14 @@ fn call_json(c: &Call) -> Value {
 async fn account(State(s): State<AppState>, Authed(w): Authed) -> ApiResult<Json<Value>> {
     let (Some(rest), Some(rpc)) = (&s.rest, &s.rpc) else { return Err(ApiError::unavailable("PopDEX reads are off on this server")) };
     let addr = address(&w)?;
-    let (bal, settings, agents, positions, orders, bound) =
-        tokio::join!(rest.usdt_balance(addr), rest.settings(addr), rest.agents(addr), rest.positions(addr), rest.open_orders(addr), rpc.referral_bound_code(addr));
+    let (bal, settings, agents, positions, orders, bound) = tokio::join!(
+        rest.usdt_balance(addr),
+        rest.settings(addr),
+        rest.agents(addr),
+        rest.positions(addr),
+        rest.open_orders(addr),
+        rpc.referral_bound_code(addr)
+    );
     let err = |e: pinmaker_popdex::Error| json!({"error": e.to_string()});
     let available = bal.as_ref().ok().and_then(|b| b.get("available").and_then(f64_of)).unwrap_or(0.0);
     let balance = bal.map(|b| json!({"available": b["available"], "balance": b["balance"], "equity": b["equity"]})).unwrap_or_else(err);
@@ -411,8 +417,12 @@ async fn agents_prepare(State(s): State<AppState>, Authed(w): Authed) -> ApiResu
 async fn agents_confirm(State(s): State<AppState>, Authed(w): Authed) -> ApiResult<Json<Value>> {
     let rest = s.rest.as_ref().ok_or_else(|| ApiError::unavailable("PopDEX reads are off on this server"))?;
     let now = now_ms();
-    let listed: HashMap<String, (i64, bool)> =
-        rest.agents(address(&w)?).await?.into_iter().map(|r| (r.agent.to_lowercase(), (r.expires_at.parse().unwrap_or(0), r.is_expired.unwrap_or(false)))).collect();
+    let listed: HashMap<String, (i64, bool)> = rest
+        .agents(address(&w)?)
+        .await?
+        .into_iter()
+        .map(|r| (r.agent.to_lowercase(), (r.expires_at.parse().unwrap_or(0), r.is_expired.unwrap_or(false))))
+        .collect();
     let mut out = Vec::new();
     for a in s.store.agents(&w).await? {
         let next = match (a.status, listed.get(&a.address)) {
@@ -466,7 +476,13 @@ struct TxBody {
 fn setup_call(to: Address, data: &[u8]) -> ApiResult<()> {
     let sel: [u8; 4] = data.get(..4).and_then(|s| s.try_into().ok()).ok_or_else(|| ApiError::bad("calldata too short"))?;
     let ok = (to == precompile::ACCOUNT
-        && [IAccount::approveAgentCall::SELECTOR, IAccount::revokeAgentCall::SELECTOR, IAccount::replaceAgentCall::SELECTOR, IAccount::updateAgentExpirationCall::SELECTOR].contains(&sel))
+        && [
+            IAccount::approveAgentCall::SELECTOR,
+            IAccount::revokeAgentCall::SELECTOR,
+            IAccount::replaceAgentCall::SELECTOR,
+            IAccount::updateAgentExpirationCall::SELECTOR,
+        ]
+        .contains(&sel))
         || (to == precompile::REFERRAL && sel == IReferral::bindCall::SELECTOR);
     if !ok {
         return Err(ApiError::bad("only agent and referral setup calls can be prepared here"));
@@ -476,7 +492,13 @@ fn setup_call(to: Address, data: &[u8]) -> ApiResult<()> {
 
 fn user_action(s: &AppState, b: &TxBody) -> ApiResult<UserAction> {
     setup_call(b.to, &b.data)?;
-    Ok(UserAction { targetChainId: s.network.chain_id(), to: b.to, nonce: b.nonce, gasLimit: b.gas_limit.unwrap_or(eip712::DEFAULT_GAS_LIMIT), data: b.data.clone() })
+    Ok(UserAction {
+        targetChainId: s.network.chain_id(),
+        to: b.to,
+        nonce: b.nonce,
+        gasLimit: b.gas_limit.unwrap_or(eip712::DEFAULT_GAS_LIMIT),
+        data: b.data.clone(),
+    })
 }
 
 async fn tx_typed_data(State(s): State<AppState>, Authed(_): Authed, Json(b): Json<TxBody>) -> ApiResult<Json<Value>> {
@@ -486,7 +508,8 @@ async fn tx_typed_data(State(s): State<AppState>, Authed(_): Authed, Json(b): Js
 
 async fn tx_encode(State(s): State<AppState>, Authed(_): Authed, Json(b): Json<TxBody>) -> ApiResult<Json<Value>> {
     let action = user_action(&s, &b)?;
-    let sig = hex::decode(b.signature.as_deref().ok_or_else(|| ApiError::bad("signature is required"))?.trim_start_matches("0x")).map_err(|_| ApiError::bad("signature is not hex"))?;
+    let sig = hex::decode(b.signature.as_deref().ok_or_else(|| ApiError::bad("signature is required"))?.trim_start_matches("0x"))
+        .map_err(|_| ApiError::bad("signature is not hex"))?;
     let (raw, hash) = eip712::encode(&action, b.signature_chain_id, &sig).map_err(|e| ApiError::bad(e.to_string()))?;
     // the browser submits this to PopDEX's RPC itself
     Ok(Json(json!({"raw": raw, "hash": hash})))

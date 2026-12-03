@@ -2,9 +2,7 @@
 //! (each run uses a fresh schema), otherwise only the in-memory backend is tested.
 
 use pinmaker_store::crypto::{MasterKey, agent_aad};
-use pinmaker_store::{
-    AgentRecord, AgentRole, AgentStatus, Error, FillRecord, MemStore, PgStore, SessionMode, Store, XMention, XSettings, verify_audit_chain,
-};
+use pinmaker_store::{AgentRecord, AgentRole, AgentStatus, Error, FillRecord, MemStore, PgStore, SessionMode, Store, XMention, XSettings, verify_audit_chain};
 use serde_json::json;
 
 const W: &str = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8";
@@ -170,7 +168,14 @@ async fn exercise_x(store: &dyn Store) {
     };
     assert!(store.x_claim_mention(&m).await.unwrap());
     assert!(!store.x_claim_mention(&m).await.unwrap());
-    let done = XMention { wallet: Some(W.into()), command: Some("volume btc 50000".into()), outcome: "done".into(), reply_text: Some("Started".into()), reply_id: Some("1900000000000000002".into()), ..m.clone() };
+    let done = XMention {
+        wallet: Some(W.into()),
+        command: Some("volume btc 50000".into()),
+        outcome: "done".into(),
+        reply_text: Some("Started".into()),
+        reply_id: Some("1900000000000000002".into()),
+        ..m.clone()
+    };
     store.x_finish_mention(&m.tweet_id, &done).await.unwrap();
     let seen = store.x_mentions_for("111", 10).await.unwrap();
     assert_eq!((seen.len(), seen[0].outcome.as_str(), seen[0].reply_id.as_deref()), (1, "done", Some("1900000000000000002")));

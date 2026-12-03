@@ -70,14 +70,7 @@ impl Check {
     }
     fn done(self) {
         assert!(self.total > 0, "{}: no cases checked", self.name);
-        assert!(
-            self.bad.is_empty(),
-            "{}: {} of {} mismatches, first: {:#?}",
-            self.name,
-            self.bad.len(),
-            self.total,
-            &self.bad[..self.bad.len().min(5)]
-        );
+        assert!(self.bad.is_empty(), "{}: {} of {} mismatches, first: {:#?}", self.name, self.bad.len(), self.total, &self.bad[..self.bad.len().min(5)]);
         println!("{}: {} checks identical", self.name, self.total);
     }
 }
@@ -182,8 +175,7 @@ fn order_manager_matches_python() {
     let v = load("oms");
     let mut c = Check::new("oms");
     for run in v["runs"].as_array().unwrap() {
-        let ticks: HashMap<String, f64> =
-            run["ticks"].as_object().unwrap().iter().map(|(k, t)| (k.clone(), f(t))).collect();
+        let ticks: HashMap<String, f64> = run["ticks"].as_object().unwrap().iter().map(|(k, t)| (k.clone(), f(t))).collect();
         let mut oms = OrderManager::new(TxBudget::new(i(&run["per_min"]) as usize), ticks, i(&run["requote_ticks"]) as u32);
         for step in run["steps"].as_array().unwrap() {
             let s = step.as_array().unwrap();
@@ -200,10 +192,7 @@ fn order_manager_matches_python() {
                 "taker" => {
                     // the reference recorded side and size only inside the transaction
                     let want = &s[3];
-                    let (side, size) = want
-                        .as_array()
-                        .and_then(|a| a.first())
-                        .map_or((1, 0.0), |tx| (i(&tx[5][0]) as i8, f(&tx[5][1])));
+                    let (side, size) = want.as_array().and_then(|a| a.first()).map_or((1, 0.0), |tx| (i(&tx[5][0]) as i8, f(&tx[5][1])));
                     Some((oms.taker(i(&s[1]), s[2].as_str().unwrap(), side, size), want))
                 }
                 "ack" => {
@@ -227,10 +216,7 @@ fn order_manager_matches_python() {
                 format!("counters after {step}: {} {}", oms.tx_count, oms.budget_blocked)
             });
             if let Some(live) = state[2].as_array() {
-                let got: Vec<Value> = oms
-                    .open_orders()
-                    .map(|o| serde_json::json!([o.oid, o.state.as_str(), o.remaining]))
-                    .collect();
+                let got: Vec<Value> = oms.open_orders().map(|o| serde_json::json!([o.oid, o.state.as_str(), o.remaining])).collect();
                 c.eq(&got == live, || format!("orders after {step}: got {got:?}"));
             }
         }
@@ -252,17 +238,12 @@ fn kill_switch_matches_python() {
         });
         for step in case["seq"].as_array().unwrap() {
             let a = &step[1];
-            let feeds: Vec<(&str, Option<i64>)> =
-                a["last_feed_ms"].as_object().unwrap().iter().map(|(k, v)| (k.as_str(), v.as_i64())).collect();
-            let divs: Vec<(&str, Option<f64>)> =
-                a["mark_index_bps"].as_object().unwrap().iter().map(|(k, v)| (k.as_str(), v.as_f64())).collect();
-            let pos: Vec<(&str, f64)> =
-                a["positions_usd"].as_object().unwrap().iter().map(|(k, v)| (k.as_str(), f(v))).collect();
+            let feeds: Vec<(&str, Option<i64>)> = a["last_feed_ms"].as_object().unwrap().iter().map(|(k, v)| (k.as_str(), v.as_i64())).collect();
+            let divs: Vec<(&str, Option<f64>)> = a["mark_index_bps"].as_object().unwrap().iter().map(|(k, v)| (k.as_str(), v.as_f64())).collect();
+            let pos: Vec<(&str, f64)> = a["positions_usd"].as_object().unwrap().iter().map(|(k, v)| (k.as_str(), f(v))).collect();
             let d = g.check(i(&step[0]), f(&a["pnl_usd"]), &feeds, &divs, &pos, a["venue_connected"].as_bool().unwrap());
             let want = &step[2];
-            let ok = d.halt == want[0].as_bool().unwrap()
-                && d.flatten == want[1].as_bool().unwrap()
-                && d.reason == want[2].as_str().unwrap();
+            let ok = d.halt == want[0].as_bool().unwrap() && d.flatten == want[1].as_bool().unwrap() && d.reason == want[2].as_str().unwrap();
             c.eq(ok, || format!("{step}: got {d:?}"));
         }
     }
@@ -303,9 +284,7 @@ fn full_strategy_replay_matches_python() {
                 continue;
             }
             let q = s.desired(t, "SYNTH");
-            let ok = quotes_eq(&q, want)
-                && close(s.position("SYNTH"), f(&want[2]))
-                && close(s.taker_exit_size("SYNTH"), f(&want[3]));
+            let ok = quotes_eq(&q, want) && close(s.position("SYNTH"), f(&want[2])) && close(s.taker_exit_size("SYNTH"), f(&want[3]));
             c.eq(ok, || format!("{name} at {ev}: got {q:?} pos {}, want {want}", s.position("SYNTH")));
         }
     }

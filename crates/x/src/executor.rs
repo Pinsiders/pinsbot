@@ -140,7 +140,12 @@ impl Executor {
                 if self.recent_commands(&m.author_id, now).await >= self.cfg.per_user_per_hour {
                     return Handled { command: None, outcome: "rate_limited", wallet: None, reply: None };
                 }
-                return Handled { command: Some(format!("unreadable: {e}")), outcome: "refused", wallet: link.map(|l| l.wallet), reply: Some(Reply::text(replies::parse_failed(&e))) };
+                return Handled {
+                    command: Some(format!("unreadable: {e}")),
+                    outcome: "refused",
+                    wallet: link.map(|l| l.wallet),
+                    reply: Some(Reply::text(replies::parse_failed(&e))),
+                };
             }
         };
         let canon = cmd.to_string();
@@ -172,7 +177,8 @@ impl Executor {
             return Handled { command: Some(canon), outcome: "muted", wallet: Some(wallet), reply: None };
         }
         let done = |reply: Reply| Handled { command: Some(canon.clone()), outcome: "done", wallet: Some(wallet.clone()), reply: Some(reply) };
-        let refused = |reply: String| Handled { command: Some(canon.clone()), outcome: "refused", wallet: Some(wallet.clone()), reply: Some(Reply::text(reply)) };
+        let refused =
+            |reply: String| Handled { command: Some(canon.clone()), outcome: "refused", wallet: Some(wallet.clone()), reply: Some(Reply::text(reply)) };
 
         let handled = match &cmd {
             Command::Link { .. } => unreachable!("handled above"),
@@ -197,7 +203,12 @@ impl Executor {
             Command::Stop => match self.engine.stop(&wallet, "stopped from X", true).await {
                 Ok(_) => done(Reply::text(replies::stopping())),
                 Err(pinmaker_engine::Error::NotFound(_)) => refused(replies::no_session()),
-                Err(e) => Handled { command: Some(canon.clone()), outcome: "error", wallet: Some(wallet.clone()), reply: Some(Reply::text(replies::failed(&e.to_string()))) },
+                Err(e) => Handled {
+                    command: Some(canon.clone()),
+                    outcome: "error",
+                    wallet: Some(wallet.clone()),
+                    reply: Some(Reply::text(replies::failed(&e.to_string()))),
+                },
             },
             Command::Status => match self.engine.snapshot(&wallet).await.ok().flatten().filter(|s| !s.state.is_final()) {
                 Some(s) => {
@@ -210,12 +221,16 @@ impl Executor {
             },
             Command::Stats { market, range, .. } => match self.stats_card(&wallet, &settings, &link.handle, *market, *range, m, now).await {
                 Ok(reply) => done(reply),
-                Err(e) => Handled { command: Some(canon.clone()), outcome: "error", wallet: Some(wallet.clone()), reply: Some(Reply::text(replies::failed(&e))) },
+                Err(e) => {
+                    Handled { command: Some(canon.clone()), outcome: "error", wallet: Some(wallet.clone()), reply: Some(Reply::text(replies::failed(&e))) }
+                }
             },
             Command::Report => match self.report_card(&wallet, &link.handle, m).await {
                 Ok(Some(reply)) => done(reply),
                 Ok(None) => refused(replies::no_report()),
-                Err(e) => Handled { command: Some(canon.clone()), outcome: "error", wallet: Some(wallet.clone()), reply: Some(Reply::text(replies::failed(&e))) },
+                Err(e) => {
+                    Handled { command: Some(canon.clone()), outcome: "error", wallet: Some(wallet.clone()), reply: Some(Reply::text(replies::failed(&e))) }
+                }
             },
             Command::Tickets => {
                 let paper = settings.mode == SessionMode::Paper;
@@ -242,8 +257,18 @@ impl Executor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn start_volume(&self, wallet: &str, s: &pinmaker_store::XSettings, market: Market, target_usd: u64, order_usd: Option<u64>, now: i64, canon: &str) -> Handled {
-        let refused = |text: String| Handled { command: Some(canon.to_string()), outcome: "refused", wallet: Some(wallet.to_string()), reply: Some(Reply::text(text)) };
+    async fn start_volume(
+        &self,
+        wallet: &str,
+        s: &pinmaker_store::XSettings,
+        market: Market,
+        target_usd: u64,
+        order_usd: Option<u64>,
+        now: i64,
+        canon: &str,
+    ) -> Handled {
+        let refused =
+            |text: String| Handled { command: Some(canon.to_string()), outcome: "refused", wallet: Some(wallet.to_string()), reply: Some(Reply::text(text)) };
         let target = target_usd as f64;
         if target < MIN_TARGET_USD {
             return refused(replies::below_min(MIN_TARGET_USD));
@@ -272,14 +297,26 @@ impl Executor {
                 let per_hour = est.volume_per_day_usd / 24.0;
                 let est_hours = (per_hour > 0.0).then(|| target / per_hour);
                 let est_cost = Some((est.cost_per_million_usd[0] * target / 1e6, est.cost_per_million_usd[1] * target / 1e6));
-                let text = replies::started(&Started { market, target_usd, paper: s.mode == SessionMode::Paper, est_hours, est_cost, loss_limit_usd: cfg.max_loss_usd() });
+                let text = replies::started(&Started {
+                    market,
+                    target_usd,
+                    paper: s.mode == SessionMode::Paper,
+                    est_hours,
+                    est_cost,
+                    loss_limit_usd: cfg.max_loss_usd(),
+                });
                 tracing::info!("x: session {id} started for {wallet} ({canon})");
                 Handled { command: Some(canon.to_string()), outcome: "done", wallet: Some(wallet.to_string()), reply: Some(Reply::text(text)) }
             }
             Err(pinmaker_engine::Error::Conflict(_)) => refused(replies::already_running()),
             Err(pinmaker_engine::Error::Locked(_)) => refused(replies::live_locked()),
             Err(pinmaker_engine::Error::Invalid(msg)) => refused(replies::failed(&msg)),
-            Err(e) => Handled { command: Some(canon.to_string()), outcome: "error", wallet: Some(wallet.to_string()), reply: Some(Reply::text(replies::failed(&e.to_string()))) },
+            Err(e) => Handled {
+                command: Some(canon.to_string()),
+                outcome: "error",
+                wallet: Some(wallet.to_string()),
+                reply: Some(Reply::text(replies::failed(&e.to_string()))),
+            },
         }
     }
 
@@ -295,7 +332,16 @@ impl Executor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn stats_card(&self, wallet: &str, s: &pinmaker_store::XSettings, handle: &str, market: Option<Market>, range: Option<Range>, m: &Mention, now: i64) -> Result<Reply, String> {
+    async fn stats_card(
+        &self,
+        wallet: &str,
+        s: &pinmaker_store::XSettings,
+        handle: &str,
+        market: Option<Market>,
+        range: Option<Range>,
+        m: &Mention,
+        now: i64,
+    ) -> Result<Reply, String> {
         let _ = range; // the card shows today, the week, the epoch and all time together
         let mk = market.map(Market::symbol);
         let (epoch, _, _) = self.megapop().await;
@@ -315,8 +361,8 @@ impl Executor {
         };
         let cashback = all.fees_usd.max(0.0) * self.cfg.cashback_rate;
         let mo_cashback = all.markout_fees_usd.max(0.0) * self.cfg.cashback_rate;
-        let cost_per_million = (all.markout_volume_usd > 0.0 && all.fills >= 10)
-            .then(|| (all.markout_fees_usd - mo_cashback - all.markout_usd) / all.markout_volume_usd * 1e6);
+        let cost_per_million =
+            (all.markout_volume_usd > 0.0 && all.fills >= 10).then(|| (all.markout_fees_usd - mo_cashback - all.markout_usd) / all.markout_volume_usd * 1e6);
         let card = StatsCard {
             handle: handle.to_string(),
             paper,

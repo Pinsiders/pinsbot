@@ -81,7 +81,8 @@ pub fn spawn_reference_feeds(refs: &HashMap<String, String>, tv_url: &str) -> mp
     binance.sort();
     binance.dedup();
     if !binance.is_empty() {
-        let url = format!("wss://fstream.binance.com/public/stream?streams={}", binance.iter().map(|s| format!("{s}@bookTicker")).collect::<Vec<_>>().join("/"));
+        let url =
+            format!("wss://fstream.binance.com/public/stream?streams={}", binance.iter().map(|s| format!("{s}@bookTicker")).collect::<Vec<_>>().join("/"));
         let keys = binance.iter().map(|s| format!("binance_futures:{}", s.to_uppercase())).collect();
         pump(plain(&url), vec![], keys, parse_binance, tx.clone());
     }

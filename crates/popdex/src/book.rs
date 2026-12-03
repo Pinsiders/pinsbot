@@ -79,10 +79,7 @@ impl L2Book {
     }
 
     pub fn top(&self, n: usize) -> (Vec<Level>, Vec<Level>) {
-        (
-            self.bids.iter().rev().take(n).map(|(&k, &s)| (k, s)).collect(),
-            self.asks.iter().take(n).map(|(&k, &s)| (k, s)).collect(),
-        )
+        (self.bids.iter().rev().take(n).map(|(&k, &s)| (k, s)).collect(), self.asks.iter().take(n).map(|(&k, &s)| (k, s)).collect())
     }
 }
 

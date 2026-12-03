@@ -30,7 +30,16 @@ fn cfg() -> Arc<EngineConfig> {
 }
 
 fn plan(mode: SessionMode) -> SessionConfig {
-    SessionConfig { markets: vec!["BTCUSDT".into()], margin_usd: 1_000.0, leverage: 3, order_usd: 25.0, daily_loss_limit_pct: 5.0, mode, target_volume_usd: None, origin: Default::default() }
+    SessionConfig {
+        markets: vec!["BTCUSDT".into()],
+        margin_usd: 1_000.0,
+        leverage: 3,
+        order_usd: 25.0,
+        daily_loss_limit_pct: 5.0,
+        mode,
+        target_volume_usd: None,
+        origin: Default::default(),
+    }
 }
 
 fn book(bid: f64, ask: f64) -> MarketEvent {
@@ -90,7 +99,10 @@ async fn paper_session_end_to_end() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     // a sell trades through our bid
-    market.send(MarketEvent::Trade { market: "BTCUSDT".into(), recv_ms: now_ms(), block_ts_ms: None, exec_id: 1, px: bid - 3.0, sz: 1.0, side: -1 }).await.unwrap();
+    market
+        .send(MarketEvent::Trade { market: "BTCUSDT".into(), recv_ms: now_ms(), block_ts_ms: None, exec_id: 1, px: bid - 3.0, sz: 1.0, side: -1 })
+        .await
+        .unwrap();
     let snap = wait_for(&h, |s| s.totals.fills == 1).await;
     assert!(snap.markets[0].position > 0.0);
     // keep the book alive so the feed-silence check stays quiet

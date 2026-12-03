@@ -123,26 +123,13 @@ pub struct OrderManager {
 
 impl OrderManager {
     pub fn new(budget: TxBudget, ticks: HashMap<String, f64>, requote_ticks: u32) -> Self {
-        Self {
-            budget,
-            ticks,
-            requote_ticks,
-            orders: BTreeMap::new(),
-            next_oid: 1,
-            tx_count: 0,
-            budget_blocked: 0,
-            stale_since: HashMap::new(),
-        }
+        Self { budget, ticks, requote_ticks, orders: BTreeMap::new(), next_oid: 1, tx_count: 0, budget_blocked: 0, stale_since: HashMap::new() }
     }
 
     pub fn working(&self, market: &str, side: Option<i8>) -> Vec<u64> {
         self.orders
             .values()
-            .filter(|o| {
-                o.market == market
-                    && matches!(o.state, OrderState::Sent | OrderState::Live)
-                    && side.is_none_or(|s| o.side == s)
-            })
+            .filter(|o| o.market == market && matches!(o.state, OrderState::Sent | OrderState::Live) && side.is_none_or(|s| o.side == s))
             .map(|o| o.oid)
             .collect()
     }
@@ -165,11 +152,7 @@ impl OrderManager {
             for oid in self.working(market, Some(side)) {
                 let o = &self.orders[&oid];
                 let same = match target {
-                    Some(t) => {
-                        keep.is_none()
-                            && (o.px - t.px).abs() < f64::from(self.requote_ticks) * tick - 1e-12
-                            && o.remaining >= 0.5 * t.sz
-                    }
+                    Some(t) => keep.is_none() && (o.px - t.px).abs() < f64::from(self.requote_ticks) * tick - 1e-12 && o.remaining >= 0.5 * t.sz,
                     None => false,
                 };
                 if same {
@@ -196,14 +179,7 @@ impl OrderManager {
                     o.state = OrderState::CancelSent;
                 }
             }
-            let tx = Tx {
-                kind: TxKind::Cancel,
-                market: Some(market.to_string()),
-                send_ms: now,
-                places: vec![],
-                cancels: to_cancel,
-                taker: None,
-            };
+            let tx = Tx { kind: TxKind::Cancel, market: Some(market.to_string()), send_ms: now, places: vec![], cancels: to_cancel, taker: None };
             txs.push(self.send(tx));
         }
         if !to_place.is_empty() {
@@ -215,41 +191,17 @@ impl OrderManager {
             for (side, px, sz) in to_place {
                 let oid = self.next_oid;
                 self.next_oid += 1;
-                self.orders.insert(
-                    oid,
-                    BotOrder {
-                        oid,
-                        market: market.to_string(),
-                        side,
-                        px,
-                        sz,
-                        remaining: sz,
-                        state: OrderState::Sent,
-                        sent_ms: now,
-                    },
-                );
+                self.orders.insert(oid, BotOrder { oid, market: market.to_string(), side, px, sz, remaining: sz, state: OrderState::Sent, sent_ms: now });
                 places.push((oid, side, px, sz));
             }
-            let tx = Tx {
-                kind: TxKind::Place,
-                market: Some(market.to_string()),
-                send_ms: now,
-                places,
-                cancels: vec![],
-                taker: None,
-            };
+            let tx = Tx { kind: TxKind::Place, market: Some(market.to_string()), send_ms: now, places, cancels: vec![], taker: None };
             txs.push(self.send(tx));
         }
         txs
     }
 
     pub fn cancel_all(&mut self, now: i64) -> Vec<Tx> {
-        let live: Vec<u64> = self
-            .orders
-            .values()
-            .filter(|o| matches!(o.state, OrderState::Sent | OrderState::Live))
-            .map(|o| o.oid)
-            .collect();
+        let live: Vec<u64> = self.orders.values().filter(|o| matches!(o.state, OrderState::Sent | OrderState::Live)).map(|o| o.oid).collect();
         if live.is_empty() {
             return vec![];
         }
@@ -271,14 +223,7 @@ impl OrderManager {
         if size <= 0.0 || !self.budget.take(now) {
             return vec![];
         }
-        let tx = Tx {
-            kind: TxKind::Taker,
-            market: Some(market.to_string()),
-            send_ms: now,
-            places: vec![],
-            cancels: vec![],
-            taker: Some((side, size)),
-        };
+        let tx = Tx { kind: TxKind::Taker, market: Some(market.to_string()), send_ms: now, places: vec![], cancels: vec![], taker: Some((side, size)) };
         vec![self.send(tx)]
     }
 

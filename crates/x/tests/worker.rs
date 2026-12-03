@@ -71,14 +71,29 @@ impl Rig {
 
     async fn post_with_id(&mut self, author: &str, text: &str, id: &str) -> Option<pinmaker_x::Reply> {
         let before = self.replies.sent.lock().unwrap().len();
-        self.tx.send(Mention { tweet_id: id.into(), author_id: author.into(), author_handle: Some("alice".into()), text: text.into(), created_ms: now_ms() }).await.unwrap();
+        self.tx
+            .send(Mention { tweet_id: id.into(), author_id: author.into(), author_handle: Some("alice".into()), text: text.into(), created_ms: now_ms() })
+            .await
+            .unwrap();
         self.worker.step(now_ms()).await;
         let q = self.replies.sent.lock().unwrap();
         (q.len() > before).then(|| q.back().unwrap().1.clone())
     }
 
     async fn book(&self, bid: f64, ask: f64) {
-        self.market.send(MarketEvent::Book { market: "BTCUSDT".into(), recv_ms: now_ms(), block_ts_ms: None, block: None, best_bid: bid, bid_sz: 0.5, best_ask: ask, ask_sz: 0.5 }).await.unwrap();
+        self.market
+            .send(MarketEvent::Book {
+                market: "BTCUSDT".into(),
+                recv_ms: now_ms(),
+                block_ts_ms: None,
+                block: None,
+                best_bid: bid,
+                bid_sz: 0.5,
+                best_ask: ask,
+                ask_sz: 0.5,
+            })
+            .await
+            .unwrap();
     }
 }
 

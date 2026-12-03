@@ -3,13 +3,10 @@
 //! (approve, revoke and rotate agents) are built here too but never go through the agent
 //! signer.
 
-use alloy_primitives::{Address, B256, B64, Bytes, U256};
+use alloy_primitives::{Address, B64, B256, Bytes, U256};
 use alloy_sol_types::SolCall;
 
-use crate::abi::{
-    BatchPlaceOrderItem, IAccount, IOrder, IReferral, IUserConfig, OptionalBool, OptionalCategory, OptionalOrderCategory,
-    UpdateLeverageRequest,
-};
+use crate::abi::{BatchPlaceOrderItem, IAccount, IOrder, IReferral, IUserConfig, OptionalBool, OptionalCategory, OptionalOrderCategory, UpdateLeverageRequest};
 use crate::config::precompile;
 use crate::error::{Error, Result};
 use crate::fixed::{dec_to_u256, f64_to_u256};
@@ -94,8 +91,7 @@ pub fn batch_cancel_by_client_id(account: Address, symbol_id: u16, client_ids: &
     if client_ids.is_empty() {
         return Err(Error::Invalid("no orders to cancel".into()));
     }
-    let data = IOrder::batchCancelOrdersCall { account, symbolId: symbol_id, orderIds: vec![], clientOrderIds: client_ids.to_vec() }
-        .abi_encode();
+    let data = IOrder::batchCancelOrdersCall { account, symbolId: symbol_id, orderIds: vec![], clientOrderIds: client_ids.to_vec() }.abi_encode();
     Ok(Call { to: precompile::ORDER, data: data.into() })
 }
 
@@ -141,15 +137,9 @@ pub fn update_leverage(account: Address, symbol_id: u16, leverage: u8) -> Call {
 
 /// Wallet-signed: authorize a trade-only agent for `delegator` (single account, not global).
 pub fn approve_agent(agent: Address, delegator: Address, name: &str, expires_at_ms: u64, initial_nonce: u64) -> Result<Call> {
-    let data = IAccount::approveAgentCall {
-        agent,
-        delegator,
-        name: bytes32_ascii(name)?,
-        expiresAt: expires_at_ms,
-        initialNonce: initial_nonce,
-        isGlobal: false,
-    }
-    .abi_encode();
+    let data =
+        IAccount::approveAgentCall { agent, delegator, name: bytes32_ascii(name)?, expiresAt: expires_at_ms, initialNonce: initial_nonce, isGlobal: false }
+            .abi_encode();
     Ok(Call { to: precompile::ACCOUNT, data: data.into() })
 }
 
@@ -158,8 +148,7 @@ pub fn revoke_agent(agent: Address) -> Call {
 }
 
 pub fn replace_agent(old_agent: Address, new_agent: Address, expires_at_ms: u64, initial_nonce: u64) -> Call {
-    let data = IAccount::replaceAgentCall { oldAgent: old_agent, newAgent: new_agent, expiresAt: expires_at_ms, initialNonce: initial_nonce }
-        .abi_encode();
+    let data = IAccount::replaceAgentCall { oldAgent: old_agent, newAgent: new_agent, expiresAt: expires_at_ms, initialNonce: initial_nonce }.abi_encode();
     Call { to: precompile::ACCOUNT, data: data.into() }
 }
 

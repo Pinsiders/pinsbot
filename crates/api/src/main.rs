@@ -195,14 +195,18 @@ async fn build(c: &Common, live: bool) -> Result<Built, String> {
     );
     // BTC and ETH get a message every ~100 ms: 6 s of silence means a dead socket, and the
     // reconnect lands before the 10 s kill switch. US index books can be quiet: 30 s.
-    let markets: Vec<(String, Duration)> = config
-        .markets
-        .values()
-        .map(|m| (m.symbol.clone(), Duration::from_secs(if m.session == "crypto" { 6 } else { 30 })))
-        .collect();
+    let markets: Vec<(String, Duration)> =
+        config.markets.values().map(|m| (m.symbol.clone(), Duration::from_secs(if m.session == "crypto" { 6 } else { 30 }))).collect();
     let refs: HashMap<String, String> = config.markets.values().filter_map(|m| Some((m.symbol.clone(), m.reference.clone()?))).collect();
     let inputs = EngineInputs { market: spawn_market_feeds_with(net, &markets), refs: spawn_reference_feeds(&refs, &c.tv_feed) };
-    let deps = EngineDeps { config: config.clone(), network: net, store: store.clone(), paper: PaperConfig::default(), scheduler: SchedulerConfig::default(), live: live_deps };
+    let deps = EngineDeps {
+        config: config.clone(),
+        network: net,
+        store: store.clone(),
+        paper: PaperConfig::default(),
+        scheduler: SchedulerConfig::default(),
+        live: live_deps,
+    };
     let engine = spawn_engine(deps, inputs).await;
     Ok(Built { engine, store, config, network: net, rest, rpc, master })
 }
@@ -232,7 +236,12 @@ async fn x_state(a: &ServeArgs, b: &Built) -> Result<Option<pinmaker_api::XState
         store: b.store.clone(),
         engine_config: b.config.clone(),
         rpc: Some(b.rpc.clone()),
-        cfg: pinmaker_x::ExecutorConfig { bot_handle: a.x_handle.clone(), per_user_per_hour: 20, cashback_rate, usd_per_ticket: b.config.estimate.usd_per_ticket },
+        cfg: pinmaker_x::ExecutorConfig {
+            bot_handle: a.x_handle.clone(),
+            per_user_per_hour: 20,
+            cashback_rate,
+            usd_per_ticket: b.config.estimate.usd_per_ticket,
+        },
     };
     tracing::info!("Pinmaker on X: simulator for @{} (cashback rate {:.0}%)", a.x_handle, cashback_rate * 100.0);
     Ok(Some(pinmaker_api::XState { executor: Arc::new(executor), mode, bot_handle: a.x_handle.clone(), cards: Mutex::new(Default::default()) }))
@@ -281,7 +290,13 @@ async fn run_watchdog(a: WatchdogArgs) -> Result<(), String> {
     let master = Arc::new(MasterKey::from_env().map_err(|e| e.to_string())?);
     let rpc = RpcClient::new(net, shared_budget(700), SendGate::from_env(net)).map_err(|e| e.to_string())?;
     tracing::info!("watchdog on {} polling {}", net.name(), a.health_url);
-    watchdog::run(watchdog::WatchdogConfig { health_url: a.health_url, stale_after_ms: a.stale_after_ms, poll_ms: a.poll_ms, network: net }, store, master, Arc::new(rpc)).await;
+    watchdog::run(
+        watchdog::WatchdogConfig { health_url: a.health_url, stale_after_ms: a.stale_after_ms, poll_ms: a.poll_ms, network: net },
+        store,
+        master,
+        Arc::new(rpc),
+    )
+    .await;
     Ok(())
 }
 
@@ -351,7 +366,11 @@ async fn paper(a: PaperArgs) -> Result<(), String> {
     let s = last.ok_or("no snapshot")?;
     println!("{}", line(&s));
     let health = b.engine.health().await.map_err(|e| e.to_string())?;
-    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"session": s, "feeds": health.feeds, "refs": health.refs, "scheduler": health.paper_scheduler})).unwrap_or_default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({"session": s, "feeds": health.feeds, "refs": health.refs, "scheduler": health.paper_scheduler}))
+            .unwrap_or_default()
+    );
     let audit = b.store.audit_all().await.map_err(|e| e.to_string())?;
     println!("audit entries {} | chain {:?}", audit.len(), pinmaker_store::verify_audit_chain(&audit));
     Ok(())
@@ -372,7 +391,8 @@ async fn x_sim(a: XSimArgs) -> Result<(), String> {
     if let Some(url) = v["card_url"].as_str() {
         println!("card:    {}{url}", a.api.trim_end_matches('/'));
         if let Some(path) = a.save {
-            let png = http.get(format!("{}{url}", a.api.trim_end_matches('/'))).send().await.map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?;
+            let png =
+                http.get(format!("{}{url}", a.api.trim_end_matches('/'))).send().await.map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?;
             std::fs::write(&path, &png).map_err(|e| e.to_string())?;
             println!("saved:   {}", path.display());
         }

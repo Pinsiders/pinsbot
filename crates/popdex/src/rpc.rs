@@ -65,12 +65,7 @@ impl RpcClient {
 
     async fn call_raw(&self, method: &str, params: Value) -> Result<(Value, reqwest::header::HeaderMap)> {
         self.budget.lock().expect("budget lock").allow(false, Instant::now())?;
-        let resp = self
-            .http
-            .post(&self.url)
-            .json(&json!({"jsonrpc": "2.0", "id": "1", "method": method, "params": params}))
-            .send()
-            .await?;
+        let resp = self.http.post(&self.url).json(&json!({"jsonrpc": "2.0", "id": "1", "method": method, "params": params})).send().await?;
         let status = resp.status();
         let headers = resp.headers().clone();
         let now = Instant::now();
@@ -169,9 +164,7 @@ impl RpcClient {
     }
 
     pub async fn megapop_tickets(&self, epoch: u16, account: Address) -> Result<u64> {
-        let out = self
-            .eth_call(precompile::MEGAPOP, IMegaPop::getAccountTicketCountCall { epoch, account }.abi_encode().into())
-            .await?;
+        let out = self.eth_call(precompile::MEGAPOP, IMegaPop::getAccountTicketCountCall { epoch, account }.abi_encode().into()).await?;
         Ok(IMegaPop::getAccountTicketCountCall::abi_decode_returns(&out)?)
     }
 }

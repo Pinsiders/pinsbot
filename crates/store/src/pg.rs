@@ -6,8 +6,8 @@ use sqlx::Row;
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 
 use crate::{
-    AUDIT_GENESIS, AgentRecord, AgentRole, AgentStatus, AuditEntry, Error, FillRecord, FillTotals, Result, Sealed, SessionMode,
-    SessionRecord, Store, XLink, XMention, XSettings, audit_hash,
+    AUDIT_GENESIS, AgentRecord, AgentRole, AgentStatus, AuditEntry, Error, FillRecord, FillTotals, Result, Sealed, SessionMode, SessionRecord, Store, XLink,
+    XMention, XSettings, audit_hash,
 };
 
 /// Serializes audit appends so sequence numbers and the hash chain never fork.

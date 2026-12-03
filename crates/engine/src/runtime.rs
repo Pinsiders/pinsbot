@@ -370,9 +370,8 @@ impl Engine {
                 return Err(Error::Capacity(format!("this server can follow at most {MAX_WALLETS_PER_IP} live accounts")));
             }
             let agents = self.deps.store.agents(&wallet).await?;
-            let usable = |role: AgentRole| {
-                agents.iter().find(|a| a.role == role && a.status == AgentStatus::Active && a.expires_at_ms > now + MIN_AGENT_VALIDITY_MS)
-            };
+            let usable =
+                |role: AgentRole| agents.iter().find(|a| a.role == role && a.status == AgentStatus::Active && a.expires_at_ms > now + MIN_AGENT_VALIDITY_MS);
             let trading = usable(AgentRole::Trading).ok_or_else(|| Error::Invalid("approve the trading agent first".into()))?;
             usable(AgentRole::Safety).ok_or_else(|| Error::Invalid("approve the safety agent first".into()))?;
             let signer = load_signer(&live.master, trading, self.deps.network)?;
@@ -534,8 +533,7 @@ impl Engine {
     }
 
     fn refresh_account_feed(&mut self) {
-        let mut wallets: Vec<Address> =
-            self.sessions.values().filter(|s| s.mode == SessionMode::Live).filter_map(|s| s.wallet.parse().ok()).collect();
+        let mut wallets: Vec<Address> = self.sessions.values().filter(|s| s.mode == SessionMode::Live).filter_map(|s| s.wallet.parse().ok()).collect();
         wallets.sort();
         if wallets == self.account_wallets {
             return;
@@ -607,7 +605,12 @@ impl Engine {
             let snap = s.snapshot(now);
             let _ = self.snapshots.send(snap.clone());
             let _ = self.persist.send(Persist::Finish { id, ts: now, state: s.state.as_str().to_string(), reason: snap.reason.clone(), stats: s.summary(now) });
-            self.audit(now, Some(&s.wallet), "session.finished", json!({"session": id, "state": s.state.as_str(), "volume_usd": snap.totals.volume_usd, "flat_verified": snap.flat_verified}));
+            self.audit(
+                now,
+                Some(&s.wallet),
+                "session.finished",
+                json!({"session": id, "state": s.state.as_str(), "volume_usd": snap.totals.volume_usd, "flat_verified": snap.flat_verified}),
+            );
             let leftovers = if s.mode == SessionMode::Live { self.live_sched.remove(id) } else { self.paper_sched.remove(id) };
             if !leftovers.is_empty() {
                 tracing::warn!("session {id} finished with {} unsent transactions", leftovers.len());

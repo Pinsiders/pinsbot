@@ -133,10 +133,7 @@ impl AgentSigner {
             value: U256::ZERO,
             input: call.data.clone(),
         };
-        let sig = self
-            .key
-            .sign_hash_sync(&tx.signature_hash())
-            .map_err(|e| Error::SignerRefused(format!("signing failed: {e}")))?;
+        let sig = self.key.sign_hash_sync(&tx.signature_hash()).map_err(|e| Error::SignerRefused(format!("signing failed: {e}")))?;
         let envelope: TxEnvelope = tx.into_signed(sig).into();
         let raw: Bytes = envelope.encoded_2718().into();
         Ok(SignedTx { hash: *envelope.tx_hash(), raw, nonce })

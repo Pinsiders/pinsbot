@@ -162,10 +162,7 @@ mod tests {
             sl_execute_order_type: 1,
             ..Default::default()
         };
-        assert_eq!(
-            hex(v2.pack(Function::PlaceOrderWithTpsl).unwrap()),
-            format!("0201000100000000{}01010101{}", "0".repeat(20), "0".repeat(20))
-        );
+        assert_eq!(hex(v2.pack(Function::PlaceOrderWithTpsl).unwrap()), format!("0201000100000000{}01010101{}", "0".repeat(20), "0".repeat(20)));
     }
 
     #[test]

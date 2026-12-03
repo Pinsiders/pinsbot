@@ -62,15 +62,11 @@ impl SessionCalendar {
     }
 
     fn intervals_for(&self, date: NaiveDate) -> &[Interval] {
-        self.holidays
-            .get(&date)
-            .map_or_else(|| self.weekly[date.weekday().num_days_from_monday() as usize].as_slice(), Vec::as_slice)
+        self.holidays.get(&date).map_or_else(|| self.weekly[date.weekday().num_days_from_monday() as usize].as_slice(), Vec::as_slice)
     }
 
     pub fn is_open(&self, t_ms: i64) -> bool {
-        let Some(utc) = DateTime::<Utc>::from_timestamp_millis(t_ms) else {
-            return false;
-        };
+        let Some(utc) = DateTime::<Utc>::from_timestamp_millis(t_ms) else { return false };
         let local = utc.with_timezone(&self.tz);
         let ms = i64::from(local.num_seconds_from_midnight()) * 1000 + i64::from(local.nanosecond() / 1_000_000);
         let ms = ms.min(DAY_MS - 1);
