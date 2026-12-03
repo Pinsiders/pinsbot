@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::{
-    AUDIT_GENESIS, AgentRecord, AgentStatus, AuditEntry, Error, FillRecord, Result, SessionMode, SessionRecord, Store, audit_hash,
+    AUDIT_GENESIS, AgentRecord, AgentStatus, AuditEntry, Error, FillRecord, FillTotals, Result, SessionMode, SessionRecord, Store, XLink,
+    XMention, XSettings, audit_hash,
 };
 
 #[derive(Default)]
@@ -18,6 +19,12 @@ struct Inner {
     fills: Vec<FillRecord>,
     audit: Vec<AuditEntry>,
     nonces: HashMap<String, (i64, Option<i64>)>,
+    x_links: Vec<XLink>,
+    /// code -> (wallet, expires_ms, used_ms)
+    x_codes: HashMap<String, (String, i64, Option<i64>)>,
+    x_settings: HashMap<String, XSettings>,
+    x_mentions: Vec<XMention>,
+    x_cursor: Option<String>,
 }
 
 #[derive(Default)]
@@ -178,6 +185,116 @@ impl Store for MemStore {
             return Err(Error::Conflict("nonce exists".into()));
         }
         g.nonces.insert(nonce.to_string(), (now_ms, None));
+        Ok(())
+    }
+
+    async fn fill_totals(&self, wallet: &str, since_ms: i64, mode: Option<SessionMode>, market: Option<&str>) -> Result<FillTotals> {
+        let g = self.lock();
+        let mut t = FillTotals::default();
+        let in_mode = |sid: i64| mode.is_none_or(|m| g.sessions.iter().any(|s| s.id == sid && s.mode == m));
+        for f in g.fills.iter().filter(|f| f.wallet == wallet && f.ts_ms >= since_ms && in_mode(f.session_id) && market.is_none_or(|m| f.market == m)) {
+            let notional = f.px * f.qty;
+            t.fills += 1;
+            t.volume_usd += notional;
+            if f.maker {
+                t.maker_volume_usd += notional;
+            }
+            t.fees_usd += f.fee;
+            if let Some(m) = f.markout_5s {
+                t.markout_usd += m;
+                t.markout_volume_usd += notional;
+                t.markout_fees_usd += f.fee;
+            }
+        }
+        Ok(t)
+    }
+
+    async fn x_issue_code(&self, code: &str, wallet: &str, now_ms: i64, ttl_ms: i64) -> Result<()> {
+        let mut g = self.lock();
+        if !g.users.contains_key(wallet) {
+            return Err(Error::NotFound(format!("user {wallet}")));
+        }
+        if g.x_codes.contains_key(code) {
+            return Err(Error::Conflict("code exists".into()));
+        }
+        g.x_codes.insert(code.to_string(), (wallet.to_string(), now_ms + ttl_ms, None));
+        Ok(())
+    }
+
+    async fn x_redeem_code(&self, code: &str, x_user_id: &str, handle: &str, now_ms: i64) -> Result<Option<XLink>> {
+        let mut g = self.lock();
+        let wallet = match g.x_codes.get_mut(code) {
+            Some((wallet, expires, used @ None)) if now_ms <= *expires => {
+                *used = Some(now_ms);
+                wallet.clone()
+            }
+            _ => return Ok(None),
+        };
+        g.x_links.retain(|l| l.x_user_id != x_user_id && l.wallet != wallet);
+        let link = XLink { x_user_id: x_user_id.to_string(), wallet, handle: handle.to_string(), linked_ms: now_ms };
+        g.x_links.push(link.clone());
+        Ok(Some(link))
+    }
+
+    async fn x_link_by_user(&self, x_user_id: &str) -> Result<Option<XLink>> {
+        Ok(self.lock().x_links.iter().find(|l| l.x_user_id == x_user_id).cloned())
+    }
+
+    async fn x_link_by_wallet(&self, wallet: &str) -> Result<Option<XLink>> {
+        Ok(self.lock().x_links.iter().find(|l| l.wallet == wallet).cloned())
+    }
+
+    async fn x_unlink(&self, wallet: &str) -> Result<bool> {
+        let mut g = self.lock();
+        let n = g.x_links.len();
+        g.x_links.retain(|l| l.wallet != wallet);
+        Ok(g.x_links.len() != n)
+    }
+
+    async fn x_settings(&self, wallet: &str) -> Result<XSettings> {
+        Ok(self.lock().x_settings.get(wallet).cloned().unwrap_or_default())
+    }
+
+    async fn x_put_settings(&self, wallet: &str, s: &XSettings, _now_ms: i64) -> Result<()> {
+        let mut g = self.lock();
+        if !g.users.contains_key(wallet) {
+            return Err(Error::NotFound(format!("user {wallet}")));
+        }
+        g.x_settings.insert(wallet.to_string(), s.clone());
+        Ok(())
+    }
+
+    async fn x_claim_mention(&self, m: &XMention) -> Result<bool> {
+        let mut g = self.lock();
+        if g.x_mentions.iter().any(|x| x.tweet_id == m.tweet_id) {
+            return Ok(false);
+        }
+        g.x_mentions.push(m.clone());
+        Ok(true)
+    }
+
+    async fn x_finish_mention(&self, tweet_id: &str, m: &XMention) -> Result<()> {
+        let mut g = self.lock();
+        let x = g.x_mentions.iter_mut().find(|x| x.tweet_id == tweet_id).ok_or_else(|| Error::NotFound(format!("mention {tweet_id}")))?;
+        *x = m.clone();
+        Ok(())
+    }
+
+    async fn x_mentions_for(&self, author_id: &str, limit: i64) -> Result<Vec<XMention>> {
+        let g = self.lock();
+        let mut v: Vec<_> = g.x_mentions.iter().filter(|m| m.author_id == author_id).cloned().collect();
+        // newest first; posts from the same millisecond by post id (ids grow with time)
+        v.sort_by(|a, b| (b.received_ms, b.tweet_id.len(), &b.tweet_id).cmp(&(a.received_ms, a.tweet_id.len(), &a.tweet_id)));
+        v.truncate(limit.max(0) as usize);
+        Ok(v)
+    }
+
+    async fn x_cursor(&self) -> Result<Option<String>> {
+        Ok(self.lock().x_cursor.clone())
+    }
+
+    async fn x_set_cursor(&self, since_id: &str) -> Result<()> {
+        self.lock().x_cursor = Some(since_id.to_string());
         Ok(())
     }
 

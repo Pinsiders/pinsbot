@@ -3,8 +3,9 @@ import type { ReactNode } from 'react';
 
 import { HowItWorks } from '@/components/landing/HowItWorks';
 import { PinmakerHero } from '@/components/hero/PinmakerHero';
-import { ButtonLink, Card, Pill, SectionHead, StatRow } from '@/components/ui';
+import { ButtonLink, Card, Code, Pill, SectionHead, StatRow } from '@/components/ui';
 import { usdWhole } from '@/lib/format';
+import { X_HANDLE } from '@/lib/x';
 import { feeTerms } from '@/lib/server/api';
 
 export const revalidate = 60;
@@ -12,6 +13,17 @@ export const revalidate = 60;
 /** VIP 0 maker fee per $1M, and what a typical PopDEX volume bot adds (Phase 0 research). */
 const MAKER_PER_MILLION = 100;
 const TYPICAL_BOT_PER_MILLION = 110; // $80 maker fee after a 20% referral discount, plus a 0.003% bot fee ($30)
+
+/** [command, what it does, other ways to write it] */
+const COMMANDS: [string, string, string | null][] = [
+  ['vol btc 50k', 'Make $50,000 of volume on BTC, then stop flat', 'btc 50k vol, vol popdex eth 25,000'],
+  ['stats', 'How much volume you made, as an image', 'vol, how much vol today'],
+  ['report', 'What your last session did and cost, as an image', null],
+  ['status', 'The running session, in one line', null],
+  ['stop', 'Cancel every order, close, and confirm flat', null],
+  ['tickets', 'Your Pop Tickets this epoch', null],
+  ['help', 'The commands, in a reply', 'mute, unmute, unlink'],
+];
 
 const FAQ: { q: string; a: ReactNode }[] = [
   {
@@ -34,6 +46,10 @@ const FAQ: { q: string; a: ReactNode }[] = [
     q: 'Can I try it without risking funds?',
     a: 'Yes. Paper sessions run the same engine on live PopDEX prices with simulated fills. You only sign in; nothing is approved or deposited.',
   },
+  {
+    q: 'What does linking my X account give Pinmaker?',
+    a: 'Nothing on X. You post a one-time code from your account, which proves the account is yours. Pinmaker then acts on your own posts only, inside the limits you set in the cabinet, and you can mute or unlink at any time.',
+  },
 ];
 
 export default async function Home(): Promise<ReactNode> {
@@ -45,22 +61,23 @@ export default async function Home(): Promise<ReactNode> {
     <div className="flex flex-col gap-[22px]">
       <section className="flex flex-col gap-4 pt-8">
         <div className="pd-rise">
-          <Pill>Volume on PopDEX</Pill>
+          <Pill>Volume on PopDEX, by post</Pill>
         </div>
         <h1 className="pd-display pd-rise max-w-[760px] [text-wrap:balance]">
-          Volume for Pop Tickets, <em>without</em> a bot fee
+          Make volume with one <em>post</em> on X
         </h1>
         <p className="pd-body pd-rise max-w-form">
-          Pinmaker quotes maker orders for you on BTC, ETH, US500 and US100 through a key that can only trade. No Pinmaker fee: you pay
+          Mention <span className="pd-mono text-text">@{X_HANDLE}</span> with <span className="pd-mono text-text">vol btc 50k</span>. Pinmaker quotes maker
+          orders on your own PopDEX account until the volume is done, then stops flat. Ask for your stats or the report any time. No Pinmaker fee: you pay
           only PopDEX&apos;s trading fees{back > 0 ? `, and get ${back}% of them back through Pinsider` : ''}.
         </p>
         <div className="pd-rise flex flex-wrap gap-3 pt-1">
           <ButtonLink href="/start">
-            Start
+            Link your X account
             <ArrowRight size={14} strokeWidth={2.6} aria-hidden="true" />
           </ButtonLink>
-          <ButtonLink href="/fees" variant="ghost">
-            See the fees
+          <ButtonLink href="#commands" variant="ghost">
+            See the commands
           </ButtonLink>
         </div>
       </section>
@@ -77,6 +94,29 @@ export default async function Home(): Promise<ReactNode> {
           { label: 'Markets', value: '4', sub: 'BTC, ETH, US500, US100' },
         ]}
       />
+
+      <section id="commands" className="scroll-mt-24">
+        <SectionHead
+          pill="Commands"
+          title="Fixed words, any order"
+          lead="Case and word order do not matter, vol and volume both work, and amounts can be 50k, 50000 or 50,000."
+        />
+        <Card>
+          <div className="relative z-[1]">
+            {COMMANDS.map(([cmd, what, also]) => (
+              <div key={cmd} className="pd-kv flex-wrap">
+                <span className="flex flex-wrap items-center gap-2">
+                  <Code>
+                    @{X_HANDLE} {cmd}
+                  </Code>
+                  {also ? <span className="text-[12px] text-dim">also {also}</span> : null}
+                </span>
+                <span className="pd-body text-right text-[14px]">{what}</span>
+              </div>
+            ))}
+          </div>
+        </Card>
+      </section>
 
       <HowItWorks />
 

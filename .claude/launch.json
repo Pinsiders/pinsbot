@@ -31,7 +31,9 @@
       "runtimeArgs": [
         "serve",
         "--network",
-        "mainnet"
+        "mainnet",
+        "--x",
+        "sim"
       ],
       "port": 8787,
       "url": "http://127.0.0.1:8787"

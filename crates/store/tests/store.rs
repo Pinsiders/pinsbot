@@ -3,7 +3,7 @@
 
 use pinmaker_store::crypto::{MasterKey, agent_aad};
 use pinmaker_store::{
-    AgentRecord, AgentRole, AgentStatus, Error, FillRecord, MemStore, PgStore, SessionMode, Store, verify_audit_chain,
+    AgentRecord, AgentRole, AgentStatus, Error, FillRecord, MemStore, PgStore, SessionMode, Store, XMention, XSettings, verify_audit_chain,
 };
 use serde_json::json;
 
@@ -123,9 +123,81 @@ async fn exercise(store: &dyn Store) {
     assert_eq!(store.audit_for(W, 3).await.unwrap().iter().map(|e| e.seq).collect::<Vec<_>>(), vec![5, 4, 3]);
 }
 
+async fn exercise_x(store: &dyn Store) {
+    const W3: &str = "0x90f79bf6eb2c4f870365e785982e1f101e93b906";
+    store.upsert_user(W3, 10).await.unwrap();
+
+    // a code links once, only while fresh
+    store.x_issue_code("PM7K4Q", W, 1_000, 900_000).await.unwrap();
+    store.x_issue_code("PMOLD1", W, 1_000, 900_000).await.unwrap();
+    assert!(store.x_redeem_code("PMOLD1", "111", "alice", 1_000 + 900_001).await.unwrap().is_none(), "expired");
+    let link = store.x_redeem_code("PM7K4Q", "111", "alice", 2_000).await.unwrap().unwrap();
+    assert_eq!((link.wallet.as_str(), link.handle.as_str()), (W, "alice"));
+    assert!(store.x_redeem_code("PM7K4Q", "222", "mallory", 2_001).await.unwrap().is_none(), "used");
+    assert!(store.x_redeem_code("NOPE", "222", "mallory", 2_001).await.unwrap().is_none());
+    assert_eq!(store.x_link_by_user("111").await.unwrap().unwrap().wallet, W);
+    assert_eq!(store.x_link_by_wallet(W).await.unwrap().unwrap().x_user_id, "111");
+
+    // relinking replaces the older link on either side: one X per wallet, one wallet per X
+    store.x_issue_code("PMW3AB", W3, 3_000, 900_000).await.unwrap();
+    store.x_redeem_code("PMW3AB", "111", "alice", 3_001).await.unwrap().unwrap();
+    assert!(store.x_link_by_wallet(W).await.unwrap().is_none(), "the X account moved to W3");
+    assert_eq!(store.x_link_by_user("111").await.unwrap().unwrap().wallet, W3);
+    assert!(store.x_unlink(W3).await.unwrap());
+    assert!(!store.x_unlink(W3).await.unwrap());
+    assert!(store.x_link_by_user("111").await.unwrap().is_none());
+
+    // settings round-trip, with defaults when unset
+    assert_eq!(store.x_settings(W).await.unwrap(), XSettings::default());
+    let s = XSettings { max_target_usd: 20_000.0, muted: true, ..XSettings::default() };
+    store.x_put_settings(W, &s, 4_000).await.unwrap();
+    assert_eq!(store.x_settings(W).await.unwrap(), s);
+
+    // a mention is claimed once, then finished; never acted on twice
+    let m = XMention {
+        tweet_id: "1900000000000000001".into(),
+        author_id: "111".into(),
+        author_handle: Some("alice".into()),
+        wallet: None,
+        text: "@pinmaker vol btc 50k".into(),
+        created_ms: 5_000,
+        received_ms: 5_100,
+        command: None,
+        outcome: "processing".into(),
+        reply_text: None,
+        reply_id: None,
+        card: None,
+    };
+    assert!(store.x_claim_mention(&m).await.unwrap());
+    assert!(!store.x_claim_mention(&m).await.unwrap());
+    let done = XMention { wallet: Some(W.into()), command: Some("volume btc 50000".into()), outcome: "done".into(), reply_text: Some("Started".into()), reply_id: Some("1900000000000000002".into()), ..m.clone() };
+    store.x_finish_mention(&m.tweet_id, &done).await.unwrap();
+    let seen = store.x_mentions_for("111", 10).await.unwrap();
+    assert_eq!((seen.len(), seen[0].outcome.as_str(), seen[0].reply_id.as_deref()), (1, "done", Some("1900000000000000002")));
+
+    assert_eq!(store.x_cursor().await.unwrap(), None);
+    store.x_set_cursor("1900000000000000001").await.unwrap();
+    store.x_set_cursor("1900000000000000009").await.unwrap();
+    assert_eq!(store.x_cursor().await.unwrap().as_deref(), Some("1900000000000000009"));
+
+    // fill totals: one maker fill with a markout, recorded in exercise()
+    let t = store.fill_totals(W, 0, None, None).await.unwrap();
+    assert_eq!(t.fills, 1);
+    assert!((t.volume_usd - 61_000.0 * 0.0004).abs() < 1e-9 && (t.maker_volume_usd - t.volume_usd).abs() < 1e-9);
+    assert!((t.markout_usd + 0.0012).abs() < 1e-12 && (t.fees_usd - 0.00244).abs() < 1e-12);
+    assert_eq!(store.fill_totals(W, 151, None, None).await.unwrap().fills, 0);
+    // the fill came from a paper session: it counts as paper and never as live
+    assert_eq!(store.fill_totals(W, 0, Some(SessionMode::Paper), None).await.unwrap().fills, 1);
+    assert_eq!(store.fill_totals(W, 0, Some(SessionMode::Live), None).await.unwrap().fills, 0);
+    assert_eq!(store.fill_totals(W, 0, None, Some("BTCUSDT")).await.unwrap().fills, 1);
+    assert_eq!(store.fill_totals(W, 0, None, Some("ETHUSDT")).await.unwrap().fills, 0);
+}
+
 #[tokio::test]
 async fn mem_store_rules() {
-    exercise(&MemStore::new()).await;
+    let s = MemStore::new();
+    exercise(&s).await;
+    exercise_x(&s).await;
 }
 
 #[tokio::test]
@@ -143,6 +215,7 @@ async fn postgres_store_rules() {
     let url = format!("{base}{sep}options=-c%20search_path%3D{schema}");
     let store = PgStore::connect(&url).await.unwrap();
     exercise(&store).await;
+    exercise_x(&store).await;
 
     // the database itself refuses to rewrite history
     for sql in ["UPDATE audit_log SET kind = 'x' WHERE seq = 1", "DELETE FROM audit_log WHERE seq = 1", "TRUNCATE audit_log"] {

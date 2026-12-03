@@ -44,6 +44,24 @@ enum Cmd {
     Watchdog(WatchdogArgs),
     /// Paper session on live market data for one wallet; prints stats. Signs nothing.
     Paper(PaperArgs),
+    /// Post a fake mention to a server running `serve --x sim`, and print the bot's reply.
+    XSim(XSimArgs),
+}
+
+#[derive(Args)]
+struct XSimArgs {
+    /// The post, as written on X (for example "@pinmaker vol btc 2k").
+    text: String,
+    #[arg(long, default_value = "http://127.0.0.1:8787")]
+    api: String,
+    /// The fake author's X user id.
+    #[arg(long, default_value = "1001")]
+    author: String,
+    #[arg(long, default_value = "tester")]
+    handle: String,
+    /// Save the reply's card image here, when it has one.
+    #[arg(long)]
+    save: Option<PathBuf>,
 }
 
 #[derive(Args, Clone)]
@@ -76,6 +94,12 @@ struct ServeArgs {
     live: bool,
     #[arg(long)]
     secure_cookie: bool,
+    /// Pinmaker on X: off, or sim (mentions through POST /api/x/sim; nothing reaches X).
+    #[arg(long, default_value = "off")]
+    x: String,
+    /// The bot's X handle, without the @.
+    #[arg(long, env = "PINMAKER_X_HANDLE", default_value = "pinmaker")]
+    x_handle: String,
 }
 
 #[derive(Args)]
@@ -193,8 +217,30 @@ fn token_key() -> TokenKey {
     }
 }
 
+async fn x_state(a: &ServeArgs, b: &Built) -> Result<Option<pinmaker_api::XState>, String> {
+    let mode = match a.x.as_str() {
+        "off" => return Ok(None),
+        "sim" => pinmaker_api::XMode::Sim,
+        other => return Err(format!("--x {other}: only off and sim exist until the X API client lands (phase B)")),
+    };
+    // the cashback users actually get: PopDEX's live referee share when it can be read
+    let r = &b.config.fees.referral;
+    let live_share = b.rest.referral_code(&r.code).await.ok().and_then(|v| v.get("refereeShare").and_then(|x| x.as_str().and_then(|s| s.parse::<f64>().ok())));
+    let cashback_rate = live_share.map_or(r.cashback_rate(), |s| r.cashback_rate_with(s));
+    let executor = pinmaker_x::Executor {
+        engine: b.engine.clone(),
+        store: b.store.clone(),
+        engine_config: b.config.clone(),
+        rpc: Some(b.rpc.clone()),
+        cfg: pinmaker_x::ExecutorConfig { bot_handle: a.x_handle.clone(), per_user_per_hour: 20, cashback_rate, usd_per_ticket: b.config.estimate.usd_per_ticket },
+    };
+    tracing::info!("Pinmaker on X: simulator for @{} (cashback rate {:.0}%)", a.x_handle, cashback_rate * 100.0);
+    Ok(Some(pinmaker_api::XState { executor: Arc::new(executor), mode, bot_handle: a.x_handle.clone(), cards: Mutex::new(Default::default()) }))
+}
+
 async fn serve(a: ServeArgs) -> Result<(), String> {
     let b = build(&a.common, a.live).await?;
+    let xs = x_state(&a, &b).await?;
     let state = Arc::new(AppInner {
         engine: b.engine.clone(),
         store: b.store,
@@ -207,6 +253,7 @@ async fn serve(a: ServeArgs) -> Result<(), String> {
         siwe_domain: a.siwe_domain,
         secure_cookie: a.secure_cookie,
         cache: Mutex::new(Default::default()),
+        x: xs,
     });
     let app = router(state, Some(&a.origin));
     let listener = tokio::net::TcpListener::bind(a.bind).await.map_err(|e| e.to_string())?;
@@ -265,6 +312,8 @@ async fn paper(a: PaperArgs) -> Result<(), String> {
         order_usd: a.order_usd,
         daily_loss_limit_pct: b.config.risk.daily_loss_limit_pct,
         mode: SessionMode::Paper,
+        target_volume_usd: None,
+        origin: Default::default(),
     };
     println!("waiting for books ...");
     for _ in 0..100 {
@@ -308,6 +357,29 @@ async fn paper(a: PaperArgs) -> Result<(), String> {
     Ok(())
 }
 
+async fn x_sim(a: XSimArgs) -> Result<(), String> {
+    let http = reqwest::Client::new();
+    let body = serde_json::json!({"author_id": a.author, "handle": a.handle, "text": a.text});
+    let resp = http.post(format!("{}/api/x/sim", a.api.trim_end_matches('/'))).json(&body).send().await.map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(v["error"].as_str().unwrap_or("request failed").to_string());
+    }
+    println!("command: {}", v["command"].as_str().unwrap_or("-"));
+    println!("outcome: {}", v["outcome"].as_str().unwrap_or("-"));
+    println!("reply:   {}", v["reply"].as_str().unwrap_or("(no reply)"));
+    if let Some(url) = v["card_url"].as_str() {
+        println!("card:    {}{url}", a.api.trim_end_matches('/'));
+        if let Some(path) = a.save {
+            let png = http.get(format!("{}{url}", a.api.trim_end_matches('/'))).send().await.map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?;
+            std::fs::write(&path, &png).map_err(|e| e.to_string())?;
+            println!("saved:   {}", path.display());
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
@@ -315,6 +387,7 @@ async fn main() {
         Cmd::Serve(a) => serve(a).await,
         Cmd::Watchdog(a) => run_watchdog(a).await,
         Cmd::Paper(a) => paper(a).await,
+        Cmd::XSim(a) => x_sim(a).await,
     };
     if let Err(e) = r {
         eprintln!("error: {e}");

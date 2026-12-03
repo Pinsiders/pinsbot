@@ -61,7 +61,8 @@ pub fn router(state: AppState, allowed_origin: Option<&str>) -> Router {
         .route("/session/stop", post(session_stop))
         .route("/fills", get(fills))
         .route("/audit", get(audit_trail))
-        .route("/stream", get(stream));
+        .route("/stream", get(stream))
+        .merge(crate::x::router());
     let mut app = Router::new().nest("/api", api).with_state(state);
     if let Some(origin) = allowed_origin.and_then(|o| o.parse::<HeaderValue>().ok()) {
         app = app.layer(
@@ -248,6 +249,8 @@ async fn estimate_plan(State(s): State<AppState>, Query(q): Query<EstimateQuery>
         order_usd: q.order_usd.unwrap_or(d.order_usd),
         daily_loss_limit_pct: d.daily_loss_limit_pct,
         mode: SessionMode::Paper,
+        target_volume_usd: None,
+        origin: Default::default(),
     };
     plan.validate(&s.config)?;
     Ok(Json(serde_json::to_value(estimate::estimate(&s.config, &plan, q.vip.unwrap_or(0), now_ms())).unwrap_or(Value::Null)))

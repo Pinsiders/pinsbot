@@ -35,6 +35,10 @@ struct Server {
 }
 
 async fn server() -> Server {
+    server_with(false).await
+}
+
+async fn server_with(x_sim: bool) -> Server {
     let config = Arc::new(EngineConfig::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config")).unwrap());
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let (mtx, mrx) = mpsc::channel(1024);
@@ -49,6 +53,18 @@ async fn server() -> Server {
     };
     let engine = spawn_engine(deps, EngineInputs { market: mrx, refs: rrx }).await;
     std::mem::forget(_rtx); // keep the reference channel open
+    let x = x_sim.then(|| pinmaker_api::XState {
+        executor: Arc::new(pinmaker_x::Executor {
+            engine: engine.clone(),
+            store: store.clone(),
+            engine_config: config.clone(),
+            rpc: None,
+            cfg: pinmaker_x::ExecutorConfig { bot_handle: "pinmaker".into(), per_user_per_hour: 50, cashback_rate: 0.24, usd_per_ticket: 30_000.0 },
+        }),
+        mode: pinmaker_api::XMode::Sim,
+        bot_handle: "pinmaker".into(),
+        cards: Mutex::new(Default::default()),
+    });
     let state = Arc::new(AppInner {
         engine,
         store,
@@ -61,6 +77,7 @@ async fn server() -> Server {
         siwe_domain: DOMAIN.into(),
         secure_cookie: false,
         cache: Mutex::new(Default::default()),
+        x,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -271,4 +288,68 @@ async fn paper_session_with_stream_and_gates() {
     assert_eq!(st["history"].as_array().unwrap().len(), 1);
     assert_eq!(s.post("/session/stop", Some(&token), json!({})).await.0, 404);
     assert_eq!(s.get("/account", Some(&token)).await.0, 503, "no PopDEX reads in this test server");
+}
+
+
+#[tokio::test]
+async fn x_link_settings_and_commands_over_http() {
+    let s = server_with(true).await;
+    let key = PrivateKeySigner::from_str(KEY).unwrap();
+    let token = sign_in(&s, &key).await;
+    let book = MarketEvent::Book { market: "BTCUSDT".into(), recv_ms: now_ms(), block_ts_ms: None, block: None, best_bid: 61_000.0, bid_sz: 0.5, best_ask: 61_002.0, ask_sz: 0.5 };
+    s.market.send(book).await.unwrap();
+
+    assert_eq!(s.post("/x/link-code", None, json!({})).await.0, 401);
+    let (code, v) = s.post("/x/link-code", Some(&token), json!({})).await;
+    assert_eq!(code, 200, "{v}");
+    let link_code = v["code"].as_str().unwrap().to_string();
+    assert!(link_code.starts_with("PM") && link_code.len() == 8 && !link_code.contains(['I', 'O', '0', '1']));
+    assert_eq!(v["post"], format!("@pinmaker link {link_code}"));
+    assert!(v["intent_url"].as_str().unwrap().starts_with("https://x.com/intent/post?text=%40pinmaker%20link%20PM"));
+    assert_eq!(s.get("/x/link", Some(&token)).await.1["link"], Value::Null);
+
+    // the user posts the code on X (here: the simulator)
+    let (code, r) = s.post("/x/sim", None, json!({"author_id": "4242", "handle": "alice", "text": format!("@pinmaker link {}", link_code.to_lowercase())})).await;
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(r["outcome"], "done");
+    assert_eq!(s.get("/x/link", Some(&token)).await.1["link"]["handle"], "alice");
+
+    // caps: invalid ones are refused, valid ones bound the next post
+    let (_, mut st) = s.get("/x/settings", Some(&token)).await;
+    assert_eq!(st["mode"], "paper");
+    st["leverage"] = json!(50);
+    assert_eq!(s.post("/x/settings", Some(&token), st.clone()).await.0, 400);
+    st["leverage"] = json!(3);
+    st["max_target_usd"] = json!(5000.0);
+    assert_eq!(s.post("/x/settings", Some(&token), st).await.0, 200);
+    let (_, r) = s.post("/x/sim", None, json!({"author_id": "4242", "text": "@pinmaker vol btc 50k"})).await;
+    assert!(r["reply"].as_str().unwrap().contains("above your limit of $5,000"), "{r}");
+    let (_, r) = s.post("/x/sim", None, json!({"author_id": "4242", "text": "@pinmaker 2k BTC vol"})).await;
+    assert!(r["reply"].as_str().unwrap().starts_with("Started: BTC volume to $2,000 (paper)."), "{r}");
+    let (_, r) = s.post("/x/sim", None, json!({"author_id": "4242", "text": "@pinmaker stats"})).await;
+    let card = r["card_url"].as_str().expect("stats has a card").to_string();
+    let png = s.http.get(format!("{}{}", s.base.trim_end_matches("/api"), card)).send().await.unwrap();
+    assert_eq!(png.headers()["content-type"], "image/png");
+    assert_eq!(&png.bytes().await.unwrap()[1..4], b"PNG");
+
+    // the site shows the account's commands; the session it started is the wallet's session
+    let (_, c) = s.get("/x/commands", Some(&token)).await;
+    let list = c["commands"].as_array().unwrap();
+    assert!(list.len() >= 4 && list.iter().any(|m| m["card"].is_string()));
+    let (_, st) = s.get("/session", Some(&token)).await;
+    assert_eq!(st["current"]["config"]["origin"], "x");
+    assert_eq!(st["current"]["config"]["target_volume_usd"], 2000.0);
+
+    // unlink from the site stops the session and the link
+    assert_eq!(s.post("/x/unlink", Some(&token), json!({})).await.1["unlinked"], true);
+    assert_eq!(s.get("/x/link", Some(&token)).await.1["link"], Value::Null);
+}
+
+#[tokio::test]
+async fn x_routes_are_off_unless_enabled() {
+    let s = server().await;
+    let key = PrivateKeySigner::from_str(KEY).unwrap();
+    let token = sign_in(&s, &key).await;
+    assert_eq!(s.post("/x/link-code", Some(&token), json!({})).await.0, 503);
+    assert_eq!(s.post("/x/sim", None, json!({"author_id": "1", "text": "@pinmaker help"})).await.0, 503);
 }

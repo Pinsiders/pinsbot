@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 
 import { WalletBar } from '@/components/app/WalletBar';
+import { XLink } from '@/components/app/XPanel';
 import { Segmented } from '@/components/client/Segmented';
 import { Button, ButtonLink, Caption, Card, FieldError, Pill } from '@/components/ui';
 import { api, ApiError, type Account, type Estimate, type Health, type MarketsResponse, type Mode, type PreparedAgent } from '@/lib/api';
@@ -54,6 +55,7 @@ export function StartWizard(): ReactNode {
   const router = useRouter();
   const { me, provider } = useSession();
   const [mode, setMode] = useState<Mode>('paper');
+  const [xLinked, setXLinked] = useState(false);
   const [health, setHealth] = useState<Health | null>(null);
   const [mk, setMk] = useState<MarketsResponse | null>(null);
   const [account, setAccount] = useState<Account | null>(null);
@@ -220,6 +222,10 @@ export function StartWizard(): ReactNode {
 
       <StepCard n={n++} title="Sign in with your wallet" state={signedIn ? 'done' : 'current'}>
         <WalletBar />
+      </StepCard>
+
+      <StepCard n={n++} title="Link your X account (optional)" state={xLinked ? 'done' : signedIn ? 'current' : 'todo'}>
+        <XLink onLinked={() => setXLinked(true)} />
       </StepCard>
 
       {mode === 'live' ? (

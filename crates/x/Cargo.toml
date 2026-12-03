@@ -1,0 +1,29 @@
+[package]
+name = "pinmaker-x"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pinmaker-engine.workspace = true
+pinmaker-popdex.workspace = true
+pinmaker-store.workspace = true
+alloy-primitives.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+unicode-normalization = "0.1"
+# Cards render from embedded fonts only (no system fonts), so they look the same on any server.
+resvg = { version = "0.50", default-features = false, features = ["text"] }
+# Text widths for layout (pills, right-aligned figures), from the same embedded fonts.
+ttf-parser = "0.25"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

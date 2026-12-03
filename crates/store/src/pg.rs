@@ -6,8 +6,8 @@ use sqlx::Row;
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 
 use crate::{
-    AUDIT_GENESIS, AgentRecord, AgentRole, AgentStatus, AuditEntry, Error, FillRecord, Result, Sealed, SessionMode, SessionRecord,
-    Store, audit_hash,
+    AUDIT_GENESIS, AgentRecord, AgentRole, AgentStatus, AuditEntry, Error, FillRecord, FillTotals, Result, Sealed, SessionMode,
+    SessionRecord, Store, XLink, XMention, XSettings, audit_hash,
 };
 
 /// Serializes audit appends so sequence numbers and the hash chain never fork.
@@ -84,6 +84,27 @@ fn audit_from(r: &PgRow) -> Result<AuditEntry> {
         detail: r.try_get("detail")?,
         prev_hash: r.try_get("prev_hash")?,
         hash: r.try_get("hash")?,
+    })
+}
+
+fn link_from(r: &PgRow) -> Result<XLink> {
+    Ok(XLink { x_user_id: r.try_get("x_user_id")?, wallet: r.try_get("wallet")?, handle: r.try_get("handle")?, linked_ms: r.try_get("linked_ms")? })
+}
+
+fn mention_from(r: &PgRow) -> Result<XMention> {
+    Ok(XMention {
+        tweet_id: r.try_get("tweet_id")?,
+        author_id: r.try_get("author_id")?,
+        author_handle: r.try_get("author_handle")?,
+        wallet: r.try_get("wallet")?,
+        text: r.try_get("text")?,
+        created_ms: r.try_get("created_ms")?,
+        received_ms: r.try_get("received_ms")?,
+        command: r.try_get("command")?,
+        outcome: r.try_get("outcome")?,
+        reply_text: r.try_get("reply_text")?,
+        reply_id: r.try_get("reply_id")?,
+        card: r.try_get("card")?,
     })
 }
 
@@ -292,6 +313,163 @@ impl Store for PgStore {
             .execute(&self.pool)
             .await
             .map_err(|e| conflict_or(e, "nonce exists"))?;
+        Ok(())
+    }
+
+    async fn fill_totals(&self, wallet: &str, since_ms: i64, mode: Option<SessionMode>, market: Option<&str>) -> Result<FillTotals> {
+        let r = sqlx::query(
+            "SELECT COUNT(*)::BIGINT AS n, \
+                    COALESCE(SUM(px * qty), 0) AS vol, \
+                    COALESCE(SUM(CASE WHEN maker THEN px * qty ELSE 0 END), 0) AS mvol, \
+                    COALESCE(SUM(fee), 0) AS fees, \
+                    COALESCE(SUM(markout_5s), 0) AS mo, \
+                    COALESCE(SUM(CASE WHEN markout_5s IS NOT NULL THEN px * qty ELSE 0 END), 0) AS movol, \
+                    COALESCE(SUM(CASE WHEN markout_5s IS NOT NULL THEN fee ELSE 0 END), 0) AS mofees \
+             FROM fills f WHERE f.wallet = $1 AND f.ts_ms >= $2 \
+               AND ($3::TEXT IS NULL OR EXISTS (SELECT 1 FROM sessions s WHERE s.id = f.session_id AND s.mode = $3)) \
+               AND ($4::TEXT IS NULL OR f.market = $4)",
+        )
+        .bind(wallet)
+        .bind(since_ms)
+        .bind(mode.map(SessionMode::as_str))
+        .bind(market)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(FillTotals {
+            fills: r.try_get::<i64, _>("n")? as u64,
+            volume_usd: r.try_get("vol")?,
+            maker_volume_usd: r.try_get("mvol")?,
+            fees_usd: r.try_get("fees")?,
+            markout_usd: r.try_get("mo")?,
+            markout_volume_usd: r.try_get("movol")?,
+            markout_fees_usd: r.try_get("mofees")?,
+        })
+    }
+
+    async fn x_issue_code(&self, code: &str, wallet: &str, now_ms: i64, ttl_ms: i64) -> Result<()> {
+        sqlx::query("INSERT INTO x_link_codes (code, wallet, created_ms, expires_ms) VALUES ($1, $2, $3, $4)")
+            .bind(code)
+            .bind(wallet)
+            .bind(now_ms)
+            .bind(now_ms + ttl_ms)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| conflict_or(e, "code exists (or user missing)"))?;
+        Ok(())
+    }
+
+    async fn x_redeem_code(&self, code: &str, x_user_id: &str, handle: &str, now_ms: i64) -> Result<Option<XLink>> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("UPDATE x_link_codes SET used_ms = $2 WHERE code = $1 AND used_ms IS NULL AND expires_ms >= $2 RETURNING wallet")
+            .bind(code)
+            .bind(now_ms)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else { return Ok(None) };
+        let wallet: String = row.try_get("wallet")?;
+        sqlx::query("DELETE FROM x_links WHERE x_user_id = $1 OR wallet = $2").bind(x_user_id).bind(&wallet).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO x_links (x_user_id, wallet, handle, linked_ms) VALUES ($1, $2, $3, $4)")
+            .bind(x_user_id)
+            .bind(&wallet)
+            .bind(handle)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(XLink { x_user_id: x_user_id.to_string(), wallet, handle: handle.to_string(), linked_ms: now_ms }))
+    }
+
+    async fn x_link_by_user(&self, x_user_id: &str) -> Result<Option<XLink>> {
+        sqlx::query("SELECT * FROM x_links WHERE x_user_id = $1").bind(x_user_id).fetch_optional(&self.pool).await?.as_ref().map(link_from).transpose()
+    }
+
+    async fn x_link_by_wallet(&self, wallet: &str) -> Result<Option<XLink>> {
+        sqlx::query("SELECT * FROM x_links WHERE wallet = $1").bind(wallet).fetch_optional(&self.pool).await?.as_ref().map(link_from).transpose()
+    }
+
+    async fn x_unlink(&self, wallet: &str) -> Result<bool> {
+        let r = sqlx::query("DELETE FROM x_links WHERE wallet = $1").bind(wallet).execute(&self.pool).await?;
+        Ok(r.rows_affected() > 0)
+    }
+
+    async fn x_settings(&self, wallet: &str) -> Result<XSettings> {
+        let row = sqlx::query("SELECT settings FROM x_settings WHERE wallet = $1").bind(wallet).fetch_optional(&self.pool).await?;
+        match row {
+            Some(r) => serde_json::from_str(&r.try_get::<String, _>("settings")?).map_err(|e| Error::Invalid(format!("x settings: {e}"))),
+            None => Ok(XSettings::default()),
+        }
+    }
+
+    async fn x_put_settings(&self, wallet: &str, s: &XSettings, now_ms: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO x_settings (wallet, settings, updated_ms) VALUES ($1, $2, $3) \
+             ON CONFLICT (wallet) DO UPDATE SET settings = $2, updated_ms = $3",
+        )
+        .bind(wallet)
+        .bind(serde_json::to_string(s).map_err(|e| Error::Invalid(e.to_string()))?)
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| conflict_or(e, "user missing"))?;
+        Ok(())
+    }
+
+    async fn x_claim_mention(&self, m: &XMention) -> Result<bool> {
+        let r = sqlx::query(
+            "INSERT INTO x_mentions (tweet_id, author_id, author_handle, wallet, text, created_ms, received_ms, command, outcome, reply_text, reply_id, card) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING",
+        )
+        .bind(&m.tweet_id)
+        .bind(&m.author_id)
+        .bind(&m.author_handle)
+        .bind(&m.wallet)
+        .bind(&m.text)
+        .bind(m.created_ms)
+        .bind(m.received_ms)
+        .bind(&m.command)
+        .bind(&m.outcome)
+        .bind(&m.reply_text)
+        .bind(&m.reply_id)
+        .bind(&m.card)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn x_finish_mention(&self, tweet_id: &str, m: &XMention) -> Result<()> {
+        sqlx::query("UPDATE x_mentions SET wallet = $2, command = $3, outcome = $4, reply_text = $5, reply_id = $6, card = $7 WHERE tweet_id = $1")
+            .bind(tweet_id)
+            .bind(&m.wallet)
+            .bind(&m.command)
+            .bind(&m.outcome)
+            .bind(&m.reply_text)
+            .bind(&m.reply_id)
+            .bind(&m.card)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn x_mentions_for(&self, author_id: &str, limit: i64) -> Result<Vec<XMention>> {
+        sqlx::query("SELECT * FROM x_mentions WHERE author_id = $1 ORDER BY received_ms DESC, length(tweet_id) DESC, tweet_id DESC LIMIT $2")
+            .bind(author_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(mention_from)
+            .collect()
+    }
+
+    async fn x_cursor(&self) -> Result<Option<String>> {
+        Ok(sqlx::query("SELECT since_id FROM x_cursor WHERE id = 1").fetch_optional(&self.pool).await?.map(|r| r.try_get("since_id")).transpose()?)
+    }
+
+    async fn x_set_cursor(&self, since_id: &str) -> Result<()> {
+        sqlx::query("INSERT INTO x_cursor (id, since_id) VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET since_id = $1")
+            .bind(since_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

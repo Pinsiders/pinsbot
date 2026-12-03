@@ -213,6 +213,87 @@ pub fn verify_audit_chain(entries: &[AuditEntry]) -> std::result::Result<usize, 
     Ok(entries.len())
 }
 
+// -- X (Twitter) -------------------------------------------------------------------------
+
+/// An X account linked to a wallet. Identity is the numeric user id; the handle is for display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XLink {
+    pub x_user_id: String,
+    pub wallet: String,
+    pub handle: String,
+    pub linked_ms: i64,
+}
+
+/// What a mention may do for this wallet, set on the site. Caps bound every command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct XSettings {
+    pub mode: SessionMode,
+    pub margin_usd: f64,
+    pub leverage: u8,
+    pub loss_limit_pct: f64,
+    pub order_usd: f64,
+    /// Largest volume target one command may ask for.
+    pub max_target_usd: f64,
+    /// Most volume that commands may start in one UTC day.
+    pub daily_cap_usd: f64,
+    pub trades_enabled: bool,
+    pub max_trade_usd: f64,
+    /// The user asked for no replies (X's opt-out rule).
+    pub muted: bool,
+    /// Send the end-of-session report by DM.
+    pub dm_reports: bool,
+}
+
+impl Default for XSettings {
+    fn default() -> Self {
+        Self {
+            mode: SessionMode::Paper,
+            margin_usd: 500.0,
+            leverage: 3,
+            loss_limit_pct: 5.0,
+            order_usd: 25.0,
+            max_target_usd: 100_000.0,
+            daily_cap_usd: 250_000.0,
+            trades_enabled: false,
+            max_trade_usd: 100.0,
+            muted: false,
+            dm_reports: false,
+        }
+    }
+}
+
+/// A mention the bot has seen, with what it did about it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct XMention {
+    pub tweet_id: String,
+    pub author_id: String,
+    pub author_handle: Option<String>,
+    pub wallet: Option<String>,
+    pub text: String,
+    pub created_ms: i64,
+    pub received_ms: i64,
+    pub command: Option<String>,
+    /// "processing" while claimed, then "done", "refused", "error" or "ignored".
+    pub outcome: String,
+    pub reply_text: Option<String>,
+    pub reply_id: Option<String>,
+    /// The image card attached to the reply, if any (e.g. "report:42", "stats:epoch").
+    pub card: Option<String>,
+}
+
+/// Sums over a wallet's fills since a time (stats replies).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct FillTotals {
+    pub fills: u64,
+    pub volume_usd: f64,
+    pub maker_volume_usd: f64,
+    pub fees_usd: f64,
+    pub markout_usd: f64,
+    pub markout_volume_usd: f64,
+    pub markout_fees_usd: f64,
+}
+
 pub fn normalize_wallet(w: &str) -> Result<String> {
     let w = w.trim().to_lowercase();
     if w.len() != 42 || !w.starts_with("0x") || !w[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -250,4 +331,26 @@ pub trait Store: Send + Sync {
     async fn issue_nonce(&self, nonce: &str, now_ms: i64) -> Result<()>;
     /// True once per nonce, and only within `max_age_ms` of issue.
     async fn consume_nonce(&self, nonce: &str, now_ms: i64, max_age_ms: i64) -> Result<bool>;
+
+    /// Sums the wallet's fills since `since_ms`, only from sessions in `mode` and in `market`
+    /// when given.
+    async fn fill_totals(&self, wallet: &str, since_ms: i64, mode: Option<SessionMode>, market: Option<&str>) -> Result<FillTotals>;
+
+    // -- X ---------------------------------------------------------------------------------
+    async fn x_issue_code(&self, code: &str, wallet: &str, now_ms: i64, ttl_ms: i64) -> Result<()>;
+    /// Consumes a fresh, unused code and links `x_user_id` to its wallet, replacing any older
+    /// link of either side. None if the code is unknown, used or expired.
+    async fn x_redeem_code(&self, code: &str, x_user_id: &str, handle: &str, now_ms: i64) -> Result<Option<XLink>>;
+    async fn x_link_by_user(&self, x_user_id: &str) -> Result<Option<XLink>>;
+    async fn x_link_by_wallet(&self, wallet: &str) -> Result<Option<XLink>>;
+    /// Removes the wallet's link; false if there was none.
+    async fn x_unlink(&self, wallet: &str) -> Result<bool>;
+    async fn x_settings(&self, wallet: &str) -> Result<XSettings>;
+    async fn x_put_settings(&self, wallet: &str, s: &XSettings, now_ms: i64) -> Result<()>;
+    /// Claims a mention before acting on it; false if it was seen before (never act twice).
+    async fn x_claim_mention(&self, m: &XMention) -> Result<bool>;
+    async fn x_finish_mention(&self, tweet_id: &str, m: &XMention) -> Result<()>;
+    async fn x_mentions_for(&self, author_id: &str, limit: i64) -> Result<Vec<XMention>>;
+    async fn x_cursor(&self) -> Result<Option<String>>;
+    async fn x_set_cursor(&self, since_id: &str) -> Result<()>;
 }

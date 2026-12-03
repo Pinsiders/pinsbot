@@ -30,7 +30,7 @@ fn cfg() -> Arc<EngineConfig> {
 }
 
 fn plan(mode: SessionMode) -> SessionConfig {
-    SessionConfig { markets: vec!["BTCUSDT".into()], margin_usd: 1_000.0, leverage: 3, order_usd: 25.0, daily_loss_limit_pct: 5.0, mode }
+    SessionConfig { markets: vec!["BTCUSDT".into()], margin_usd: 1_000.0, leverage: 3, order_usd: 25.0, daily_loss_limit_pct: 5.0, mode, target_volume_usd: None, origin: Default::default() }
 }
 
 fn book(bid: f64, ask: f64) -> MarketEvent {

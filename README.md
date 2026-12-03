@@ -10,8 +10,10 @@ orders on a user's own PopDEX account through a trade-only agent key.
 - **Limits the user sets.** Daily loss limit, kill switch, closed-session pause, and a signer
   that can only trade.
 
-**Status:** milestone 5 (web app: landing, fees, safety, onboarding wizard, cabinet) on the
-milestone 4 engine, API and store. Paper sessions run end to end on live PopDEX data; live
+**Status:** Pinmaker on X, phase A (`docs/X.md`): users mention the bot to make volume
+(`vol btc 50k`, any order) and to see their results (Report and Stats image replies), on top of
+the milestone 5 web app and the milestone 4 engine, API and store. The real X API client
+(phase B) waits for the bot account and keys. Paper sessions run end to end on live PopDEX data; live
 sessions are built and tested against a recording broadcaster but have never sent a
 transaction. Nothing is sent without the owner's explicit go: live sessions need both
 `pinmaker serve --live` and `PINMAKER_ALLOW_SEND=<network>`.
@@ -25,6 +27,7 @@ transaction. Nothing is sent without the owner's explicit go: live sessions need
 | `crates/popdex` | PopDEX REST (weight budget), JSON-RPC, MegaPop reads, market and account WebSocket feeds, calldata and agent signing with an allowlist, EIP-712 `0x7f` encoding. See `docs/ENGINE.md` |
 | `crates/engine` | Sessions on shared feeds, fair transaction scheduler, paper venue (queue model), live sender, kill switch with a verified-flat stop, safety watchdog, cost analytics, estimates |
 | `crates/api` | axum API: wallet sign-in, account check, agent and referral setup, session control, live stream; the `pinmaker` binary |
+| `crates/x` | Pinmaker on X: the flexible command grammar, reply templates, Report and Stats image cards (resvg, embedded Pinsider fonts), the executor and the worker loop, a simulator |
 | `crates/store` | Postgres (sqlx) or in-memory: users, sealed agent keys, sessions, fills, hash-chained append-only audit log |
 | `services/tv-feed` | TradingView reference prices for US500/US100 (unofficial API, best effort) |
 | `config` | Fee terms, market specs and sessions, risk defaults |
@@ -53,6 +56,9 @@ cargo run -p pinmaker-popdex --example probe           # read-only live check, s
 cargo run -p pinmaker-api --bin pinmaker -- paper --network mainnet --minutes 10   # paper run on live data
 cargo run -p pinmaker-api --bin pinmaker -- serve --network testnet                # API on :8787
 pnpm --filter @pinmaker/web exec node scripts/e2e-paper.mjs                        # sign in, paper session, stop (needs both running)
+cargo run -p pinmaker-api --bin pinmaker -- serve --network mainnet --x sim        # API with the X simulator
+cargo run -p pinmaker-api --bin pinmaker -- x-sim "@pinmaker vol btc 2k"           # post a fake mention
+pnpm --filter @pinmaker/web exec node scripts/e2e-x.mjs                            # link X, post, cabinet, stats image, stop
 pnpm --filter @pinmaker/xcheck vectors                 # regenerate viem cross-check vectors
 ```
 

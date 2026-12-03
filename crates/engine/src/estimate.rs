@@ -103,6 +103,8 @@ mod tests {
             order_usd: 25.0,
             daily_loss_limit_pct: 5.0,
             mode: SessionMode::Paper,
+            target_volume_usd: None,
+            origin: Default::default(),
         };
         let e = estimate(&cfg, &plan, 0, 1_795_723_200_000);
         // 2 markets x 122 fills/h x 24 h x $25

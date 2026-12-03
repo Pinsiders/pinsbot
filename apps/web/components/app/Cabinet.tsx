@@ -24,6 +24,7 @@ import { useSession } from '@/lib/client/wallet/session';
 import { duration, marketName, shortMoment, usd, usdWhole } from '@/lib/format';
 
 import { WalletBar } from './WalletBar';
+import { XPanel } from './XPanel';
 
 const STATE: Record<SessionState, { label: string; variant: PillVariant | undefined }> = {
   starting: { label: 'Starting', variant: 'muted' },
@@ -467,6 +468,15 @@ export function Cabinet(): ReactNode {
           </div>
         </Card>
       </div>
+
+      <section>
+        <SectionHead pill="On X" title="Volume by post" lead="Link your X account once, then post commands to the bot. Your limits here bound every post." />
+        <Card>
+          <div className="relative z-[1]">
+            <XPanel />
+          </div>
+        </Card>
+      </section>
 
       <section>
         <SectionHead pill="Audit" title="Your audit trail" lead="Every sign-in, approval, start, stop and check, in a log where each entry seals the one before it." />

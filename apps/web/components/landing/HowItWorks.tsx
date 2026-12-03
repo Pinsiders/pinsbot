@@ -17,37 +17,36 @@ import { Card, Pill, SectionHead } from '@/components/ui';
 
 const BEATS = [
   {
-    title: 'Connect and sign in',
-    text: 'Your wallet signs a message to prove it is yours. Nothing is approved or sent.',
+    title: 'Sign in with your wallet',
+    text: 'Your wallet signs a message to prove it is yours. Nothing is approved or sent. Live sessions add two agents later; paper needs nothing more.',
     facts: [
       ['You sign', 'A message'],
       ['Network switch', 'Never asked'],
     ],
   },
   {
-    title: 'Approve two agents',
-    text: 'One trades, one can only cancel. Each is one signature in your wallet; neither can withdraw, and both expire.',
+    title: 'Link your X account',
+    text: 'Post a one-time code from your X account. Pinmaker gets nothing on X; it acts on your own posts only, inside the limits you set.',
     facts: [
-      ['Can trade', 'Orders only'],
-      ['Can withdraw', 'No'],
-      ['Expires', '30 days'],
+      ['On X you grant', 'Nothing'],
+      ['Code works for', '15 minutes'],
     ],
   },
   {
-    title: 'Plan the session',
-    text: 'Pick markets, margin, leverage, order size and a daily loss limit. The estimate shows volume, fees, cost and tickets before you start.',
+    title: 'Post a command',
+    text: 'vol btc 50k, in any order and any case. Pinmaker quotes maker orders until the volume is done, then cancels, closes and confirms flat.',
     facts: [
       ['Order size', '$25 default'],
-      ['Leverage', '1x to 10x'],
-      ['Loss limit', 'You set it'],
+      ['Limits', 'Set in the cabinet'],
+      ['Pinmaker fee', '$0'],
     ],
   },
   {
-    title: 'Start, and watch it work',
-    text: 'It runs on Pinsider’s servers, so you can close the tab. The cabinet shows your real cost per $1M and per ticket, from your own fills.',
+    title: 'Get the result',
+    text: 'Post stats or report and the bot replies with an image of your volume and what it cost, from your own fills. The cabinet shows it all live.',
     facts: [
-      ['Pinmaker fee', '$0'],
-      ['Stop', 'Any time, verified flat'],
+      ['Stats and report', 'Image replies'],
+      ['Everything else', 'Short text'],
     ],
   },
 ] as const;
@@ -82,7 +81,7 @@ export function HowItWorks(): ReactNode {
   return (
     <section ref={root} className={clsx('how', pinned && 'how--pinned')} style={pinned ? { height: `${BEATS.length * 50}vh` } : undefined}>
       <div className={clsx(pinned && 'sticky top-24')}>
-        <SectionHead pill="How it works" title="Four steps, about two minutes" lead="Paper sessions need only the first step." />
+        <SectionHead pill="How it works" title="Link once, then post" lead="Paper sessions need only the first two steps." />
         {pinned ? (
           <Card>
             <div className="relative z-[1] grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-8">

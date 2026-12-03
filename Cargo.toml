@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/popdex", "crates/engine", "crates/api", "crates/store"]
+members = ["crates/core", "crates/popdex", "crates/engine", "crates/api", "crates/store", "crates/x"]
 
 [workspace.package]
 version = "0.1.0"
@@ -40,6 +40,7 @@ pinmaker-core = { path = "crates/core" }
 pinmaker-popdex = { path = "crates/popdex" }
 pinmaker-store = { path = "crates/store" }
 pinmaker-engine = { path = "crates/engine" }
+pinmaker-x = { path = "crates/x" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

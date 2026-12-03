@@ -391,6 +391,10 @@ impl SessionCore {
         self.strat.position(market).abs() >= self.lots[market] / 2.0 || self.oms.open_orders().any(|o| o.market == market)
     }
 
+    pub fn volume_usd(&self) -> f64 {
+        self.stats.markets.values().map(|m| m.volume_usd).sum()
+    }
+
     fn pnl(&self) -> f64 {
         self.stats.totals(|m| self.strat.mid(m)).pnl_usd
     }
@@ -453,6 +457,14 @@ impl SessionCore {
             let reason = format!("risk: {}", decision.reason);
             let mut out = self.request_stop(now_ms, &reason, decision.flatten);
             out.push(Action::Audit { kind: "risk.trip", detail: json!({"session": self.id, "reason": decision.reason}) });
+            out.extend(self.stopping(now_ms));
+            return out;
+        }
+        if let Some(target) = self.cfg.target_volume_usd
+            && self.volume_usd() >= target
+        {
+            let mut out = self.request_stop(now_ms, "volume target reached", true);
+            out.push(Action::Audit { kind: "session.target_reached", detail: json!({"session": self.id, "target_usd": target, "volume_usd": self.volume_usd()}) });
             out.extend(self.stopping(now_ms));
             return out;
         }

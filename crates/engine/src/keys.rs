@@ -3,7 +3,7 @@
 use alloy_primitives::Address;
 use alloy_signer_local::PrivateKeySigner;
 use pinmaker_popdex::Network;
-use pinmaker_popdex::signer::AgentSigner;
+use pinmaker_popdex::signer::{AgentScope, AgentSigner};
 use pinmaker_store::{AgentRecord, AgentRole, AgentStatus, MasterKey};
 use zeroize::Zeroizing;
 
@@ -20,7 +20,8 @@ pub fn generate_agent(master: &MasterKey, wallet: &str, role: AgentRole, expires
     Ok(AgentRecord { address, wallet: wallet.to_string(), role, status: AgentStatus::Pending, sealed, expires_at_ms, created_ms: now_ms, updated_ms: now_ms })
 }
 
-/// Opens a sealed agent key into a signer bound to its own wallet.
+/// Opens a sealed agent key into a signer bound to its own wallet. A safety agent's signer
+/// can only cancel.
 pub fn load_signer(master: &MasterKey, rec: &AgentRecord, network: Network) -> Result<AgentSigner> {
     let secret = master.open(&rec.sealed, &rec.aad())?;
     let key = PrivateKeySigner::from_slice(&secret).map_err(|e| Error::Invalid(format!("sealed key is not a secp256k1 key: {e}")))?;
@@ -28,7 +29,11 @@ pub fn load_signer(master: &MasterKey, rec: &AgentRecord, network: Network) -> R
         return Err(Error::Invalid("sealed key does not match its agent address".into()));
     }
     let delegator: Address = rec.wallet.parse().map_err(|_| Error::Invalid(format!("bad wallet {}", rec.wallet)))?;
-    Ok(AgentSigner::new(key, delegator, network))
+    let signer = AgentSigner::new(key, delegator, network);
+    Ok(match rec.role {
+        AgentRole::Trading => signer,
+        AgentRole::Safety => signer.with_scope(AgentScope::CancelOnly),
+    })
 }
 
 #[cfg(test)]
@@ -47,6 +52,9 @@ mod tests {
         let mut wrong = rec.clone();
         wrong.role = AgentRole::Safety;
         assert!(load_signer(&mk, &wrong, Network::Testnet).is_err());
+        let safety = generate_agent(&mk, w, AgentRole::Safety, 10, 1).unwrap();
+        assert_eq!(load_signer(&mk, &safety, Network::Testnet).unwrap().scope(), AgentScope::CancelOnly, "safety keys can only cancel");
+        assert_eq!(s.scope(), AgentScope::Trading);
         let other = generate_agent(&mk, w, AgentRole::Trading, 10, 1).unwrap();
         assert_ne!(other.address, rec.address);
     }

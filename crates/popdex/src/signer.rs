@@ -30,7 +30,22 @@ pub struct SignedTx {
     pub nonce: u64,
 }
 
-fn allowed(to: Address, selector: [u8; 4]) -> bool {
+/// What a signer may sign. PopDEX's `approveAgent` has no scope, so a safety agent is a full
+/// trading agent on PopDEX's side; its cancel-only limit lives here, in the only place its key
+/// is ever used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentScope {
+    /// Orders and the account's leverage and position mode.
+    Trading,
+    /// Cancels only: cancelOrder, batchCancelOrders, cancelAllOrders.
+    CancelOnly,
+}
+
+fn allowed(to: Address, selector: [u8; 4], scope: AgentScope) -> bool {
+    if scope == AgentScope::CancelOnly {
+        return to == precompile::ORDER
+            && [IOrder::cancelOrderCall::SELECTOR, IOrder::batchCancelOrdersCall::SELECTOR, IOrder::cancelAllOrdersCall::SELECTOR].contains(&selector);
+    }
     if to == precompile::ORDER {
         [
             IOrder::placeOrderCall::SELECTOR,
@@ -52,18 +67,31 @@ pub struct AgentSigner {
     key: PrivateKeySigner,
     delegator: Address,
     chain_id: u64,
+    scope: AgentScope,
 }
 
 impl std::fmt::Debug for AgentSigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // never print the key
-        f.debug_struct("AgentSigner").field("agent", &self.key.address()).field("delegator", &self.delegator).finish()
+        f.debug_struct("AgentSigner").field("agent", &self.key.address()).field("delegator", &self.delegator).field("scope", &self.scope).finish()
     }
 }
 
 impl AgentSigner {
     pub fn new(key: PrivateKeySigner, delegator: Address, network: Network) -> Self {
-        Self { key, delegator, chain_id: network.chain_id() }
+        Self { key, delegator, chain_id: network.chain_id(), scope: AgentScope::Trading }
+    }
+
+    /// The same signer limited to a narrower scope (a scope can only be narrowed).
+    pub fn with_scope(mut self, scope: AgentScope) -> Self {
+        if scope == AgentScope::CancelOnly {
+            self.scope = AgentScope::CancelOnly;
+        }
+        self
+    }
+
+    pub fn scope(&self) -> AgentScope {
+        self.scope
     }
 
     pub fn agent(&self) -> Address {
@@ -81,8 +109,9 @@ impl AgentSigner {
             return Err(Error::SignerRefused("calldata too short".into()));
         }
         let selector: [u8; 4] = d[..4].try_into().expect("4 bytes");
-        if !allowed(call.to, selector) {
-            return Err(Error::SignerRefused(format!("{} selector 0x{} is not a trading call", call.to, alloy_primitives::hex::encode(selector))));
+        if !allowed(call.to, selector, self.scope) {
+            let what = if self.scope == AgentScope::CancelOnly { "a cancel" } else { "a trading call" };
+            return Err(Error::SignerRefused(format!("{} selector 0x{} is not {what}", call.to, alloy_primitives::hex::encode(selector))));
         }
         let mut account = [0u8; 32];
         account[12..].copy_from_slice(self.delegator.as_slice());

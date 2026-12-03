@@ -7,7 +7,16 @@ use crate::{Error, Result};
 
 pub use pinmaker_store::SessionMode;
 
-/// What the user sets in the wizard.
+/// Where a session was started from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    #[default]
+    Web,
+    X,
+}
+
+/// What the user sets in the wizard, or what a command on X asks for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionConfig {
     pub markets: Vec<String>,
@@ -19,7 +28,16 @@ pub struct SessionConfig {
     /// Stop and flatten when the session loses this share of its margin.
     pub daily_loss_limit_pct: f64,
     pub mode: SessionMode,
+    /// Stop (cancel, close, verify) once this much volume is done. None runs until stopped.
+    #[serde(default)]
+    pub target_volume_usd: Option<f64>,
+    #[serde(default)]
+    pub origin: Origin,
 }
+
+/// Smallest volume target: a few fills of the smallest order.
+pub const MIN_TARGET_USD: f64 = 100.0;
+pub const MAX_TARGET_USD: f64 = 10_000_000.0;
 
 pub const MIN_ORDER_USD: f64 = 12.0; // PopDEX's $10 minimum notional plus rounding room
 pub const MAX_ORDER_USD: f64 = 250.0;
@@ -53,6 +71,11 @@ impl SessionConfig {
         }
         if !(self.daily_loss_limit_pct > 0.0 && self.daily_loss_limit_pct <= MAX_LOSS_LIMIT_PCT) {
             return Err(Error::Invalid(format!("daily loss limit must be above 0% and at most {MAX_LOSS_LIMIT_PCT:.0}%")));
+        }
+        if let Some(t) = self.target_volume_usd
+            && !(t.is_finite() && (MIN_TARGET_USD..=MAX_TARGET_USD).contains(&t))
+        {
+            return Err(Error::Invalid(format!("volume target must be ${MIN_TARGET_USD:.0} to ${MAX_TARGET_USD:.0}")));
         }
         Ok(())
     }

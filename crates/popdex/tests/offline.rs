@@ -57,6 +57,28 @@ fn signer_signs_only_trading_calls_for_its_own_user() {
 }
 
 #[test]
+fn a_cancel_only_signer_signs_cancels_and_nothing_else() {
+    let s = signer().with_scope(pinmaker_popdex::signer::AgentScope::CancelOnly);
+    let btc = MarketRef { symbol_id: 20000, price_decimals: 0, qty_decimals: 4 };
+    let id = client_order_id("pm-1-1").unwrap();
+    assert!(s.sign(&calls::cancel_all(USER, 0), 1, GAS).is_ok());
+    assert!(s.sign(&calls::batch_cancel_by_client_id(USER, 20000, &[id]).unwrap(), 2, GAS).is_ok());
+    let q = [NewQuote { client_id: id, side: 1, px: 61000.0, sz: 0.0004 }];
+    for refused in [
+        calls::batch_place_post_only(USER, &btc, &q).unwrap(),
+        calls::reduce_only_market(USER, &btc, id, -1, 0.0004, "0.01").unwrap(),
+        calls::update_leverage(USER, 20000, 3),
+    ] {
+        let err = s.sign(&refused, 3, GAS).unwrap_err();
+        assert!(matches!(&err, Error::SignerRefused(m) if m.contains("not a cancel")), "{err}");
+    }
+    // still bound to its own account, and a scope can only narrow
+    assert!(matches!(s.sign(&calls::cancel_all(STRANGER, 0), 4, GAS), Err(Error::SignerRefused(_))));
+    let back = s.with_scope(pinmaker_popdex::signer::AgentScope::Trading);
+    assert_eq!(back.scope(), pinmaker_popdex::signer::AgentScope::CancelOnly);
+}
+
+#[test]
 fn nonce_clock_is_strictly_increasing_timestamps() {
     let mut c = NonceClock::default();
     assert_eq!(c.next(1_000).unwrap(), 1_000);

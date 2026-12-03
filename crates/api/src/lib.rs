@@ -2,6 +2,7 @@
 
 pub mod auth;
 mod routes;
+mod x;
 
 use std::sync::{Arc, Mutex};
 
@@ -33,6 +34,36 @@ pub struct AppInner {
     /// Sets the Secure flag on the session cookie.
     pub secure_cookie: bool,
     pub cache: Mutex<Cache>,
+    /// Pinmaker on X, when enabled (`serve --x ...`).
+    pub x: Option<XState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XMode {
+    /// Mentions arrive through `POST /api/x/sim` (local testing; nothing reaches X).
+    Sim,
+}
+
+pub struct XState {
+    pub executor: Arc<pinmaker_x::Executor>,
+    pub mode: XMode,
+    pub bot_handle: String,
+    /// Recent card images by id (the post they answer), for the cabinet and sharing.
+    pub cards: Mutex<std::collections::VecDeque<(String, Vec<u8>)>>,
+}
+
+impl XState {
+    pub fn keep_card(&self, id: &str, png: Vec<u8>) {
+        let mut c = self.cards.lock().expect("cards lock");
+        c.retain(|(k, _)| k != id);
+        c.push_back((id.to_string(), png));
+        while c.len() > 200 {
+            c.pop_front();
+        }
+    }
+    pub fn card(&self, id: &str) -> Option<Vec<u8>> {
+        self.cards.lock().expect("cards lock").iter().find(|(k, _)| k == id).map(|(_, v)| v.clone())
+    }
 }
 
 #[derive(Default)]

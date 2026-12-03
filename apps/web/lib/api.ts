@@ -258,3 +258,42 @@ export interface MegaPop {
 export function isFinal(s: SessionState): boolean {
   return s === 'stopped' || s === 'needs_attention';
 }
+
+// -- X ----------------------------------------------------------------------------------
+
+export interface XSettings {
+  mode: Mode;
+  margin_usd: number;
+  leverage: number;
+  loss_limit_pct: number;
+  order_usd: number;
+  max_target_usd: number;
+  daily_cap_usd: number;
+  trades_enabled: boolean;
+  max_trade_usd: number;
+  muted: boolean;
+  dm_reports: boolean;
+}
+
+export interface XLinkStatus {
+  link: { handle: string; linked_ms: number } | null;
+  bot_handle: string;
+}
+
+export interface XLinkCode {
+  code: string;
+  post: string;
+  intent_url: string;
+  expires_ms: number;
+  bot_handle: string;
+}
+
+export interface XCommand {
+  tweet_id: string;
+  text: string;
+  command: string | null;
+  outcome: 'done' | 'refused' | 'error' | 'ignored' | 'not_linked' | 'muted' | 'rate_limited' | 'processing';
+  reply: string | null;
+  card: string | null;
+  received_ms: number;
+}

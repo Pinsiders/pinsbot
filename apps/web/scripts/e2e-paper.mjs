@@ -9,7 +9,7 @@
 import { mkdirSync } from 'node:fs';
 
 import { chromium } from 'playwright-core';
-import { privateKeyToAccount } from 'viem/accounts';
+import { walletContext } from './e2e-wallet.mjs';
 
 const base = process.argv[2]?.startsWith('http') ? process.argv[2] : 'http://localhost:3100';
 const shotsAt = process.argv.indexOf('--shots');
@@ -20,41 +20,8 @@ const widthAt = process.argv.indexOf('--width');
 const width = widthAt > 0 ? Number(process.argv[widthAt + 1]) : 1280;
 if (shots) mkdirSync(shots, { recursive: true });
 
-const account = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
 const browser = await chromium.launch({ channel: 'chrome' });
-const ctx = await browser.newContext({ viewport: { width, height: 900 } });
-await ctx.exposeFunction('__pmSign', (hex) => account.signMessage({ message: { raw: hex } }));
-await ctx.addInitScript((address) => {
-  const provider = {
-    isTestWallet: true,
-    async request({ method, params }) {
-      switch (method) {
-        case 'eth_requestAccounts':
-        case 'eth_accounts':
-          return [address];
-        case 'eth_chainId':
-          return '0x1';
-        case 'net_version':
-          return '1';
-        case 'personal_sign':
-          return window.__pmSign(params[0]);
-        case 'wallet_getPermissions':
-        case 'wallet_requestPermissions':
-          return [{ parentCapability: 'eth_accounts' }];
-        default:
-          throw Object.assign(new Error(`test wallet: ${method} is not supported`), { code: 4200 });
-      }
-    },
-    on() {},
-    removeListener() {},
-  };
-  window.ethereum = provider;
-  const info = { uuid: '9b0d7a43-0000-4000-8000-000000000001', name: 'Test Wallet', icon: 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22/%3E', rdns: 'org.example.testwallet' };
-  const announce = () => window.dispatchEvent(new CustomEvent('eip6963:announceProvider', { detail: Object.freeze({ info, provider }) }));
-  window.addEventListener('eip6963:requestProvider', announce);
-  announce();
-}, account.address);
-
+const ctx = await walletContext(browser, width);
 const page = await ctx.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));

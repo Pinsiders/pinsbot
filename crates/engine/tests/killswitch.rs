@@ -21,7 +21,7 @@ fn engine_cfg() -> EngineConfig {
 }
 
 fn plan(markets: &[&str], margin: f64) -> SessionConfig {
-    SessionConfig { markets: markets.iter().map(|s| s.to_string()).collect(), margin_usd: margin, leverage: 3, order_usd: 25.0, daily_loss_limit_pct: 5.0, mode: SessionMode::Paper }
+    SessionConfig { markets: markets.iter().map(|s| s.to_string()).collect(), margin_usd: margin, leverage: 3, order_usd: 25.0, daily_loss_limit_pct: 5.0, mode: SessionMode::Paper, target_volume_usd: None, origin: Default::default() }
 }
 
 struct Sim {
@@ -289,4 +289,41 @@ fn requotes_follow_the_book_inside_the_budget() {
     let bid = snap.markets[0].bid;
     assert!(bid.is_none_or(|b| px - b.0 < 20.0), "quotes track the market: {bid:?} vs {px}");
     assert!(s.sched.stats.dropped_stale + s.sched.stats.annihilated < 200);
+}
+
+#[test]
+fn a_volume_target_stops_the_session_flat_and_verified() {
+    let cfg = engine_cfg();
+    let mut p = plan(&["BTCUSDT"], 1_000.0);
+    p.target_volume_usd = Some(100.0);
+    let core = SessionCore::new(1, W, p, &cfg, T0);
+    let venue = PaperVenue::new(1, PaperConfig { order_latency_ms: 100, event_latency_ms: 50, ..Default::default() });
+    let mut s = Sim { core, venue, sched: Scheduler::new(SchedulerConfig::default()), now: T0, log: vec![], sent: vec![] };
+    s.book("BTCUSDT", 61_000.0, 61_002.0);
+    s.run(300);
+    // sellers and buyers trade through our quotes in turn: about $24 a fill
+    for i in 0..12 {
+        if s.core.state != SessionState::Quoting {
+            break;
+        }
+        let snap = s.core.snapshot(s.now);
+        if i % 2 == 0 {
+            if let Some((px, _)) = snap.markets[0].bid {
+                s.trade("BTCUSDT", px - 5.0, 1.0, -1);
+            }
+        } else if let Some((px, _)) = snap.markets[0].ask {
+            s.trade("BTCUSDT", px + 5.0, 1.0, 1);
+        }
+        s.run(600);
+    }
+    s.run(3_000);
+    let snap = s.core.snapshot(s.now);
+    assert_eq!(s.core.state, SessionState::Stopped, "{}", snap.reason);
+    assert_eq!(snap.reason, "volume target reached");
+    assert!(snap.totals.volume_usd >= 100.0 && snap.flat_verified);
+    assert!(s.log.iter().any(|a| matches!(a, Action::Audit { kind: "session.target_reached", .. })));
+    // a target outside the allowed range is refused up front
+    let mut bad = plan(&["BTCUSDT"], 1_000.0);
+    bad.target_volume_usd = Some(5.0);
+    assert!(bad.validate(&cfg).is_err());
 }
