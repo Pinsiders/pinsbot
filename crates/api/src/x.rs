@@ -138,6 +138,7 @@ async fn sim(State(s): State<AppState>, Json(b): Json<SimBody>) -> ApiResult<Jso
         author_handle: b.handle,
         text: b.text,
         created_ms: t,
+        repost: false,
     };
     let Some((h, _rec)) = xs.executor.process(&m, t).await else {
         return Ok(Json(json!({"tweet_id": m.tweet_id, "duplicate": true})));

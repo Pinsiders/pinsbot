@@ -94,12 +94,25 @@ struct ServeArgs {
     live: bool,
     #[arg(long)]
     secure_cookie: bool,
-    /// Pinmaker on X: off, or sim (mentions through POST /api/x/sim; nothing reaches X).
+    /// Pinmaker on X: off; sim (mentions through POST /api/x/sim, nothing reaches X);
+    /// dry-run (reads real mentions with the X_* keys, logs replies, changes nothing); or
+    /// live (posts replies; needs PINMAKER_X_ALLOW_POST=<bot handle>, set after the owner's go).
     #[arg(long, default_value = "off")]
     x: String,
-    /// The bot's X handle, without the @.
+    /// The bot's X handle, without the @ (sim only: dry-run and live read it from X).
     #[arg(long, env = "PINMAKER_X_HANDLE", default_value = "pinmaker")]
     x_handle: String,
+    /// Most the bot may spend on X's API per UTC day, in USD; past it the bot pauses.
+    #[arg(long, env = "PINMAKER_X_DAILY_USD", default_value_t = 5.0)]
+    x_daily_usd: f64,
+    /// Posts older than this many minutes are recorded and left alone.
+    #[arg(long, default_value_t = 15)]
+    x_max_age_min: i64,
+    /// Seconds between mention reads (an empty read costs nothing).
+    #[arg(long, default_value_t = 15)]
+    x_poll_secs: u64,
+    #[arg(long, hide = true, default_value = pinmaker_x::client::API_BASE)]
+    x_api_base: String,
 }
 
 #[derive(Args)]
@@ -222,29 +235,89 @@ fn token_key() -> TokenKey {
 }
 
 async fn x_state(a: &ServeArgs, b: &Built) -> Result<Option<pinmaker_api::XState>, String> {
+    use pinmaker_api::XMode;
     let mode = match a.x.as_str() {
         "off" => return Ok(None),
-        "sim" => pinmaker_api::XMode::Sim,
-        other => return Err(format!("--x {other}: only off and sim exist until the X API client lands (phase B)")),
+        "sim" => XMode::Sim,
+        "dry-run" => XMode::DryRun,
+        "live" => XMode::Live,
+        other => return Err(format!("--x {other}: use off, sim, dry-run or live")),
     };
+    if !(a.x_daily_usd.is_finite() && a.x_daily_usd > 0.0) || a.x_max_age_min <= 0 || a.x_poll_secs == 0 {
+        return Err("--x-daily-usd, --x-max-age-min and --x-poll-secs must be above zero".into());
+    }
     // the cashback users actually get: PopDEX's live referee share when it can be read
     let r = &b.config.fees.referral;
     let live_share = b.rest.referral_code(&r.code).await.ok().and_then(|v| v.get("refereeShare").and_then(|x| x.as_str().and_then(|s| s.parse::<f64>().ok())));
     let cashback_rate = live_share.map_or(r.cashback_rate(), |s| r.cashback_rate_with(s));
-    let executor = pinmaker_x::Executor {
+
+    // X's API (dry run and live): keys only from the environment, checked with one call
+    let mut handle = a.x_handle.clone();
+    let mut api: Option<(Arc<pinmaker_x::client::XClient>, String)> = None;
+    if mode != XMode::Sim {
+        let creds = pinmaker_x::oauth1::Credentials::from_env()?;
+        let client = Arc::new(pinmaker_x::client::XClient::new(creds, &a.x_api_base).map_err(|e| e.to_string())?);
+        let (id, username) = client.me().await.map_err(|e| format!("checking the X keys failed: {e}"))?;
+        if let Ok(expected) = std::env::var("X_BOT_USER_ID")
+            && !expected.is_empty()
+            && expected != id
+        {
+            return Err(format!("the X keys belong to user {id}, not X_BOT_USER_ID {expected}"));
+        }
+        handle = username;
+        if mode == XMode::Live && !std::env::var("PINMAKER_X_ALLOW_POST").is_ok_and(|v| v.eq_ignore_ascii_case(&handle)) {
+            return Err(format!("--x live posts publicly as @{handle}; it needs PINMAKER_X_ALLOW_POST={handle}, set only after the owner's go"));
+        }
+        api = Some((client, id));
+    }
+    let max_age_ms = a.x_max_age_min * 60_000;
+    let executor = Arc::new(pinmaker_x::Executor {
         engine: b.engine.clone(),
         store: b.store.clone(),
         engine_config: b.config.clone(),
         rpc: Some(b.rpc.clone()),
         cfg: pinmaker_x::ExecutorConfig {
-            bot_handle: a.x_handle.clone(),
+            bot_handle: handle.clone(),
             per_user_per_hour: 20,
             cashback_rate,
             usd_per_ticket: b.config.estimate.usd_per_ticket,
+            dry_run: mode == XMode::DryRun,
+            // the simulator posts arrive as they are written
+            max_age_ms: if mode == XMode::Sim { 0 } else { max_age_ms },
         },
+    });
+    let cards = Arc::new(pinmaker_x::CardCache::default());
+    let spend = Arc::new(Mutex::new(pinmaker_x::Spend::capped(a.x_daily_usd)));
+
+    // report DMs: sent in live mode, logged otherwise
+    let dm: Arc<dyn pinmaker_x::DmSink> = match (&api, mode) {
+        (Some((client, _)), XMode::Live) => Arc::new(pinmaker_x::XApiDm { client: client.clone() }),
+        _ => Arc::new(pinmaker_x::LogDm::default()),
     };
-    tracing::info!("Pinmaker on X: simulator for @{} (cashback rate {:.0}%)", a.x_handle, cashback_rate * 100.0);
-    Ok(Some(pinmaker_api::XState { executor: Arc::new(executor), mode, bot_handle: a.x_handle.clone(), cards: Mutex::new(Default::default()) }))
+    let notifier = pinmaker_x::Notifier { executor: executor.clone(), sink: dm, spend: spend.clone(), cards: Some(cards.clone()) };
+    tokio::spawn(notifier.run(b.engine.snapshots.subscribe()));
+
+    if let Some((client, bot_id)) = api {
+        let sink: Arc<dyn pinmaker_x::ReplySink> =
+            if mode == XMode::Live { Arc::new(pinmaker_x::XApiReplier { client: client.clone() }) } else { Arc::new(pinmaker_x::LogReplier::default()) };
+        let worker = pinmaker_x::Worker {
+            executor: executor.clone(),
+            source: Box::new(pinmaker_x::XApiSource::new(client, &bot_id, max_age_ms)),
+            sink,
+            bot_user_id: bot_id,
+            poll: Duration::from_secs(a.x_poll_secs),
+            spend,
+            cards: Some(cards.clone()),
+        };
+        tokio::spawn(worker.run());
+    }
+    let what = match mode {
+        XMode::Sim => "simulator (nothing reaches X)",
+        XMode::DryRun => "dry run (reads X, posts nothing, changes nothing)",
+        XMode::Live => "LIVE (replies are posted publicly)",
+    };
+    tracing::info!("Pinmaker on X: {what} as @{handle}; cashback rate {:.0}%, spend cap ${:.2}/day", cashback_rate * 100.0, a.x_daily_usd);
+    Ok(Some(pinmaker_api::XState { executor, mode, bot_handle: handle, cards }))
 }
 
 async fn serve(a: ServeArgs) -> Result<(), String> {

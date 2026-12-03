@@ -10,10 +10,79 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
+use crate::client::costs;
 use crate::executor::{Executor, Mention, Reply};
 
+const DAY_MS: i64 = 86_400_000;
+
+/// What the bot has spent on X today (UTC), against a daily cap. Shared by the reply loop and
+/// the DM notifier; seeded from the store at start, so a restart does not reset it.
+#[derive(Debug)]
+pub struct Spend {
+    cap_usd: f64,
+    day: i64,
+    usd: f64,
+    warned: bool,
+}
+
+impl Spend {
+    pub fn capped(cap_usd: f64) -> Self {
+        Self { cap_usd, day: i64::MIN, usd: 0.0, warned: false }
+    }
+    pub fn unlimited() -> Self {
+        Self::capped(f64::INFINITY)
+    }
+    fn roll(&mut self, now: i64) {
+        let d = now.div_euclid(DAY_MS);
+        if d != self.day {
+            self.day = d;
+            self.usd = 0.0;
+            self.warned = false;
+        }
+    }
+    pub fn add(&mut self, now: i64, usd: f64) {
+        self.roll(now);
+        self.usd += usd;
+    }
+    pub fn spent(&mut self, now: i64) -> f64 {
+        self.roll(now);
+        self.usd
+    }
+    /// Whether `usd` more still fits today. The first refusal of the day is logged.
+    pub fn allows(&mut self, now: i64, usd: f64) -> bool {
+        self.roll(now);
+        let ok = self.usd + usd <= self.cap_usd;
+        if !ok && !self.warned {
+            self.warned = true;
+            tracing::warn!("x: daily spend cap ${:.2} reached (${:.3} today); pausing until 00:00 UTC", self.cap_usd, self.usd);
+        }
+        ok
+    }
+}
+
+/// Recent card images by id (the post they answer, or `s{session}` for a DM report), for
+/// the cabinet and `/api/x/cards`.
+#[derive(Default)]
+pub struct CardCache {
+    inner: Mutex<VecDeque<(String, Vec<u8>)>>,
+}
+
+impl CardCache {
+    pub fn keep(&self, id: &str, png: Vec<u8>) {
+        let mut c = self.inner.lock().expect("cards lock");
+        c.retain(|(k, _)| k != id);
+        c.push_back((id.to_string(), png));
+        while c.len() > 200 {
+            c.pop_front();
+        }
+    }
+    pub fn get(&self, id: &str) -> Option<Vec<u8>> {
+        self.inner.lock().expect("cards lock").iter().find(|(k, _)| k == id).map(|(_, v)| v.clone())
+    }
+}
+
 #[async_trait]
-pub trait MentionSource: Send {
+pub trait MentionSource: Send + Sync {
     /// Mentions newer than `since_id`, oldest first.
     async fn fetch(&mut self, since_id: Option<&str>) -> Result<Vec<Mention>, String>;
 }
@@ -81,11 +150,38 @@ pub struct Worker {
     /// The bot's own X user id: its own posts are never commands.
     pub bot_user_id: String,
     pub poll: Duration,
+    pub spend: Arc<Mutex<Spend>>,
+    pub cards: Option<Arc<CardCache>>,
 }
 
+/// Room to keep for one more reply: the reply and its card's alt text.
+const ONE_REPLY: f64 = costs::REPLY + costs::ALT_TEXT;
+
 impl Worker {
+    fn spend(&self) -> std::sync::MutexGuard<'_, Spend> {
+        self.spend.lock().expect("spend lock")
+    }
+
+    /// Today's spend so far, from the mention records (reads, posted replies, cards).
+    pub async fn seed_spend(&self, now: i64) {
+        let day_start = now - now.rem_euclid(DAY_MS);
+        match self.executor.store.x_usage(day_start).await {
+            Ok(u) => {
+                let usd = u.mentions as f64 * costs::MENTION_READ + u.replies as f64 * costs::REPLY + u.cards as f64 * costs::ALT_TEXT;
+                self.spend().add(now, usd);
+                tracing::info!("x: ${usd:.3} spent on X today so far");
+            }
+            Err(e) => tracing::warn!("x: could not read today's usage: {e}"),
+        }
+    }
+
     /// One round: fetch, process, reply, advance the cursor. Returns how many were processed.
+    /// Over the daily cap it reads nothing; the cursor stops at the last post handled, and
+    /// what is left becomes too old to act on by the time the cap resets.
     pub async fn step(&mut self, now: i64) -> usize {
+        if !self.spend().allows(now, ONE_REPLY) {
+            return 0;
+        }
         let since = self.executor.store.x_cursor().await.ok().flatten();
         let batch = match self.source.fetch(since.as_deref()).await {
             Ok(b) => b,
@@ -94,9 +190,13 @@ impl Worker {
                 return 0;
             }
         };
+        self.spend().add(now, batch.len() as f64 * costs::MENTION_READ);
         let mut n = 0;
         let mut cursor = since;
         for m in batch {
+            if m.author_id != self.bot_user_id && !self.spend().allows(now, ONE_REPLY) {
+                break;
+            }
             if cursor.as_deref().is_none_or(|c| newer(&m.tweet_id, c)) {
                 cursor = Some(m.tweet_id.clone());
             }
@@ -106,8 +206,14 @@ impl Worker {
             let Some((handled, rec)) = self.executor.process(&m, now).await else { continue };
             n += 1;
             if let Some(reply) = &handled.reply {
+                if let (Some(cache), Some(card)) = (&self.cards, &reply.card) {
+                    cache.keep(&card.id, card.png.clone());
+                }
                 match self.sink.reply(&m.tweet_id, reply).await {
-                    Ok(Some(id)) => self.executor.record_reply_id(&rec, &id).await,
+                    Ok(Some(id)) => {
+                        self.spend().add(now, costs::REPLY + if reply.card.is_some() { costs::ALT_TEXT } else { 0.0 });
+                        self.executor.record_reply_id(&rec, &id).await;
+                    }
                     Ok(None) => {}
                     Err(e) => tracing::warn!("x: reply to {} failed: {e}", m.tweet_id),
                 }
@@ -120,6 +226,7 @@ impl Worker {
     }
 
     pub async fn run(mut self) {
+        self.seed_spend(pinmaker_popdex::ws::now_ms()).await;
         let mut tick = tokio::time::interval(self.poll);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

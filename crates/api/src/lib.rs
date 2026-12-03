@@ -42,27 +42,28 @@ pub struct AppInner {
 pub enum XMode {
     /// Mentions arrive through `POST /api/x/sim` (local testing; nothing reaches X).
     Sim,
+    /// Real mentions are read from X; replies are logged, never posted, and only commands
+    /// that change nothing are run.
+    DryRun,
+    /// Real mentions, real replies (only after the owner's go).
+    Live,
 }
 
 pub struct XState {
     pub executor: Arc<pinmaker_x::Executor>,
     pub mode: XMode,
     pub bot_handle: String,
-    /// Recent card images by id (the post they answer), for the cabinet and sharing.
-    pub cards: Mutex<std::collections::VecDeque<(String, Vec<u8>)>>,
+    /// Recent card images by id, for the cabinet and sharing; the reply loop and the DM
+    /// notifier add to it too.
+    pub cards: Arc<pinmaker_x::CardCache>,
 }
 
 impl XState {
     pub fn keep_card(&self, id: &str, png: Vec<u8>) {
-        let mut c = self.cards.lock().expect("cards lock");
-        c.retain(|(k, _)| k != id);
-        c.push_back((id.to_string(), png));
-        while c.len() > 200 {
-            c.pop_front();
-        }
+        self.cards.keep(id, png);
     }
     pub fn card(&self, id: &str) -> Option<Vec<u8>> {
-        self.cards.lock().expect("cards lock").iter().find(|(k, _)| k == id).map(|(_, v)| v.clone())
+        self.cards.get(id)
     }
 }
 

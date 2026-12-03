@@ -15,12 +15,13 @@ use pinmaker_popdex::Network;
 use pinmaker_popdex::feeds::MarketEvent;
 use pinmaker_popdex::ws::now_ms;
 use pinmaker_store::{MemStore, Store, XSettings};
-use pinmaker_x::{Executor, ExecutorConfig, LogReplier, Mention, SimSource, Worker};
+use pinmaker_x::{Executor, ExecutorConfig, LogDm, LogReplier, Mention, Notifier, ReplySink, SimSource, Worker};
 use tokio::sync::mpsc;
 
 const W: &str = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8";
 const BOT_ID: &str = "999";
 const ALICE: &str = "111";
+const BOB: &str = "222";
 
 struct Rig {
     worker: Worker,
@@ -32,7 +33,38 @@ struct Rig {
     seq: u64,
 }
 
+/// Logs like `LogReplier` but answers with a post id, as X does, so the spend guard counts it.
+struct Posting(Arc<LogReplier>);
+
+#[async_trait::async_trait]
+impl ReplySink for Posting {
+    async fn reply(&self, to_tweet: &str, reply: &pinmaker_x::Reply) -> Result<Option<String>, String> {
+        self.0.reply(to_tweet, reply).await?;
+        Ok(Some(format!("r{to_tweet}")))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Opts {
+    per_user_per_hour: usize,
+    dry_run: bool,
+    max_age_ms: i64,
+    cap_usd: f64,
+    posting: bool,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self { per_user_per_hour: 100, dry_run: false, max_age_ms: 0, cap_usd: f64::INFINITY, posting: false }
+    }
+}
+
 async fn rig(per_user_per_hour: usize) -> Rig {
+    rig_with(Opts { per_user_per_hour, ..Opts::default() }).await
+}
+
+async fn rig_with(o: Opts) -> Rig {
+    let per_user_per_hour = o.per_user_per_hour;
     let config = Arc::new(EngineConfig::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config")).unwrap());
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     store.upsert_user(W, now_ms()).await.unwrap();
@@ -53,11 +85,27 @@ async fn rig(per_user_per_hour: usize) -> Rig {
         store: store.clone(),
         engine_config: config,
         rpc: None,
-        cfg: ExecutorConfig { bot_handle: "pinmaker".into(), per_user_per_hour, cashback_rate: 0.24, usd_per_ticket: 30_000.0 },
+        cfg: ExecutorConfig {
+            bot_handle: "pinmaker".into(),
+            per_user_per_hour,
+            cashback_rate: 0.24,
+            usd_per_ticket: 30_000.0,
+            dry_run: o.dry_run,
+            max_age_ms: o.max_age_ms,
+        },
     });
     let (tx, source) = SimSource::new();
     let replies = Arc::new(LogReplier::default());
-    let worker = Worker { executor, source: Box::new(source), sink: replies.clone(), bot_user_id: BOT_ID.into(), poll: Duration::from_millis(50) };
+    let sink: Arc<dyn ReplySink> = if o.posting { Arc::new(Posting(replies.clone())) } else { replies.clone() };
+    let worker = Worker {
+        executor,
+        source: Box::new(source),
+        sink,
+        bot_user_id: BOT_ID.into(),
+        poll: Duration::from_millis(50),
+        spend: Arc::new(std::sync::Mutex::new(pinmaker_x::Spend::capped(o.cap_usd))),
+        cards: Some(Arc::new(pinmaker_x::CardCache::default())),
+    };
     Rig { worker, tx, replies, store, engine, market: mtx, seq: 1_900_000_000_000_000_000 }
 }
 
@@ -70,11 +118,21 @@ impl Rig {
     }
 
     async fn post_with_id(&mut self, author: &str, text: &str, id: &str) -> Option<pinmaker_x::Reply> {
+        self.send(Mention {
+            tweet_id: id.into(),
+            author_id: author.into(),
+            author_handle: Some("alice".into()),
+            text: text.into(),
+            created_ms: now_ms(),
+            repost: false,
+        })
+        .await
+    }
+
+    /// Queues `m` and runs one worker step; returns the reply, if any.
+    async fn send(&mut self, m: Mention) -> Option<pinmaker_x::Reply> {
         let before = self.replies.sent.lock().unwrap().len();
-        self.tx
-            .send(Mention { tweet_id: id.into(), author_id: author.into(), author_handle: Some("alice".into()), text: text.into(), created_ms: now_ms() })
-            .await
-            .unwrap();
+        self.tx.send(m).await.unwrap();
         self.worker.step(now_ms()).await;
         let q = self.replies.sent.lock().unwrap();
         (q.len() > before).then(|| q.back().unwrap().1.clone())
@@ -238,4 +296,120 @@ async fn trades_by_post_within_the_caps() {
     let report = r.post(ALICE, "@pinmaker report").await.expect("a report reply");
     assert!(report.text.starts_with("Session report: Trades $"), "{}", report.text);
     assert!(report.text.ends_with("Ended: you closed your trades."), "{}", report.text);
+}
+
+fn mention(id: u64, author: &str, text: &str) -> Mention {
+    Mention { tweet_id: id.to_string(), author_id: author.into(), author_handle: Some("alice".into()), text: text.into(), created_ms: now_ms(), repost: false }
+}
+
+async fn linked(r: &Rig) {
+    r.store.x_issue_code("PMLINK1", W, now_ms(), 900_000).await.unwrap();
+    r.store.x_redeem_code("PMLINK1", ALICE, "alice", now_ms()).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn dry_run_reads_and_answers_but_changes_nothing() {
+    let mut r = rig_with(Opts { dry_run: true, max_age_ms: 15 * 60_000, ..Opts::default() }).await;
+    r.book(61_000.0, 61_002.0).await;
+    // as live would: an unlinked author is told to link; a link post is only described
+    assert!(text(r.post(BOB, "@pinmaker vol btc 2k").await).starts_with("Link your wallet first"));
+    r.store.x_issue_code("PMDRY01", W, now_ms(), 900_000).await.unwrap();
+    assert!(text(r.post(ALICE, "@pinmaker link PMDRY01").await).starts_with("Dry run: I would run \"link PMDRY01\""));
+    assert!(r.store.x_link_by_user(ALICE).await.unwrap().is_none(), "not linked");
+    linked(&r).await;
+    let would = text(r.post(ALICE, "@pinmaker vol btc 2k").await);
+    assert_eq!(would, "Dry run: I would run \"volume PopDEX BTC 2000\" now. Nothing was done.");
+    assert!(r.engine.snapshot(W).await.unwrap().is_none(), "no session started");
+    assert!(text(r.post(ALICE, "@pinmaker long eth 100").await).starts_with("Dry run: I would run"));
+    assert!(text(r.post(ALICE, "@pinmaker mute").await).starts_with("Dry run"));
+    assert!(!r.store.x_settings(W).await.unwrap().muted, "settings untouched");
+    // commands that change nothing run for real
+    assert!(text(r.post(ALICE, "@pinmaker help").await).starts_with("Post: vol btc 50k"));
+    assert!(text(r.post(ALICE, "@pinmaker status").await).starts_with("No session is running"));
+    let rec = r.store.x_mentions_for(ALICE, 10).await.unwrap();
+    assert_eq!(rec.iter().filter(|m| m.outcome == "dry_run").count(), 4);
+}
+
+#[tokio::test]
+async fn old_posts_and_reposts_are_left_alone() {
+    let mut r = rig_with(Opts { max_age_ms: 15 * 60_000, ..Opts::default() }).await;
+    r.book(61_000.0, 61_002.0).await;
+    linked(&r).await;
+    let old = Mention { created_ms: now_ms() - 20 * 60_000, ..mention(1_900_000_000_000_000_501, ALICE, "@pinmaker vol btc 2k") };
+    assert_eq!(text(r.send(old).await), "<no reply>");
+    let repost = Mention { repost: true, ..mention(1_900_000_000_000_000_502, ALICE, "RT @bob: @pinmaker vol btc 2k") };
+    assert_eq!(text(r.send(repost).await), "<no reply>");
+    assert!(r.engine.snapshot(W).await.unwrap().is_none(), "neither started anything");
+    let rec = r.store.x_mentions_for(ALICE, 10).await.unwrap();
+    assert!(rec.iter().any(|m| m.outcome == "stale") && rec.iter().any(|m| m.outcome == "ignored"), "both are on the record");
+    assert!(text(r.post(ALICE, "@pinmaker help").await).starts_with("Post:"), "fresh posts still work");
+}
+
+#[tokio::test]
+async fn the_daily_spend_cap_pauses_the_bot() {
+    // room for three reads and two replies: 3 x $0.001 + 2 x $0.010, with a reply's margin
+    let mut r = rig_with(Opts { cap_usd: 0.03, posting: true, ..Opts::default() }).await;
+    linked(&r).await;
+    for i in 0..3 {
+        r.tx.send(mention(1_900_000_000_000_000_601 + i, ALICE, "@pinmaker help")).await.unwrap();
+    }
+    assert_eq!(r.worker.step(now_ms()).await, 2, "the third would pass the cap");
+    assert_eq!(r.store.x_cursor().await.unwrap().as_deref(), Some("1900000000000000602"), "the cursor stops at the last post handled");
+    assert_eq!(r.replies.sent.lock().unwrap().len(), 2);
+    let spent = r.worker.spend.lock().unwrap().spent(now_ms());
+    assert!((spent - 0.023).abs() < 1e-9, "{spent}");
+    assert_eq!(r.worker.step(now_ms()).await, 0, "paused: nothing more is read");
+
+    // a restart picks today's spend up from the records
+    let usage = r.store.x_usage(0).await.unwrap();
+    assert_eq!((usage.mentions, usage.replies), (2, 2));
+    r.worker.spend = Arc::new(std::sync::Mutex::new(pinmaker_x::Spend::capped(0.03)));
+    r.worker.seed_spend(now_ms()).await;
+    let seeded = r.worker.spend.lock().unwrap().spent(now_ms());
+    assert!((seeded - 0.022).abs() < 1e-9, "two reads and two replies on record: {seeded}");
+}
+
+#[tokio::test]
+async fn a_finished_session_sends_the_report_by_dm_when_asked() {
+    let mut r = rig(100).await;
+    r.book(61_000.0, 61_002.0).await;
+    linked(&r).await;
+    let dms = Arc::new(LogDm::default());
+    let notifier = Notifier { executor: r.worker.executor.clone(), sink: dms.clone(), spend: r.worker.spend.clone(), cards: r.worker.cards.clone() };
+    tokio::spawn(notifier.run(r.engine.snapshots.subscribe()));
+
+    // off: nothing is sent
+    assert!(text(r.post(ALICE, "@pinmaker vol btc 2k").await).starts_with("Started"));
+    assert!(text(r.post(ALICE, "@pinmaker stop").await).starts_with("Stopping"));
+    for _ in 0..80 {
+        r.book(61_000.0, 61_002.0).await;
+        if r.engine.snapshot(W).await.unwrap().is_some_and(|s| s.state.is_final()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(dms.sent.lock().unwrap().is_empty(), "report by DM is off by default");
+
+    // on: the Report card arrives by DM, to the linked X account
+    r.store.x_put_settings(W, &XSettings { dm_reports: true, ..XSettings::default() }, now_ms()).await.unwrap();
+    assert!(text(r.post(ALICE, "@pinmaker vol btc 3k").await).starts_with("Started"));
+    assert!(text(r.post(ALICE, "@pinmaker stop").await).starts_with("Stopping"));
+    for _ in 0..80 {
+        r.book(61_000.0, 61_002.0).await;
+        if !dms.sent.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let sent = dms.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "one DM per finished session");
+    let (to, reply) = &sent[0];
+    assert_eq!(to, ALICE);
+    assert!(reply.text.starts_with("Session report: BTC $0") && reply.text.ends_with("Ended: you stopped it."), "{}", reply.text);
+    let card = reply.card.as_ref().expect("the report card");
+    assert!(card.id.starts_with('s') && r.worker.cards.as_ref().unwrap().get(&card.id).is_some());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let kinds: Vec<String> = r.store.audit_for(W, 200).await.unwrap().into_iter().map(|e| e.kind).collect();
+    assert!(kinds.iter().any(|k| k == "x.dm_report"));
 }

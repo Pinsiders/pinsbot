@@ -19,6 +19,10 @@ tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+hex.workspace = true
+base64 = "0.22"
 unicode-normalization = "0.1"
 # Cards render from embedded fonts only (no system fonts), so they look the same on any server.
 resvg = { version = "0.50", default-features = false, features = ["text"] }
@@ -27,3 +31,5 @@ ttf-parser = "0.25"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# a stand-in for X's API in the client tests, checking every signature
+axum.workspace = true

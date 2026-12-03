@@ -89,6 +89,7 @@ holds a wallet address or a link.
 | The bot's own mentions ("owned read") | $0.001 per post, if the bot account owns the developer app |
 | Reply to a post that mentioned the bot | $0.010 |
 | Image alt text | $0.005 |
+| DM (a report the user turned on) | $0.015 |
 | Media upload | not listed in X's price table |
 
 Example: 200 mentions and 50 replies a day comes to about $20 to $30 a month. To confirm in X's
@@ -102,6 +103,56 @@ pinmaker x-sim "@pinmaker vol btc 2k" --author 1001 --handle tester
 pinmaker x-sim "@pinmaker stats" --author 1001 --save stats.png
 node apps/web/scripts/e2e-x.mjs                   # browser: link, post, cabinet, stats image, stop
 ```
+
+## Running on X (phase B)
+
+The client, poller, replier and DM reports are built and tested against a stand-in for X's API
+that checks every OAuth signature (`crates/x/tests/client.rs`). Nothing has called the real X
+yet: that needs the owner's keys.
+
+**Keys, from the environment only** (never in files or commits):
+- `X_API_KEY`, `X_API_SECRET`: the developer app's consumer key and secret.
+- `X_ACCESS_TOKEN`, `X_ACCESS_SECRET`: the bot account's own token and secret (OAuth 1.0a,
+  read and write, with DMs).
+- `X_BOT_USER_ID` (optional): refuse to start if the keys belong to another account.
+
+```bash
+pinmaker serve --network mainnet --x dry-run      # reads real mentions; posts nothing, changes nothing
+PINMAKER_X_ALLOW_POST=<bot handle> pinmaker serve --network mainnet --x live   # only after the owner's go
+```
+
+- **Start-up check.** One `GET /2/users/me` call: the keys must work, and the handle is read
+  from X (no `--x-handle` needed).
+- **Dry run:**
+  - Reads mentions every 15 s and logs each reply it would post.
+  - Commands that change nothing (help, status, stats, report, tickets) run for real.
+  - The rest are logged as "Dry run: I would run ...".
+  - Unlinked authors get the same "link first" reply as live.
+  - Report DMs are logged, not sent.
+- **Live** posts replies and DM reports. It refuses to start unless `PINMAKER_X_ALLOW_POST`
+  equals the bot's handle, the same pattern as `PINMAKER_ALLOW_SEND` for trading.
+- **Old posts are never acted on.**
+  - On first start (no cursor) only the last 15 minutes are read.
+  - Any post older than 15 minutes is recorded as "too old" and left alone, after a restart or
+    a pause (`--x-max-age-min`).
+- **Spend cap.** At most `--x-daily-usd` (default $5) per UTC day, counted from the records,
+  so a restart does not reset it. Past it the bot stops reading until midnight UTC. Set X's own
+  monthly spending limit too.
+- **Rate limits.** A 429 pauses reading until X's reset time.
+- **Replies are never retried.** X would show a retry as a second reply. A refused reply (403,
+  for example a post that does not mention the bot) is logged.
+- **Bursts.** At most 300 mentions per read (3 pages); beyond that the oldest are skipped, with
+  a warning.
+- **Report by DM.**
+  - The user turns it on in the cabinet; it is off by default.
+  - When a session started by post finishes, the Report card goes to their X account by DM.
+  - The user must follow the bot or accept DMs, or X refuses it (logged).
+
+**To check on the first dry run:**
+- **Field names.** X's guides say `tweet.fields`, its generated reference `post.fields`. The
+  client sends the first and switches once, logged, if X refuses it.
+- **Billing.** In the developer console, that mention reads bill at the owned rate, and that a
+  reply with an image is still $0.010.
 
 ## Owner actions (needed for phase B)
 

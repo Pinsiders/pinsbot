@@ -59,11 +59,18 @@ async fn server_with(x_sim: bool) -> Server {
             store: store.clone(),
             engine_config: config.clone(),
             rpc: None,
-            cfg: pinmaker_x::ExecutorConfig { bot_handle: "pinmaker".into(), per_user_per_hour: 50, cashback_rate: 0.24, usd_per_ticket: 30_000.0 },
+            cfg: pinmaker_x::ExecutorConfig {
+                bot_handle: "pinmaker".into(),
+                per_user_per_hour: 50,
+                cashback_rate: 0.24,
+                usd_per_ticket: 30_000.0,
+                dry_run: false,
+                max_age_ms: 0,
+            },
         }),
         mode: pinmaker_api::XMode::Sim,
         bot_handle: "pinmaker".into(),
-        cards: Mutex::new(Default::default()),
+        cards: Default::default(),
     });
     let state = Arc::new(AppInner {
         engine,

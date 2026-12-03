@@ -29,6 +29,8 @@ pub struct Mention {
     pub author_handle: Option<String>,
     pub text: String,
     pub created_ms: i64,
+    /// A repost of someone else's post: never this author's command.
+    pub repost: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +77,12 @@ pub struct ExecutorConfig {
     /// Share of fees that comes back through the referral, as PopDEX shows it now.
     pub cashback_rate: f64,
     pub usd_per_ticket: f64,
+    /// Read every post and reply, but run only the commands that change nothing; the rest
+    /// get a "would run" line (logged, never posted).
+    pub dry_run: bool,
+    /// Posts older than this are recorded and left alone (a restart or a pause never acts on
+    /// old commands). 0: no limit (the simulator and tests).
+    pub max_age_ms: i64,
 }
 
 pub struct Executor {
@@ -91,6 +99,37 @@ fn market_of(symbol: &str) -> &str {
         "TECH100USDT" => "US100",
         s => s.strip_suffix("USDT").unwrap_or(s),
     }
+}
+
+/// The Report card and its line, from a finished session's stats (stored, or the final
+/// snapshot: both carry `totals` and `config`).
+fn report_reply(handle: &str, mode: SessionMode, started_ms: i64, stopped_ms: i64, reason: &str, st: &Value, card_id: &str) -> Result<Reply, String> {
+    let t = &st["totals"];
+    let f = |k: &str| t[k].as_f64().unwrap_or(0.0);
+    let market = if st["config"]["kind"].as_str() == Some("trades") {
+        "Trades".to_string()
+    } else {
+        st["config"]["markets"][0].as_str().map_or("Session".to_string(), |s| market_of(s).to_string())
+    };
+    let card = ReportCard {
+        handle: handle.to_string(),
+        market,
+        paper: mode == SessionMode::Paper,
+        volume_usd: f("volume_usd"),
+        fills: t["fills"].as_u64().unwrap_or(0),
+        maker_share: f("maker_share"),
+        fees_usd: f("fees_usd"),
+        cashback_usd: f("cashback_usd"),
+        total_cost_usd: -f("pnl_with_cashback_usd"),
+        cost_per_million_usd: t["cost_per_million_usd"].as_f64(),
+        tickets: f("tickets_est"),
+        duration_ms: stopped_ms - started_ms,
+        ended: ended_words(reason),
+        finished_ms: stopped_ms,
+    };
+    let alt = replies::report_line(&card.market, card.volume_usd, card.total_cost_usd, card.cost_per_million_usd, &card.ended);
+    let png = cards::render_png(&cards::report_svg(&card)).map_err(|e| e.to_string())?;
+    Ok(Reply { text: alt.clone(), card: Some(CardOut { id: card_id.to_string(), png, alt }) })
 }
 
 fn ended_words(reason: &str) -> String {
@@ -129,6 +168,12 @@ impl Executor {
     }
 
     pub async fn handle(&self, m: &Mention, now: i64) -> Handled {
+        if m.repost {
+            return Handled::ignored();
+        }
+        if self.cfg.max_age_ms > 0 && m.created_ms > 0 && now - m.created_ms > self.cfg.max_age_ms {
+            return Handled { command: None, outcome: "stale", wallet: None, reply: None };
+        }
         let cmd = match parse(&m.text, &self.cfg.bot_handle) {
             Ok(c) => c,
             Err(ParseError::NotForUs | ParseError::Retweet) => return Handled::ignored(),
@@ -155,6 +200,14 @@ impl Executor {
             return Handled { command: Some(canon), outcome: "rate_limited", wallet: None, reply: None };
         }
 
+        // dry run: what changes something is described, not done (after the link checks
+        // below, so an unlinked author gets the same reply as live)
+        let dry =
+            |wallet: Option<String>| Handled { command: Some(canon.clone()), outcome: "dry_run", wallet, reply: Some(Reply::text(replies::dry_run(&canon))) };
+        if self.cfg.dry_run && matches!(cmd, Command::Link { .. }) {
+            return dry(None);
+        }
+
         if let Command::Link { code } = &cmd {
             let handle = m.author_handle.clone().unwrap_or_else(|| m.author_id.clone());
             return match self.store.x_redeem_code(code, &m.author_id, &handle, now).await {
@@ -177,6 +230,9 @@ impl Executor {
         let mut settings = self.store.x_settings(&wallet).await.unwrap_or_default();
         if settings.muted && cmd != Command::Unmute {
             return Handled { command: Some(canon), outcome: "muted", wallet: Some(wallet), reply: None };
+        }
+        if self.cfg.dry_run && cmd.changes_state() {
+            return dry(Some(wallet));
         }
         let done = |reply: Reply| Handled { command: Some(canon.clone()), outcome: "done", wallet: Some(wallet.clone()), reply: Some(reply) };
         let refused =
@@ -491,33 +547,16 @@ impl Executor {
         let Some(last) = sessions.into_iter().find(|s| s.stopped_ms.is_some() && s.stats.as_ref().is_some_and(|v| v.get("totals").is_some())) else {
             return Ok(None);
         };
-        let st = last.stats.unwrap_or(Value::Null);
-        let t = &st["totals"];
-        let f = |k: &str| t[k].as_f64().unwrap_or(0.0);
-        let market = if st["config"]["kind"].as_str() == Some("trades") {
-            "Trades".to_string()
-        } else {
-            st["config"]["markets"][0].as_str().map_or("Session".to_string(), |s| market_of(s).to_string())
-        };
-        let card = ReportCard {
-            handle: handle.to_string(),
-            market,
-            paper: last.mode == SessionMode::Paper,
-            volume_usd: f("volume_usd"),
-            fills: t["fills"].as_u64().unwrap_or(0),
-            maker_share: f("maker_share"),
-            fees_usd: f("fees_usd"),
-            cashback_usd: f("cashback_usd"),
-            total_cost_usd: -f("pnl_with_cashback_usd"),
-            cost_per_million_usd: t["cost_per_million_usd"].as_f64(),
-            tickets: f("tickets_est"),
-            duration_ms: last.stopped_ms.unwrap_or(last.started_ms) - last.started_ms,
-            ended: ended_words(last.stop_reason.as_deref().unwrap_or("")),
-            finished_ms: last.stopped_ms.unwrap_or(last.started_ms),
-        };
-        let alt = replies::report_line(&card.market, card.volume_usd, card.total_cost_usd, card.cost_per_million_usd, &card.ended);
-        let png = cards::render_png(&cards::report_svg(&card)).map_err(|e| e.to_string())?;
-        Ok(Some(Reply { text: alt.clone(), card: Some(CardOut { id: m.tweet_id.clone(), png, alt }) }))
+        let stats = last.stats.unwrap_or(Value::Null);
+        let stopped = last.stopped_ms.unwrap_or(last.started_ms);
+        report_reply(handle, last.mode, last.started_ms, stopped, last.stop_reason.as_deref().unwrap_or(""), &stats, &m.tweet_id).map(Some)
+    }
+
+    /// The Report card for a session that just finished (sent by DM when the user asked for
+    /// it), from the engine's final snapshot. The card id is `s{session}`.
+    pub fn report_for_snapshot(&self, handle: &str, s: &pinmaker_engine::SessionSnapshot) -> Result<Reply, String> {
+        let stats = serde_json::to_value(s).map_err(|e| e.to_string())?;
+        report_reply(handle, s.mode, s.started_ms, s.updated_ms, &s.reason, &stats, &format!("s{}", s.id))
     }
 
     /// Record, act, record: a mention is claimed before anything happens, so a crash or a

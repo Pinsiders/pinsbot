@@ -297,7 +297,7 @@ export interface XCommand {
   tweet_id: string;
   text: string;
   command: string | null;
-  outcome: 'done' | 'refused' | 'error' | 'ignored' | 'not_linked' | 'muted' | 'rate_limited' | 'processing';
+  outcome: 'done' | 'refused' | 'error' | 'ignored' | 'not_linked' | 'muted' | 'rate_limited' | 'processing' | 'stale' | 'dry_run';
   reply: string | null;
   card: string | null;
   received_ms: number;

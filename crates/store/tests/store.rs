@@ -180,6 +180,16 @@ async fn exercise_x(store: &dyn Store) {
     let seen = store.x_mentions_for("111", 10).await.unwrap();
     assert_eq!((seen.len(), seen[0].outcome.as_str(), seen[0].reply_id.as_deref()), (1, "done", Some("1900000000000000002")));
 
+    // usage for the spend guard: every mention read, replies posted, posted replies with a card
+    let carded = XMention { tweet_id: "1900000000000000003".into(), received_ms: 6_000, reply_id: Some("r3".into()), card: Some("c3".into()), ..done.clone() };
+    let unposted = XMention { tweet_id: "1900000000000000004".into(), received_ms: 7_000, reply_id: None, card: Some("c4".into()), ..done.clone() };
+    for x in [&carded, &unposted] {
+        assert!(store.x_claim_mention(x).await.unwrap());
+        store.x_finish_mention(&x.tweet_id, x).await.unwrap();
+    }
+    assert_eq!(store.x_usage(0).await.unwrap(), pinmaker_store::XUsage { mentions: 3, replies: 2, cards: 1 });
+    assert_eq!(store.x_usage(6_000).await.unwrap(), pinmaker_store::XUsage { mentions: 2, replies: 1, cards: 1 });
+
     assert_eq!(store.x_cursor().await.unwrap(), None);
     store.x_set_cursor("1900000000000000001").await.unwrap();
     store.x_set_cursor("1900000000000000009").await.unwrap();

@@ -235,6 +235,12 @@ pub fn trades_status(open: &[(&str, f64, f64)], pnl_usd: f64, fees_usd: f64, pap
     format!("Trades{mode}: {}. P&L {}, fees {}. Post close all to exit.", list.join(", "), usd(pnl_usd), usd(fees_usd))
 }
 
+/// Dry run only: logged in place of acting, never posted.
+pub fn dry_run(canon: &str) -> String {
+    let c: String = canon.chars().take(120).collect();
+    format!("Dry run: I would run \"{c}\" now. Nothing was done.")
+}
+
 pub fn failed(reason: &str) -> String {
     let r: String = reason.chars().take(160).collect();
     format!("That did not work: {r}. Nothing was changed.")
@@ -291,6 +297,7 @@ mod tests {
                 9_999.0,
                 true,
             ),
+            dry_run(&"x".repeat(500)),
             failed(&"x".repeat(500)),
         ]
     }

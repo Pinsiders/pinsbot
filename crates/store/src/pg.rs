@@ -7,7 +7,7 @@ use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 
 use crate::{
     AUDIT_GENESIS, AgentRecord, AgentRole, AgentStatus, AuditEntry, Error, FillRecord, FillTotals, Result, Sealed, SessionMode, SessionRecord, Store, XLink,
-    XMention, XSettings, audit_hash,
+    XMention, XSettings, XUsage, audit_hash,
 };
 
 /// Serializes audit appends so sequence numbers and the hash chain never fork.
@@ -459,6 +459,17 @@ impl Store for PgStore {
             .iter()
             .map(mention_from)
             .collect()
+    }
+
+    async fn x_usage(&self, since_ms: i64) -> Result<XUsage> {
+        let r = sqlx::query(
+            "SELECT count(*) AS mentions, count(reply_id) AS replies, count(reply_id) FILTER (WHERE card IS NOT NULL) AS cards FROM x_mentions WHERE received_ms >= $1",
+        )
+        .bind(since_ms)
+        .fetch_one(&self.pool)
+        .await?;
+        let n = |k: &str| r.try_get::<i64, _>(k).map(|v| v.max(0) as u64);
+        Ok(XUsage { mentions: n("mentions")?, replies: n("replies")?, cards: n("cards")? })
     }
 
     async fn x_cursor(&self) -> Result<Option<String>> {

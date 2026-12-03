@@ -25,6 +25,8 @@ const OUTCOME: Record<XCommand['outcome'], { label: string; variant: PillVariant
   muted: { label: 'Muted', variant: 'muted' },
   rate_limited: { label: 'Too many', variant: 'muted' },
   processing: { label: 'Working', variant: 'muted' },
+  stale: { label: 'Too old', variant: 'muted' },
+  dry_run: { label: 'Dry run', variant: 'muted' },
 };
 
 function errText(e: unknown): string {
@@ -214,6 +216,21 @@ export function XPanel(): ReactNode {
                 ]}
               />
             </div>
+          </div>
+          <div>
+            <Caption>Session report by DM</Caption>
+            <div className="mt-2 max-w-[420px]">
+              <Segmented
+                label="Session report by DM"
+                active={settings.dm_reports ? 'on' : 'off'}
+                onChange={(id) => setSettings({ ...settings, dm_reports: id === 'on' })}
+                options={[
+                  { id: 'off', label: 'Off', value: 'Post report' },
+                  { id: 'on', label: 'On', value: 'When it ends' },
+                ]}
+              />
+            </div>
+            {settings.dm_reports ? <p className="pd-body mt-2 text-[13px]">Follow @{status?.bot_handle} or open your DMs, or the report cannot reach you.</p> : null}
           </div>
           <div className="grid gap-4 sm:grid-cols-3">
             <NumberField label="Largest target per post" value={settings.max_target_usd} onChange={(n) => setSettings({ ...settings, max_target_usd: n })} suffix="USD" />

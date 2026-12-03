@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::{
     AUDIT_GENESIS, AgentRecord, AgentStatus, AuditEntry, Error, FillRecord, FillTotals, Result, SessionMode, SessionRecord, Store, XLink, XMention, XSettings,
-    audit_hash,
+    XUsage, audit_hash,
 };
 
 #[derive(Default)]
@@ -287,6 +287,20 @@ impl Store for MemStore {
         v.sort_by(|a, b| (b.received_ms, b.tweet_id.len(), &b.tweet_id).cmp(&(a.received_ms, a.tweet_id.len(), &a.tweet_id)));
         v.truncate(limit.max(0) as usize);
         Ok(v)
+    }
+
+    async fn x_usage(&self, since_ms: i64) -> Result<XUsage> {
+        let g = self.lock();
+        let recent = g.x_mentions.iter().filter(|m| m.received_ms >= since_ms);
+        let mut u = XUsage::default();
+        for m in recent {
+            u.mentions += 1;
+            if m.reply_id.is_some() {
+                u.replies += 1;
+                u.cards += u64::from(m.card.is_some());
+            }
+        }
+        Ok(u)
     }
 
     async fn x_cursor(&self) -> Result<Option<String>> {

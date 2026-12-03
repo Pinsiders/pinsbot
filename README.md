@@ -65,6 +65,9 @@ pnpm --filter @pinmaker/xcheck vectors                 # regenerate viem cross-c
 Environment (never committed): `DATABASE_URL` (Postgres; in-memory without it),
 `PINMAKER_MASTER_KEY` (64 hex chars, `openssl rand -hex 32`; needed for agent setup),
 `PINMAKER_SESSION_SECRET` (64+ hex chars), `PINMAKER_ALLOW_SEND` (unset = locked).
+Pinmaker on X (`--x dry-run` or `live`): `X_API_KEY`, `X_API_SECRET`, `X_ACCESS_TOKEN`,
+`X_ACCESS_SECRET`, optional `X_BOT_USER_ID`, and for `live` only `PINMAKER_X_ALLOW_POST=<bot
+handle>` (unset = no public posts). See [docs/X.md](docs/X.md).
 Postgres tests: `PINMAKER_TEST_DATABASE_URL=postgres://localhost/pinmaker_test cargo test -p pinmaker-store`.
 
 macOS note: if linking fails with "You have not agreed to the Xcode license agreements",

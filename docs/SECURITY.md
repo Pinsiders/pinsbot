@@ -83,8 +83,13 @@ Referral `bind`, so they cannot be used to prepare a Vault or Token call.
   - `PINMAKER_ALLOW_SEND` set to the network's name.
 - With either one closed, live starts are refused, and `RpcClient::send_raw` refuses to
   broadcast.
+- The X bot posts publicly only with `pinmaker serve --x live` and `PINMAKER_X_ALLOW_POST` set
+  to the bot's handle; otherwise it refuses to start. `--x dry-run` reads mentions and posts
+  nothing.
 
 ## Secrets
 
 Secrets come from environment variables only and are never committed (see `.gitignore`):
-`PINMAKER_MASTER_KEY`, `PINMAKER_SESSION_SECRET`, `DATABASE_URL`.
+`PINMAKER_MASTER_KEY`, `PINMAKER_SESSION_SECRET`, `DATABASE_URL`, and the X bot's OAuth 1.0a
+keys `X_API_KEY`, `X_API_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_SECRET`. The X keys never print
+(`Credentials` redacts them in logs) and are used only to sign requests to `api.x.com`.

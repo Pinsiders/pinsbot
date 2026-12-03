@@ -150,6 +150,14 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// Whether running it changes anything (a link, a session, an order, a setting). Dry run
+    /// runs only the commands that do not.
+    pub fn changes_state(&self) -> bool {
+        !matches!(self, Self::Stats { .. } | Self::Report | Self::Status | Self::Tickets | Self::Help)
+    }
+}
+
 impl fmt::Display for Command {
     /// Canonical form, for logs and the audit trail.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

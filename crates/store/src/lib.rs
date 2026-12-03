@@ -264,6 +264,15 @@ impl Default for XSettings {
 }
 
 /// A mention the bot has seen, with what it did about it.
+/// What X bills for, counted from the mention records since a time: posts read, replies
+/// posted, and posted replies that carried an image (alt text is billed).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XUsage {
+    pub mentions: u64,
+    pub replies: u64,
+    pub cards: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct XMention {
     pub tweet_id: String,
@@ -351,6 +360,7 @@ pub trait Store: Send + Sync {
     async fn x_claim_mention(&self, m: &XMention) -> Result<bool>;
     async fn x_finish_mention(&self, tweet_id: &str, m: &XMention) -> Result<()>;
     async fn x_mentions_for(&self, author_id: &str, limit: i64) -> Result<Vec<XMention>>;
+    async fn x_usage(&self, since_ms: i64) -> Result<XUsage>;
     async fn x_cursor(&self) -> Result<Option<String>>;
     async fn x_set_cursor(&self, since_id: &str) -> Result<()>;
 }
