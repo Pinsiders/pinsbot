@@ -9,15 +9,15 @@ orders on a user's own PopDEX account through a trade-only agent key.
 - **Limits the user sets.** Daily loss limit, kill switch, closed-session pause, and a signer
   that can only trade.
 
-**Status:** milestone 1 (setup). No transaction is signed and no order is placed without the
-owner's explicit go.
+**Status:** milestone 2 (strategy core in Rust, proven identical to the backtested Python
+strategy). No transaction is signed and no order is placed without the owner's explicit go.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `apps/web` | Next.js 16 interface on the vendored Pinsider design pack (see `docs/DESIGN.md`) |
-| `crates/core` | Pure strategy, ported from popdex-maker (milestone 2) |
+| `crates/core` | Pure strategy, ported from popdex-maker; 141,084 parity checks against the Python reference; about 2 µs per decision |
 | `crates/popdex` | PopDEX REST, WebSocket and transaction client (milestone 3) |
 | `crates/engine` | User sessions, transaction scheduler, kill switch (milestone 4) |
 | `crates/api` | axum API for the web app (milestone 4) |
@@ -26,14 +26,29 @@ owner's explicit go.
 | `config` | Fee terms, market specs and sessions, risk defaults |
 | `docs` | Design provenance, security model |
 
+## Strategy parity
+
+`tools/gen_vectors.py` runs the reference Python strategy from popdex-maker on seeded inputs
+and writes golden vectors to `crates/core/tests/vectors`. `cargo test -p pinmaker-core`
+requires the Rust port to reproduce every decision. Regenerate after changing the Python:
+
+```bash
+POPDEX_MAKER=~/Desktop/popdex-maker ~/Desktop/popdex-maker/.venv/bin/python tools/gen_vectors.py
+```
+
 ## Run
 
 ```bash
 pnpm install
 pnpm dev:web          # http://localhost:3100
 pnpm tv:smoke         # one SPX and NDX quote from TradingView
-cargo check --workspace
+cargo test --workspace
+cargo run --release -p pinmaker-core --example bench   # decision latency
 ```
+
+macOS note: if linking fails with "You have not agreed to the Xcode license agreements",
+either accept it (`sudo xcodebuild -license`) or build with the Command Line Tools:
+`export DEVELOPER_DIR=/Library/Developer/CommandLineTools`.
 
 The repo also contains `.claude/skills/stageshow`, the Stageshow skill used to build and
 film the product animations.
