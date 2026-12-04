@@ -183,10 +183,10 @@ mod tests {
 
     #[test]
     fn the_authorize_url_asks_for_the_least() {
-        let x = XLogin::new("https://api.x.com", AUTHORIZE_URL, "cid", "secret", "https://bot.pinsider.org/api/x/callback").unwrap();
+        let x = XLogin::new("https://api.x.com", AUTHORIZE_URL, "cid", "secret", "https://pinsider.bot/api/x/callback").unwrap();
         let (url, state) = x.start("0xABC", 0).unwrap();
         assert!(url.starts_with("https://x.com/i/oauth2/authorize?response_type=code&client_id=cid&"), "{url}");
-        assert!(url.contains("redirect_uri=https%3A%2F%2Fbot.pinsider.org%2Fapi%2Fx%2Fcallback"));
+        assert!(url.contains("redirect_uri=https%3A%2F%2Fpinsider.bot%2Fapi%2Fx%2Fcallback"));
         assert!(url.contains("scope=tweet.read%20users.read&"), "read-only scopes, no offline access: {url}");
         assert!(url.contains("code_challenge_method=S256") && url.contains(&format!("state={state}")));
         assert_eq!(x.flows.lock().unwrap()[&state].wallet, "0xabc");

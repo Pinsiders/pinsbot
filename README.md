@@ -1,6 +1,6 @@
 # PINS: trade the tweet on PopDEX by posting on X
 
-Users link their X account and their wallet once on the site (https://bot.pinsider.org).
+Users link their X account and their wallet once on the site (https://pinsider.bot).
 After that, a trade they post on X, as a reply under any post or on its own, runs on **their
 own PopDEX account**, through a trading agent they approved for that account only, with
 PINS's Builder fee on each fill. The bot is `@pinsbot`.
@@ -314,7 +314,7 @@ Everything runs on one Linux server with Docker: three containers from `docker-c
 | `web` | the site (Next.js standalone) | `caddy` only |
 | `server` | the bot and the site's API (`/health` stays internal) | `caddy` only |
 
-1. Point the domain (`bot.pinsider.org`) at the server: an A record, and AAAA for IPv6.
+1. Point the domain (`pinsider.bot`) at the server: an A record, and AAAA for IPv6.
 2. Open ports 80 and 443. Caddy needs 80 for the certificate challenge.
 3. Install Docker with its Compose plugin.
 4. Get the code and the settings:
@@ -352,7 +352,7 @@ post from running twice.
 
 ### On the Pinsider server (behind k3s)
 
-`bot.pinsider.org` runs on the Pinsider server's k3s, behind its Traefik ingress like
+`pinsider.bot` runs on the Pinsider server's k3s, behind its Traefik ingress like
 pinsider.org, stage and kit (k3s owns ports 80 and 443 there, so the Caddy setup above is not
 used). `deploy/k3s/pins.yaml` is the whole setup, a template `pins-deploy` fills in:
 
@@ -361,8 +361,24 @@ used). `deploy/k3s/pins.yaml` is the whole setup, a template `pins-deploy` fills
 | `pins-web` | two replicas | rolling: a new pod must pass its health check before an old one leaves, and an old one drains 5 s first. No gap, and the bot is never touched |
 | `pins-server` | one process (one X stream per app, one store file), on the `pins-data` volume | replaced only when the server itself changes: the new pod starts while the old one stops and takes the store over the moment it is free, a handover of a few seconds in which the API answers 503 and the site retries on its own; the catch-up search covers mentions meanwhile |
 
-Settings come from the secret `pins-env` (the server's `.env`). Cloudflare proxies the
-domain and serves the public certificate; the origin has a self-signed one (`pinsider-bot-tls`).
+Settings come from the secret `pins-env` (the server's `.env`).
+
+**Domains:** PINS is `https://pinsider.bot`; `www.pinsider.bot` (a CNAME to the apex) and
+the old `bot.pinsider.org` redirect to it permanently, path kept. `app.pinsider.bot` and
+`www.app.pinsider.bot` are reserved for the main app (in the certificate, not routed yet).
+Cloudflare proxies the zone in SSL mode **Full** and serves the public certificates; the
+origin serves self-signed ones like the other Pinsider sites, valid ten years:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/O=Pinsider/CN=pinsider.bot" \
+  -addext "subjectAltName=DNS:pinsider.bot,DNS:www.pinsider.bot,DNS:app.pinsider.bot,DNS:www.app.pinsider.bot" \
+  -keyout key.pem -out cert.pem
+kubectl -n pinsider create secret tls pins-tls --cert cert.pem --key key.pem    # then delete the two files
+```
+
+Cloudflare's free certificate covers the apex and one level below it, so `www.app.pinsider.bot`
+needs Cloudflare's Advanced Certificate Manager (or a public certificate on the origin with the
+record set to DNS only) before it can answer over HTTPS.
 After changing `.env` on the server:
 
 ```bash

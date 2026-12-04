@@ -8,7 +8,7 @@ import './globals.css';
 const sans = Manrope({ subsets: ['latin'], weight: ['400', '500', '600', '700', '800'], variable: '--font-sans', display: 'swap' });
 const mono = JetBrains_Mono({ subsets: ['latin'], weight: ['400', '500', '700'], variable: '--font-mono', display: 'swap' });
 
-const site = process.env.BOT_SITE_URL ?? 'https://bot.pinsider.org';
+const site = process.env.BOT_SITE_URL ?? 'https://pinsider.bot';
 const title = 'PINS: trade the tweet';
 const description = 'When a big account posts and the market moves, reply under it with "@pinsbot l10b50" and PINS places it on your own PopDEX account. No app, no site, no seconds lost.';
 

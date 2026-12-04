@@ -12,8 +12,14 @@
 #           and the catch-up search covers mentions in the gap.
 #
 # Settings come from the secret pins-env (the server's .env); the store, audit log and claim
-# log live on the pins-data volume. TLS: the self-signed origin certificate pinsider-bot-tls,
-# Cloudflare serving the public one in front.
+# log live on the pins-data volume.
+#
+# Domains: PINS is https://pinsider.bot. www.pinsider.bot and the old bot.pinsider.org redirect
+# to it, path kept. app.pinsider.bot and www.app.pinsider.bot are reserved for the main app:
+# the certificate covers them, nothing routes them yet. Cloudflare is in front (SSL mode
+# Full) and serves the public certificates; the origin serves self-signed ones, like the
+# other Pinsider sites: pins-tls for the four pinsider.bot names, pinsider-bot-tls for
+# bot.pinsider.org (the openssl commands are in README.md, "On the Pinsider server").
 
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -77,7 +83,7 @@ spec:
             - name: BOT_TRUST_PROXY
               value: "on"
             - name: BOT_PUBLIC_URL
-              value: https://bot.pinsider.org
+              value: https://pinsider.bot
             - name: BOT_USERS_FILE
               value: /data/users.redb
             - name: BOT_AUDIT_FILE
@@ -267,10 +273,10 @@ spec:
   ingressClassName: traefik
   tls:
     - hosts:
-        - bot.pinsider.org
-      secretName: pinsider-bot-tls
+        - pinsider.bot
+      secretName: pins-tls
   rules:
-    - host: bot.pinsider.org
+    - host: pinsider.bot
       http:
         paths:
           # /api to the server, everything else to the site; /health and /admin are never routed
@@ -281,6 +287,61 @@ spec:
                 name: pins-api
                 port:
                   number: 8997
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: pins-web
+                port:
+                  number: 8996
+---
+# www and the old domain: a permanent redirect to https://pinsider.bot, path and query kept.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: pins-to-apex
+  namespace: pinsider
+  labels:
+    app.kubernetes.io/name: pins
+spec:
+  redirectRegex:
+    regex: ^https?://[^/]+(.*)$
+    replacement: https://pinsider.bot${1}
+    permanent: true
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pins-redirect
+  namespace: pinsider
+  labels:
+    app.kubernetes.io/name: pins
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: pinsider-pins-to-apex@kubernetescrd
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - www.pinsider.bot
+      secretName: pins-tls
+    - hosts:
+        - bot.pinsider.org
+      secretName: pinsider-bot-tls
+  rules:
+    # the backend is never reached: the redirect answers first
+    - host: www.pinsider.bot
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: pins-web
+                port:
+                  number: 8996
+    - host: bot.pinsider.org
+      http:
+        paths:
           - path: /
             pathType: Prefix
             backend:

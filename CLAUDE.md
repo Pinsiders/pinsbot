@@ -1,4 +1,4 @@
-# PINS (`@pinsbot`, https://bot.pinsider.org)
+# PINS (`@pinsbot`, https://pinsider.bot)
 
 A trading bot on X: a user replies under any post (or posts on its own) with a command that
 mentions the bot, and PINS places the trade on the user's own PopDEX account through an

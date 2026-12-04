@@ -17,7 +17,7 @@ COPY apps/web apps/web
 ARG BOT_API_URL=http://server:8080
 ENV BOT_API_URL=$BOT_API_URL
 # the site's own address, for the absolute links in its social card
-ARG BOT_SITE_URL=https://bot.pinsider.org
+ARG BOT_SITE_URL=https://pinsider.bot
 ENV BOT_SITE_URL=$BOT_SITE_URL
 ARG PINS_WEB_VERSION=
 ARG PINS_APP_VERSION=

@@ -16,7 +16,7 @@
 set -euo pipefail
 
 NS=pinsider
-HOST=bot.pinsider.org
+HOST=pinsider.bot
 STATE=/var/lib/pins
 REPO=docker.io/library
 KEEP=5

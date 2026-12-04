@@ -1,5 +1,5 @@
 # PINS CI/CD. Every push and pull request is checked; every push to main that changes a part
-# ships that part, and only that part, to bot.pinsider.org with no downtime.
+# ships that part, and only that part, to pinsider.bot with no downtime.
 #
 #   plan      which parts changed since their last release, and their next versions
 #             (scripts/release.mjs: server/vX.Y.Z, web/vX.Y.Z, and the app's vX.Y.Z)
@@ -186,7 +186,7 @@ jobs:
           tags: pins-web:${{ needs.plan.outputs.web_tag }}
           build-args: |
             BOT_API_URL=http://pins-api.pinsider.svc.cluster.local:8997
-            BOT_SITE_URL=https://bot.pinsider.org
+            BOT_SITE_URL=https://pinsider.bot
             PINS_WEB_VERSION=${{ needs.plan.outputs.web_version }}
             PINS_APP_VERSION=${{ needs.plan.outputs.app_version }}
             PINS_COMMIT=${{ needs.plan.outputs.short }}
@@ -212,7 +212,7 @@ jobs:
     timeout-minutes: 25
     environment:
       name: production
-      url: https://bot.pinsider.org
+      url: https://pinsider.bot
     concurrency:
       group: deploy-production
       cancel-in-progress: false

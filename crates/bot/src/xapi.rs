@@ -452,7 +452,7 @@ mod tests {
     #[test]
     fn a_reply_never_mentions_anyone_or_carries_a_link() {
         let t = reply_text(
-            "Not executed: request failed (https://api.popdex.xyz/v1/x). @bob ＠eve x@y see bot.pinsider.org. Long BTC $300.00 at 5x: bought 0.0049 at ~60,010. e.g. U.S.",
+            "Not executed: request failed (https://api.popdex.xyz/v1/x). @bob ＠eve x@y see pinsider.bot. Long BTC $300.00 at 5x: bought 0.0049 at ~60,010. e.g. U.S.",
         );
         assert!(!t.contains('@') && !t.contains('\u{FF20}'), "{t}");
         assert!(!t.contains("popdex.xyz") && !t.contains("pinsider.org") && !t.contains("http"), "{t}");
