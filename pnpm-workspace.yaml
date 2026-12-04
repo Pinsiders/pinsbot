@@ -1,3 +1,5 @@
-# Only the calldata cross-check tool remains (tools/xcheck checks PopDEX transactions against viem).
+# The site (apps/web, Next.js) and the calldata cross-check tool (tools/xcheck checks PopDEX
+# transactions against viem).
 packages:
+  - "apps/*"
   - "tools/*"

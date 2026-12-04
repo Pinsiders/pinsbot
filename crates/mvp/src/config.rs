@@ -5,6 +5,9 @@
 //! send gate) and public replies need `PINMAKER_X_ALLOW_POST=<bot handle>`. Both locks are
 //! kept from the earlier codebase on purpose: they are the owner's standing rule that
 //! nothing trades or posts publicly without an explicit go.
+//!
+//! Each user trades their own PopDEX account through their own agent, set up on the site
+//! (`onboarding.rs`); the agent keys are sealed with `MVP_MASTER_KEY`.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -13,8 +16,23 @@ use std::time::Duration;
 
 use alloy_primitives::Address;
 use pinmaker_popdex::Network;
+use pinmaker_popdex::fixed::dec_to_u256;
 
 use crate::oauth1::Credentials;
+use crate::onboarding::{Fee, Linkers};
+
+/// A secret setting: never shown by `Debug`.
+#[derive(Clone)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// PopDEX's highest futures Builder fee (0.1%), from its Builder guide.
+pub const MAX_BUILDER_FEE: f64 = 0.001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecMode {
@@ -53,9 +71,9 @@ pub struct Config {
     pub bot_handle: String,
     /// The bot's numeric X id. Read from the keys (`GET /2/users/me`) when not set.
     pub bot_user_id: Option<String>,
-    /// Numeric X user ids allowed to trade. Everyone else is ignored: without this list,
-    /// anyone who mentions the bot could trade the configured account.
-    pub allowed_authors: HashSet<String>,
+    /// Who may link an X account (`MVP_ALLOWED_AUTHORS`: numeric X user ids, or `*` for
+    /// anyone). Each linked account trades only its own wallet.
+    pub linkers: Linkers,
     pub source: Source,
     /// Activity API only: also subscribe to replies addressed to the bot
     /// (`post.reply.create`), since a reply to one of the bot's posts does not count as a
@@ -72,13 +90,25 @@ pub struct Config {
     /// The bot account's OAuth 1.0a keys: mentions, post reads, subscriptions, replies.
     pub x_credentials: Credentials,
     /// The app's Bearer token: both streams, the rules and the catch-up search take it.
-    pub x_bearer: Option<String>,
+    pub x_bearer: Option<Secret>,
     pub network: Network,
     pub exec_mode: ExecMode,
-    pub popdex_account: Option<Address>,
-    /// The PopDEX trading agent's private key (hex), approved for `popdex_account`.
-    pub popdex_agent_key: Option<String>,
+    /// Seals the agent keys this server holds (64 hex characters).
+    pub master_key: Secret,
+    /// Pinmaker's Builder fee on every fill; None when no fee is charged.
+    pub fee: Option<Fee>,
+    /// The site's own address, as users open it (`MVP_PUBLIC_URL`, the Next.js app in
+    /// `apps/web`): the wallet sign-in names it, and requests must come from it.
+    pub public_url: String,
+    /// Signs session cookies; random on each start when not set.
+    pub session_secret: Option<Secret>,
+    pub agent_days: i64,
+    pub users_file: PathBuf,
+    pub audit_file: PathBuf,
     pub paper_balance_usd: f64,
+    /// The smallest position (after rounding to the lot): at the 0.1% Builder fee, $15 pays
+    /// for X's $0.015 per command.
+    pub min_trade_usd: f64,
     pub max_trade_usd: f64,
     /// Never above the venue's own maximum.
     pub max_leverage: u32,
@@ -108,10 +138,16 @@ impl Config {
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let need = |k: &str| get(k).ok_or_else(|| format!("{k} is not set"));
         let bot_handle = need("MVP_BOT_HANDLE")?.trim_start_matches('@').to_string();
-        let allowed_authors: HashSet<String> = need("MVP_ALLOWED_AUTHORS")?.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-        if allowed_authors.is_empty() {
-            return Err("MVP_ALLOWED_AUTHORS must list at least one numeric X user id".into());
-        }
+        let linkers = match need("MVP_ALLOWED_AUTHORS")?.trim() {
+            "*" => Linkers::Anyone,
+            list => {
+                let ids: HashSet<String> = list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                if ids.is_empty() || ids.iter().any(|i| !i.bytes().all(|b| b.is_ascii_digit())) {
+                    return Err("MVP_ALLOWED_AUTHORS: numeric X user ids, comma separated, or * for anyone".into());
+                }
+                Linkers::Only(ids)
+            }
+        };
         let network = match get("POPDEX_NETWORK").as_deref().unwrap_or("testnet") {
             "testnet" => Network::Testnet,
             "mainnet" => Network::Mainnet,
@@ -136,11 +172,33 @@ impl Config {
         if reply_mode == ReplyMode::Post && !get("PINMAKER_X_ALLOW_POST").is_some_and(|v| v.eq_ignore_ascii_case(&bot_handle)) {
             return Err(format!("MVP_REPLY_MODE=post replies publicly; it needs PINMAKER_X_ALLOW_POST={bot_handle}, set only after the owner's go"));
         }
-        let popdex_account =
-            get("POPDEX_ACCOUNT").map(|s| s.trim().parse::<Address>().map_err(|_| "POPDEX_ACCOUNT is not an address".to_string())).transpose()?;
-        let popdex_agent_key = get("POPDEX_AGENT_KEY");
-        if exec_mode == ExecMode::Live && (popdex_account.is_none() || popdex_agent_key.is_none()) {
-            return Err("MVP_EXEC_MODE=live needs POPDEX_ACCOUNT and POPDEX_AGENT_KEY".into());
+        let master_key = Secret(need("MVP_MASTER_KEY").map_err(|e| format!("{e} (64 hex characters: openssl rand -hex 32)"))?);
+        crate::crypto::MasterKey::from_hex(&master_key.0).map_err(|e| format!("MVP_MASTER_KEY: {e}"))?;
+        let fee_rate = get("MVP_BUILDER_FEE").unwrap_or_else(|| "0.001".into()).trim().to_string();
+        let rate: f64 = fee_rate.parse().map_err(|_| format!("MVP_BUILDER_FEE: cannot read {fee_rate:?}"))?;
+        if !(0.0..=MAX_BUILDER_FEE).contains(&rate) {
+            return Err(format!("MVP_BUILDER_FEE must be 0 to {MAX_BUILDER_FEE} (PopDEX's futures maximum, 0.1%)"));
+        }
+        let fee = if rate > 0.0 {
+            let builder: Address = need("MVP_BUILDER_ADDRESS")
+                .map_err(|e| format!("{e}: the Builder fee needs the Builder account's address (its key never goes on this server)"))?
+                .trim()
+                .parse()
+                .map_err(|_| "MVP_BUILDER_ADDRESS is not an address".to_string())?;
+            let rate_fixed = dec_to_u256(&fee_rate).map_err(|e| format!("MVP_BUILDER_FEE: {e}"))?;
+            Some(Fee { builder, rate: fee_rate, rate_fixed })
+        } else {
+            None
+        };
+        let bind: SocketAddr = parse("MVP_BIND", get("MVP_BIND"), SocketAddr::from(([127, 0, 0, 1], 8080)))?;
+        // the Next.js site (apps/web) on its default port, proxying /api here
+        let public_url = get("MVP_PUBLIC_URL").unwrap_or_else(|| "http://localhost:3100".into()).trim_end_matches('/').to_string();
+        if !(public_url.starts_with("https://") || public_url.starts_with("http://127.0.0.1") || public_url.starts_with("http://localhost")) {
+            return Err("MVP_PUBLIC_URL must be https:// (plain http only on localhost)".into());
+        }
+        let session_secret = get("MVP_SESSION_SECRET").map(Secret);
+        if session_secret.as_ref().is_some_and(|s| hex::decode(s.0.trim()).map_or(true, |b| b.len() < 32)) {
+            return Err("MVP_SESSION_SECRET: at least 32 bytes of hex (openssl rand -hex 32)".into());
         }
         let switch = |k: &str| match get(k).as_deref().unwrap_or("on") {
             "on" | "1" | "true" => Ok(true),
@@ -153,15 +211,15 @@ impl Config {
             "poll" => Source::Poll,
             other => return Err(format!("MVP_MENTIONS: {other} (use filtered, activity or poll)")),
         };
-        let x_bearer = get("X_BEARER_TOKEN");
+        let x_bearer = get("X_BEARER_TOKEN").map(Secret);
         if source != Source::Poll && x_bearer.is_none() {
             return Err("MVP_MENTIONS=filtered and activity need X_BEARER_TOKEN (the app's Bearer token); or set MVP_MENTIONS=poll".into());
         }
         let cfg = Self {
-            bind: parse("MVP_BIND", get("MVP_BIND"), SocketAddr::from(([127, 0, 0, 1], 8080)))?,
+            bind,
             bot_handle,
             bot_user_id: get("MVP_BOT_USER_ID"),
-            allowed_authors,
+            linkers,
             source,
             stream_replies: switch("MVP_STREAM_REPLIES")?,
             // with a stream the poll only catches what it misses; alone, it polls as fast as X
@@ -174,9 +232,15 @@ impl Config {
             x_bearer,
             network,
             exec_mode,
-            popdex_account,
-            popdex_agent_key,
+            master_key,
+            fee,
+            public_url,
+            session_secret,
+            agent_days: parse("MVP_AGENT_EXPIRY_DAYS", get("MVP_AGENT_EXPIRY_DAYS"), 30)?,
+            users_file: PathBuf::from(get("MVP_USERS_FILE").unwrap_or_else(|| "mvp-users.json".into())),
+            audit_file: PathBuf::from(get("MVP_AUDIT_FILE").unwrap_or_else(|| "mvp-audit.log".into())),
             paper_balance_usd: parse("MVP_PAPER_BALANCE", get("MVP_PAPER_BALANCE"), 1_000.0)?,
+            min_trade_usd: parse("MVP_MIN_TRADE_USD", get("MVP_MIN_TRADE_USD"), 15.0)?,
             max_trade_usd: parse("MVP_MAX_TRADE_USD", get("MVP_MAX_TRADE_USD"), 100.0)?,
             max_leverage: parse("MVP_MAX_LEVERAGE", get("MVP_MAX_LEVERAGE"), 20)?,
             model_url: get("MVP_MODEL_URL"),
@@ -189,6 +253,12 @@ impl Config {
         }
         if !(cfg.max_trade_usd > 0.0 && cfg.paper_balance_usd >= 0.0 && cfg.max_leverage >= 1 && cfg.max_age_secs > 0) {
             return Err("MVP_MAX_TRADE_USD, MVP_MAX_LEVERAGE and MVP_MAX_AGE_SECS must be positive".into());
+        }
+        if !(cfg.min_trade_usd >= 0.0 && cfg.min_trade_usd <= cfg.max_trade_usd) {
+            return Err("MVP_MIN_TRADE_USD must be 0 to MVP_MAX_TRADE_USD".into());
+        }
+        if !(1..=365).contains(&cfg.agent_days) {
+            return Err("MVP_AGENT_EXPIRY_DAYS must be 1 to 365".into());
         }
         Ok(cfg)
     }
@@ -204,9 +274,13 @@ mod tests {
         move |k| m.get(k).cloned()
     }
 
-    const BASE: [(&str, &str); 7] = [
+    const MASTER: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+
+    const BASE: [(&str, &str); 9] = [
         ("MVP_BOT_HANDLE", "@pinbot"),
         ("MVP_ALLOWED_AUTHORS", "111, 222"),
+        ("MVP_MASTER_KEY", MASTER),
+        ("MVP_BUILDER_ADDRESS", "0x1234567890abcdef1234567890abcdef12345678"),
         ("X_API_KEY", "a"),
         ("X_API_SECRET", "b"),
         ("X_ACCESS_TOKEN", "c"),
@@ -219,7 +293,10 @@ mod tests {
         let c = Config::from_lookup(env(&BASE)).unwrap();
         assert_eq!((c.exec_mode, c.reply_mode, c.network), (ExecMode::Paper, ReplyMode::Log, Network::Testnet));
         assert_eq!(c.bot_handle, "pinbot");
-        assert_eq!(c.allowed_authors.len(), 2);
+        assert!(matches!(&c.linkers, Linkers::Only(ids) if ids.len() == 2));
+        assert_eq!(c.fee.as_ref().map(|f| f.rate.as_str()), Some("0.001"), "0.1% by default");
+        assert_eq!((c.min_trade_usd, c.agent_days), (15.0, 30));
+        assert!(!format!("{c:?}").contains(MASTER), "secrets never show in Debug");
         assert_eq!(c.source, Source::Filtered, "only trade-like posts are read by default");
         assert_eq!(c.poll, Duration::from_secs(30), "with a stream, the poll is a backstop");
         let mut v = BASE.to_vec();
@@ -233,10 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn live_and_posting_need_their_locks() {
-        let mut v = BASE.to_vec();
-        v.push(("MVP_EXEC_MODE", "live"));
-        assert!(Config::from_lookup(env(&v)).unwrap_err().contains("POPDEX_ACCOUNT"));
+    fn posting_needs_its_lock_and_linking_its_list() {
         let mut v = BASE.to_vec();
         v.push(("MVP_REPLY_MODE", "post"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("PINMAKER_X_ALLOW_POST=pinbot"));
@@ -245,6 +319,32 @@ mod tests {
         let mut v = BASE.to_vec();
         v[1] = ("MVP_ALLOWED_AUTHORS", " ");
         assert!(Config::from_lookup(env(&v)).is_err());
+        v[1] = ("MVP_ALLOWED_AUTHORS", "ana");
+        assert!(Config::from_lookup(env(&v)).is_err(), "ids, not handles");
+        v[1] = ("MVP_ALLOWED_AUTHORS", "*");
+        assert_eq!(Config::from_lookup(env(&v)).unwrap().linkers, Linkers::Anyone);
+    }
+
+    #[test]
+    fn the_fee_master_key_and_site_address_are_checked() {
+        let without = |k: &str| BASE.iter().copied().filter(|(n, _)| *n != k).collect::<Vec<_>>();
+        assert!(Config::from_lookup(env(&without("MVP_MASTER_KEY"))).unwrap_err().contains("MVP_MASTER_KEY"));
+        let mut v = BASE.to_vec();
+        v[2] = ("MVP_MASTER_KEY", "abcd");
+        assert!(Config::from_lookup(env(&v)).unwrap_err().contains("32 bytes"));
+        assert!(Config::from_lookup(env(&without("MVP_BUILDER_ADDRESS"))).unwrap_err().contains("MVP_BUILDER_ADDRESS"));
+        let mut v = without("MVP_BUILDER_ADDRESS");
+        v.push(("MVP_BUILDER_FEE", "0"));
+        assert!(Config::from_lookup(env(&v)).unwrap().fee.is_none(), "no fee, no Builder address needed");
+        let mut v = BASE.to_vec();
+        v.push(("MVP_BUILDER_FEE", "0.002"));
+        assert!(Config::from_lookup(env(&v)).unwrap_err().contains("0.1%"), "above PopDEX's maximum");
+        let mut v = BASE.to_vec();
+        v.push(("MVP_PUBLIC_URL", "http://pin.example"));
+        assert!(Config::from_lookup(env(&v)).unwrap_err().contains("https"));
+        let mut v = BASE.to_vec();
+        v.push(("MVP_MIN_TRADE_USD", "500"));
+        assert!(Config::from_lookup(env(&v)).unwrap_err().contains("MVP_MIN_TRADE_USD"));
     }
 
     #[test]

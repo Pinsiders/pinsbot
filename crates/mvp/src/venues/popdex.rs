@@ -1,17 +1,17 @@
-//! PopDEX execution: live (signed market orders through the trading agent) or paper
-//! (simulated fills at the live touch, nothing signed or sent).
+//! PopDEX execution: live (market orders signed by the user's own trading agent, with
+//! Pinmaker's Builder fee on each) or paper (simulated fills at the live touch, nothing
+//! signed or sent).
 
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use alloy_primitives::Address;
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
-use pinmaker_popdex::calls::{self, Call};
+use pinmaker_popdex::calls::{self, BuilderFee, Call};
 use pinmaker_popdex::feeds::{AccountEvent, PositionUpdate, spawn_account_feed};
-use pinmaker_popdex::rest::{RestClient, shared_budget};
+use pinmaker_popdex::rest::{RestClient, SharedBudget};
 use pinmaker_popdex::rpc::{RpcClient, SendGate};
 use pinmaker_popdex::signer::{AgentSigner, GasParams, NonceClock};
 use pinmaker_popdex::ws::now_ms;
@@ -27,9 +27,21 @@ const GAS: GasParams = GasParams { gas_price: 0, gas_limit: 50_000_000 };
 /// A market order may fill up to 1% from the price PopDEX sees.
 const SLIPPAGE: &str = "0.01";
 
-fn check_notional(notional: f64, m: &MarketInfo) -> Result<(), String> {
+/// The position after rounding down to the lot must reach the market's minimum (PopDEX's own,
+/// raised to `MVP_MIN_TRADE_USD`). The refusal names the smallest amount that works at this
+/// price.
+fn check_notional(notional: f64, m: &MarketInfo, px: f64) -> Result<(), String> {
     if notional + 1e-9 < m.min_notional {
-        return Err(format!("the smallest order on PopDEX is ${:.0}", m.min_notional));
+        let step = m.lot * px;
+        let smallest = (m.min_notional / step - 1e-9).ceil() * step;
+        return Err(format!(
+            "the smallest {} trade is ${:.0}; {} trades in steps of ${:.2} at this price, so use ${:.2} or more",
+            m.market.name(),
+            m.min_notional,
+            m.market.name(),
+            step,
+            smallest
+        ));
     }
     Ok(())
 }
@@ -47,6 +59,8 @@ struct AccountView {
 
 pub struct PopdexLive {
     account: Address,
+    fee: Option<BuilderFee>,
+    feed: Option<tokio::task::JoinHandle<()>>,
     signer: AgentSigner,
     rpc: RpcClient,
     rest: RestClient,
@@ -60,21 +74,28 @@ pub struct PopdexLive {
 }
 
 impl PopdexLive {
+    /// One user's account, traded by their own agent `key` (approved for that account only).
     /// Sending also needs `PINMAKER_ALLOW_SEND=<network>`; without it every order is refused
     /// by the PopDEX client's send gate.
-    pub fn new(network: Network, account: Address, agent_key_hex: &str, prices: PriceBook) -> Result<Self, String> {
-        let key = PrivateKeySigner::from_str(agent_key_hex.trim()).map_err(|_| "POPDEX_AGENT_KEY is not a private key".to_string())?;
-        let budget = shared_budget(700);
+    /// `budget` is PopDEX's request budget for this IP, shared by every user's venue.
+    pub fn new(
+        network: Network,
+        account: Address,
+        key: PrivateKeySigner,
+        prices: PriceBook,
+        fee: Option<BuilderFee>,
+        budget: SharedBudget,
+    ) -> Result<Self, String> {
         let rest = RestClient::new(network, budget.clone()).map_err(|e| e.to_string())?;
         let rpc = RpcClient::new(network, budget, SendGate::from_env(network)).map_err(|e| e.to_string())?;
         let view = std::sync::Arc::new(Mutex::new(AccountView::default()));
         // Follow the account channel so the balance and positions are already in memory at
         // trade time; without it every check goes to REST.
-        match spawn_account_feed(network, &[account]) {
+        let feed = match spawn_account_feed(network, &[account]) {
             Ok(mut rx) => {
                 let v = view.clone();
                 let symbol_side = |p: &PositionUpdate| if p.position_side == "Short" { -p.hold_qty } else { p.hold_qty };
-                tokio::spawn(async move {
+                Some(tokio::spawn(async move {
                     while let Some(ev) = rx.recv().await {
                         let mut a = v.lock().expect("account view lock");
                         match ev {
@@ -94,12 +115,17 @@ impl PopdexLive {
                             _ => {}
                         }
                     }
-                });
+                }))
             }
-            Err(e) => tracing::warn!("PopDEX account feed unavailable ({e}); balance and positions come from REST"),
-        }
+            Err(e) => {
+                tracing::warn!("PopDEX account feed unavailable ({e}); balance and positions come from REST");
+                None
+            }
+        };
         Ok(Self {
             account,
+            fee,
+            feed,
             signer: AgentSigner::new(key, account, network),
             rpc,
             rest,
@@ -154,8 +180,21 @@ impl PopdexLive {
         Ok((format!("{hash}"), false))
     }
 
+    pub fn account(&self) -> Address {
+        self.account
+    }
+
     fn client_id(&self) -> Result<alloy_primitives::B256, String> {
         calls::client_order_id(&format!("pmx-{}", now_ms())).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for PopdexLive {
+    fn drop(&mut self) {
+        // the account channel belongs to this venue: it stops with it
+        if let Some(f) = self.feed.take() {
+            f.abort();
+        }
     }
 }
 
@@ -191,14 +230,14 @@ impl Venue for PopdexLive {
         let q = self.prices.quote(m.market.symbol(), now_ms())?;
         let px = q.touch(side);
         let (qty, notional) = size(usd, px, m.lot);
-        check_notional(notional, m)?;
+        check_notional(notional, m, px)?;
         let set = self.leverage.lock().expect("leverage lock").get(&m.symbol_id).copied();
         if set != Some(leverage) {
             let lev = u8::try_from(leverage).map_err(|_| "leverage too high".to_string())?;
             self.send(calls::update_leverage(self.account, m.symbol_id, lev)).await?;
             self.leverage.lock().expect("leverage lock").insert(m.symbol_id, leverage);
         }
-        let call = calls::market_order(self.account, &m.market_ref(), self.client_id()?, side, qty, SLIPPAGE).map_err(|e| e.to_string())?;
+        let call = calls::market_order(self.account, &m.market_ref(), self.client_id()?, side, qty, SLIPPAGE, self.fee).map_err(|e| e.to_string())?;
         let (tx, confirmed) = self.send(call).await?;
         Ok(Fill { qty: f64::from(side) * qty, px, tx: Some(tx), confirmed })
     }
@@ -211,7 +250,8 @@ impl Venue for PopdexLive {
         }
         let side: i8 = if held > 0.0 { -1 } else { 1 };
         let px = self.prices.quote(m.market.symbol(), now_ms()).map(|q| q.touch(side)).unwrap_or(0.0);
-        let call = calls::reduce_only_market(self.account, &m.market_ref(), self.client_id()?, side, held.abs(), SLIPPAGE).map_err(|e| e.to_string())?;
+        let call =
+            calls::reduce_only_market(self.account, &m.market_ref(), self.client_id()?, side, held.abs(), SLIPPAGE, self.fee).map_err(|e| e.to_string())?;
         let (tx, confirmed) = self.send(call).await?;
         Ok(Fill { qty: -held, px, tx: Some(tx), confirmed })
     }
@@ -257,7 +297,7 @@ impl Venue for PopdexPaper {
     async fn open(&self, m: &MarketInfo, side: i8, usd: f64, leverage: u32) -> Result<Fill, String> {
         let px = self.prices.quote(m.market.symbol(), now_ms())?.touch(side);
         let (qty, notional) = size(usd, px, m.lot);
-        check_notional(notional, m)?;
+        check_notional(notional, m, px)?;
         let mut b = self.book.lock().expect("paper lock");
         let available = b.available;
         let pos = b.positions.entry(m.market).or_default();
@@ -325,7 +365,7 @@ mod tests {
         assert!((f.qty - 0.0049).abs() < 1e-12 && f.px == 60_010.0, "{f:?}");
         let avail = v.available_usd().await.unwrap();
         assert!((avail - (100.0 - 0.0049 * 60_010.0 / 5.0)).abs() < 1e-6, "{avail}");
-        assert!(v.open(&btc, 1, 5.0, 1).await.unwrap_err().contains("smallest order"));
+        assert!(v.open(&btc, 1, 5.0, 1).await.unwrap_err().contains("the smallest BTC trade is $10"));
         prices.set("BTCUSDT", 61_000.0, 61_010.0, now_ms());
         let c = v.close(&btc).await.unwrap();
         assert!((c.qty + 0.0049).abs() < 1e-12 && c.px == 61_000.0);

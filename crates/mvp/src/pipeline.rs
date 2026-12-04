@@ -1,26 +1,30 @@
 //! The whole flow, per mention:
 //! mention (X's Filtered Stream with a catch-up search, or the Activity API stream with a
 //! poll of the mentions timeline) -> trade or not -> claim -> parse -> resolve -> execute
-//! (PopDEX) -> reply (X API). X is the only source and the only destination. Anything that is
-//! not a trade gets no reply.
+//! (the author's own PopDEX account) -> reply (X API). X is the only source and the only
+//! destination. Anything that is not a trade gets no reply. A post carrying a link code
+//! (`#pinlink`) is handed to onboarding and never answered.
 //!
 //! Built for speed:
+//! - Every ready user's venue is already warm (`accounts.rs`): reaching it is one lookup.
 //! - Mentions from different authors run at the same time; one author's commands run in the
 //!   order they were posted (a per-author queue), so `long` then `close` never swap.
 //! - The command is read from the post X delivered. The post is read again by id
 //!   (`GET /2/tweets/:id`) only when that text is not a complete command and may have been
 //!   cut short (a long post delivered without its note text).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::accounts::Accounts;
 use crate::command::{Action, parse};
 use crate::markets::Markets;
 use crate::mentions::MentionRef;
+use crate::onboarding::Onboarding;
 use crate::reply::Replier;
 use crate::resolve::{Resolver, leverage};
 use crate::state::ClaimLog;
@@ -49,12 +53,13 @@ pub struct App {
     /// The bot's numeric X id: whose mentions are read, and whose own posts are never
     /// commands.
     pub bot_user_id: String,
-    pub allowed_authors: HashSet<String>,
     pub max_age_secs: i64,
     pub max_leverage: u32,
     pub x: Arc<XApi>,
     pub resolver: Resolver,
-    pub popdex: Arc<dyn Venue>,
+    /// Each ready user's own PopDEX venue, by X user id.
+    pub accounts: Arc<Accounts>,
+    pub onboarding: Arc<Onboarding>,
     pub markets: Markets,
     pub replier: Replier,
     pub claims: Mutex<ClaimLog>,
@@ -101,14 +106,21 @@ impl App {
     }
 
     /// Queues `m` on its author's queue and returns at once. The receiver yields the reply
-    /// text when the mention was claimed, None when it was skipped. Authors not on the list
-    /// get no queue.
+    /// text when the mention was claimed, None when it was skipped. Authors nobody linked get
+    /// no queue; a link post goes to onboarding.
     pub fn dispatch(self: &Arc<Self>, m: MentionRef) -> oneshot::Receiver<Option<String>> {
         let (done, rx) = oneshot::channel();
-        if !self.allowed_authors.contains(&m.author_id) {
-            if !m.author_id.is_empty() {
-                tracing::info!("mention {} from {} ignored: not an allowed author", m.id, m.author_id);
+        if Onboarding::code_in(&m.text).is_some() {
+            if !m.repost && m.author_id != self.bot_user_id {
+                let now = pinmaker_popdex::ws::now_ms();
+                if let Some(w) = self.onboarding.offer_link(&m.text, &m.author_id, &m.author_handle, m.created_secs.map(|s| s * 1000), now) {
+                    tracing::info!("@{} posted the link code of {w}; waiting for the wallet to confirm", m.author_handle);
+                }
             }
+            let _ = done.send(None);
+            return rx;
+        }
+        if self.accounts.venue(&m.author_id).is_none() && self.accounts.users.by_x(&m.author_id).is_none() {
             let _ = done.send(None);
             return rx;
         }
@@ -210,10 +222,6 @@ impl App {
         if own || m.repost {
             return None;
         }
-        // Only listed accounts may trade; everyone else is ignored without a reply.
-        if !self.allowed_authors.contains(&m.author_id) {
-            return None;
-        }
         // Anything that is not a trade (or a try at one) gets no reply, no second read and no
         // model call. It is not claimed either, so a full-text copy from another source can
         // still be handled.
@@ -222,6 +230,16 @@ impl App {
             tracing::info!("mention {} is not a trade; no reply", m.id);
             return None;
         }
+        // Only linked X accounts trade, each on its own PopDEX account.
+        let venue = self.accounts.venue(&m.author_id);
+        let blocked = if venue.is_none() {
+            match self.accounts.blocked(&m.author_id, pinmaker_popdex::ws::now_ms()) {
+                Some(why) => Some(why),
+                None => return None,
+            }
+        } else {
+            None
+        };
         match self.claims.lock().expect("claims lock").claim(&m.id) {
             Ok(true) => {}
             Ok(false) => return None,
@@ -259,7 +277,10 @@ impl App {
             return Some(String::new());
         }
 
-        let reply = self.execute(&text).await;
+        let reply = match (&venue, blocked) {
+            (Some(v), _) => self.execute(&text, v.as_ref()).await,
+            (None, why) => format!("Not executed: {}.", why.unwrap_or("this account cannot trade yet")),
+        };
         let executed = started.elapsed();
         match self.replier.reply(&m.id, &reply).await {
             Ok(Some(id)) => tracing::info!("replied to {} with {id}", m.id),
@@ -280,8 +301,8 @@ impl App {
         Some(reply)
     }
 
-    /// Parse, resolve and execute; always returns the reply text.
-    pub async fn execute(&self, text: &str) -> String {
+    /// Parse, resolve and execute on `venue`; always returns the reply text.
+    pub async fn execute(&self, text: &str, venue: &dyn Venue) -> String {
         let parsed = parse(text);
         let intent = match self.resolver.intent(parsed, text).await {
             Ok(i) => i,
@@ -294,11 +315,11 @@ impl App {
             return format!("{} is not active yet; PopDEX only for now. Nothing was executed.", intent.exchange.name());
         }
         let info = self.markets.get(intent.market);
-        let venue = self.popdex.label();
+        let label = venue.label();
         let name = intent.market.name();
         match intent.action {
-            Action::Close => match self.popdex.close(info).await {
-                Ok(f) => filled(&f, venue, &format!("Closed {name}")),
+            Action::Close => match venue.close(info).await {
+                Ok(f) => filled(&f, label, &format!("Closed {name}")),
                 Err(e) => format!("Not executed: {e}."),
             },
             side_action => {
@@ -306,7 +327,7 @@ impl App {
                 let available = if intent.leverage.is_some() {
                     f64::INFINITY
                 } else {
-                    match self.popdex.available_usd().await {
+                    match venue.available_usd().await {
                         Ok(a) => a,
                         Err(e) => return format!("Not executed: could not read the balance ({e})."),
                     }
@@ -321,8 +342,8 @@ impl App {
                     if side > 0 { "Long" } else { "Short" },
                     if implied { " (implied by size over balance)" } else { "" }
                 );
-                match self.popdex.open(info, side, usd, lev).await {
-                    Ok(f) => filled(&f, venue, &what),
+                match venue.open(info, side, usd, lev).await {
+                    Ok(f) => filled(&f, label, &what),
                     Err(e) => format!("Not executed: {e}."),
                 }
             }

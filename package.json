@@ -3,6 +3,7 @@
   "private": true,
   "packageManager": "pnpm@10.23.0",
   "scripts": {
-    "check": "cargo test --workspace"
+    "check": "cargo test --workspace",
+    "web": "pnpm --dir apps/web dev"
   }
 }

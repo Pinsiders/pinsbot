@@ -2625,6 +2625,7 @@ name = "pinmaker-mvp"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "alloy-signer",
  "alloy-signer-local",
  "async-trait",
  "axum",
@@ -2642,6 +2643,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]

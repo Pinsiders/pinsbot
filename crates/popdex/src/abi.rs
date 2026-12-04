@@ -60,6 +60,12 @@ sol! {
         function updateAgentExpiration(address agent, uint64 newExpiresAt) external;
     }
 
+    /// Builder precompile (0x...1012). Signed by the user's main wallet (EIP-712), never by an agent.
+    interface IBuilder {
+        function authorizeBuilder(address builder, uint256 spotMaxFeeRate, uint256 futuresMaxFeeRate) external;
+        function revokeBuilder(address builder) external;
+    }
+
     #[derive(Debug, PartialEq)]
     struct MegaPopGlobalConfig { address settlementTokenAddress; uint256 poolInjectionRate; uint256 ticketThreshold; uint32 ticketCap; uint256 fixedPrizeCapPct; uint64 nextEpochStartAtMs; uint64 epochDurationMs; }
     #[derive(Debug, PartialEq)]

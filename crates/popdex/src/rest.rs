@@ -108,10 +108,25 @@ pub struct AgentRow {
     pub agent_type: Option<String>,
 }
 
+/// One Builder a wallet authorized, as `GET /api/v1/account/{walletId}/authorized-builders`
+/// returns it. Rates are decimals ("0.001" = 0.1%).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizedBuilder {
+    pub builder_wallet_id: String,
+    pub spot_max_fee_rate: String,
+    pub futures_max_fee_rate: String,
+}
+
 impl RestClient {
     pub fn new(network: Network, budget: SharedBudget) -> Result<Self> {
+        Self::with_base(network.rest_url(), budget)
+    }
+
+    /// Against another host (a stand-in for tests).
+    pub fn with_base(base: &str, budget: SharedBudget) -> Result<Self> {
         let http = reqwest::Client::builder().user_agent("pinmaker/0.1").timeout(Duration::from_secs(15)).build()?;
-        Ok(Self { http, base: network.rest_url().to_string(), budget })
+        Ok(Self { http, base: base.trim_end_matches('/').to_string(), budget })
     }
 
     /// Full response body (`code`, `msg`, `data`, paging fields).
@@ -167,6 +182,26 @@ impl RestClient {
 
     pub async fn agents(&self, wallet: Address) -> Result<Vec<AgentRow>> {
         self.data(&format!("/api/v1/account/{wallet}/agents"), &[], false).await
+    }
+
+    /// Every Builder `wallet` authorized, all pages.
+    pub async fn authorized_builders(&self, wallet: Address) -> Result<Vec<AuthorizedBuilder>> {
+        let mut out: Vec<AuthorizedBuilder> = Vec::new();
+        let mut cursor = "0".to_string();
+        for _ in 0..50 {
+            let body =
+                self.get(&format!("/api/v1/account/{wallet}/authorized-builders"), &[("cursor", cursor.clone()), ("limit", "100".into())], false).await?;
+            let page: Vec<AuthorizedBuilder> = serde_json::from_value(body.get("data").cloned().unwrap_or(Value::Null))?;
+            let n = page.len();
+            out.extend(page);
+            let next = body.get("cursor").and_then(|c| c.as_str().map(str::to_string).or_else(|| c.as_u64().map(|v| v.to_string()))).unwrap_or_default();
+            let total = body.get("total").and_then(|t| t.as_str().and_then(|s| s.parse::<usize>().ok()).or_else(|| t.as_u64().map(|v| v as usize)));
+            if n < 100 || next.is_empty() || next == cursor || total.is_some_and(|t| out.len() >= t) {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(out)
     }
 
     pub async fn usdt_balance(&self, wallet: Address) -> Result<Value> {

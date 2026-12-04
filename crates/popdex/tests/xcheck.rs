@@ -44,9 +44,9 @@ fn calldata_matches_viem() {
     assert_eq!(cancel.data, bytes(&c["batch_cancel"]), "batchCancelOrders");
     assert_eq!(calls::cancel_all(delegator, 0).data, bytes(&c["cancel_all"]), "cancelAllOrders");
 
-    let exit = calls::reduce_only_market(delegator, &eth, client_order_id("pm-1-exit").unwrap(), -1, 0.015, "0.01").unwrap();
+    let exit = calls::reduce_only_market(delegator, &eth, client_order_id("pm-1-exit").unwrap(), -1, 0.015, "0.01", None).unwrap();
     assert_eq!(exit.data, bytes(&c["reduce_only"]), "placeOrder reduce-only market");
-    let open = calls::market_order(delegator, &eth, client_order_id("pm-7-m1").unwrap(), 1, 0.032, "0.01").unwrap();
+    let open = calls::market_order(delegator, &eth, client_order_id("pm-7-m1").unwrap(), 1, 0.032, "0.01", None).unwrap();
     assert_eq!(open.data, bytes(&c["market_buy"]), "placeOrder market (opening)");
     assert_eq!(calls::update_leverage(delegator, 20000, 3).data, bytes(&c["update_leverage"]), "updateLeverage");
 

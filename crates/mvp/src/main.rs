@@ -1,28 +1,36 @@
-//! `pinmaker-mvp`: takes mentions from the official X API only and runs each through the
-//! pipeline. By default the Filtered Stream delivers only trade-like posts from allowed
-//! authors (chatter is never read or billed), with a catch-up search after drops. Axum serves
-//! one route, `GET /health`.
+//! `pinmaker-mvp`: users link their X account and PopDEX wallet on the site, and each trade
+//! posted on X runs on the poster's own PopDEX account through their own agent, with
+//! Pinmaker's Builder fee. Mentions come from the official X API only: by default the
+//! Filtered Stream, which delivers only trade-like posts from ready users (chatter is never
+//! read or billed), with a catch-up search after drops. Axum serves the site, its API and
+//! `GET /health`.
 
-use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
+use pinmaker_mvp::accounts::Accounts;
 use pinmaker_mvp::activity;
 use pinmaker_mvp::config::{Config, ExecMode, ReplyMode, Source};
-use pinmaker_mvp::filtered::{self, Coverage};
+use pinmaker_mvp::crypto::{MasterKey, random_bytes};
+use pinmaker_mvp::filtered::{self, Coverage, RuleBook};
 use pinmaker_mvp::markets::{Market, Markets};
+use pinmaker_mvp::mentions::MentionRef;
+use pinmaker_mvp::onboarding::Onboarding;
 use pinmaker_mvp::pipeline::{App, Health};
 use pinmaker_mvp::prices::PriceBook;
 use pinmaker_mvp::push::Link;
 use pinmaker_mvp::reply::Replier;
 use pinmaker_mvp::resolve::{ModelClient, Resolver};
 use pinmaker_mvp::state::ClaimLog;
-use pinmaker_mvp::venues::Venue;
-use pinmaker_mvp::venues::popdex::{PopdexLive, PopdexPaper};
+use pinmaker_mvp::users::Users;
+use pinmaker_mvp::web::{self, Site};
 use pinmaker_mvp::xapi::{Since, XApi};
+use pinmaker_popdex::calls::BuilderFee;
+use pinmaker_popdex::rest::{RestClient, shared_budget};
 use serde_json::{Value, json};
 
 struct Shared {
@@ -38,6 +46,7 @@ async fn health(State(s): State<Arc<Shared>>) -> Json<Value> {
         "ok": h.last_error.is_none(), "exec": s.exec, "reply": s.reply, "network": s.network,
         "stream_connected": h.stream_connected, "last_poll_ms": h.last_poll_ms, "last_error": h.last_error,
         "handled": h.handled, "last_handle_ms": h.last_handle_ms,
+        "users": s.app.accounts.users.len(), "ready_users": s.app.accounts.ready(),
     }))
 }
 
@@ -72,12 +81,16 @@ async fn bot_account(x: &XApi, cfg: &Config) -> Result<String, String> {
     }
 }
 
+fn now_ms() -> i64 {
+    pinmaker_popdex::ws::now_ms()
+}
+
 fn now_secs() -> i64 {
-    pinmaker_popdex::ws::now_ms() / 1000
+    now_ms() / 1000
 }
 
 /// Sends what a stream reads to its author's queue.
-fn dispatcher(app: Arc<App>) -> tokio::sync::mpsc::Sender<pinmaker_mvp::mentions::MentionRef> {
+fn dispatcher(app: Arc<App>) -> tokio::sync::mpsc::Sender<MentionRef> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
     tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
@@ -87,27 +100,67 @@ fn dispatcher(app: Arc<App>) -> tokio::sync::mpsc::Sender<pinmaker_mvp::mentions
     tx
 }
 
-/// The Filtered Stream: the rules are set up in the background and retried every 30 s until
-/// they work; the catch-up search covers meanwhile.
-fn spawn_filtered(x: Arc<XApi>, app: Arc<App>, bearer: String, queries: Vec<String>, coverage: Arc<Mutex<Coverage>>) {
+/// Keeps the warm venues and the stream rules in line with the users: right after any setup
+/// change, and every minute (agents expire with time). Venues first, so the first trade a new
+/// rule lets through finds its venue ready.
+fn spawn_follow_users(app: Arc<App>, x: Arc<XApi>, book: Option<Arc<RuleBook>>, mut rules_for: Vec<String>) {
     tokio::spawn(async move {
-        let ids = loop {
-            match filtered::sync(&x, &queries).await {
-                Ok(ids) => break ids,
+        let changed = app.onboarding.changed.clone();
+        let fee_rate = app.onboarding.fee.as_ref().map(|f| f.rate_f64());
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        let mut rules_ok = true;
+        loop {
+            tokio::select! {
+                _ = changed.notified() => tokio::time::sleep(Duration::from_millis(300)).await,
+                _ = tick.tick() => {}
+            }
+            let ready = app.accounts.sync(now_ms());
+            let Some(book) = &book else { continue };
+            let authors = app.accounts.users.tradeable(now_ms(), fee_rate);
+            if rules_ok && authors == rules_for {
+                continue;
+            }
+            match book.refresh(&x, &authors).await {
+                Ok(n) => {
+                    rules_ok = true;
+                    rules_for = authors;
+                    tracing::info!("{n} Filtered Stream rule(s), {ready} user(s) ready to trade");
+                }
                 Err(e) => {
-                    tracing::error!("could not set the Filtered Stream rules ({e}); retrying in 30 s, the catch-up search covers meanwhile");
-                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    rules_ok = false;
+                    tracing::error!("could not update the Filtered Stream rules ({e}); retrying within a minute");
                 }
             }
-        };
-        tracing::info!("{} Filtered Stream rule(s) for {} allowed author(s)", ids.len(), app.allowed_authors.len());
+        }
+    });
+}
+
+/// The Filtered Stream itself; the catch-up search covers while it is down.
+fn spawn_filtered(x: Arc<XApi>, app: Arc<App>, bearer: String, book: Arc<RuleBook>, coverage: Arc<Mutex<Coverage>>) {
+    tokio::spawn(async move {
         let tx = dispatcher(app.clone());
-        let why = filtered::run(&x, &bearer, ids, tx, move |link| {
+        let why = filtered::run(&x, &bearer, book, tx, move |link| {
             app.health.lock().expect("health lock").stream_connected = link == Link::Up;
             coverage.lock().expect("coverage lock").link(link, now_secs());
         })
         .await;
         tracing::error!("filtered stream stopped ({why:?}); the catch-up search keeps running");
+    });
+}
+
+/// The catch-up search while the Filtered Stream may have missed something. X allows 450
+/// recent searches per 15 minutes per app (one every 2 s), and a round runs one per rule.
+fn spawn_catch_up(app: Arc<App>, book: Arc<RuleBook>, coverage: Arc<Mutex<Coverage>>, every: Duration) {
+    tokio::spawn(async move {
+        loop {
+            let queries = book.queries();
+            tokio::time::sleep(every.max(Duration::from_secs(2 * queries.len() as u64))).await;
+            let round = now_secs();
+            let Some(from) = coverage.lock().expect("coverage lock").pending(round) else { continue };
+            if !queries.is_empty() && app.catch_up(&queries, from).await.is_ok() {
+                coverage.lock().expect("coverage lock").searched(round);
+            }
+        }
     });
 }
 
@@ -153,36 +206,41 @@ fn spawn_poll(app: Arc<App>, every: Duration) {
 async fn main() -> Result<(), String> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
     let cfg = Config::from_env()?;
-    let markets = Markets::load(&cfg.markets_file)?;
-    let x = Arc::new(XApi::new(&cfg.x_base, cfg.x_credentials.clone(), cfg.x_bearer.clone())?);
+    let mut markets = Markets::load(&cfg.markets_file)?;
+    markets.raise_min(cfg.min_trade_usd);
+    let x = Arc::new(XApi::new(&cfg.x_base, cfg.x_credentials.clone(), cfg.x_bearer.as_ref().map(|b| b.0.clone()))?);
     let bot_user_id = bot_account(&x, &cfg).await?;
     let symbols: Vec<&str> = Market::ALL.iter().map(|m| m.symbol()).collect();
     let prices = PriceBook::spawn(cfg.network, &symbols);
-    let popdex: Arc<dyn Venue> = match cfg.exec_mode {
-        ExecMode::Paper => Arc::new(PopdexPaper::new(prices, cfg.paper_balance_usd)),
-        ExecMode::Live => {
-            let account = cfg.popdex_account.ok_or("POPDEX_ACCOUNT is not set")?;
-            let key = cfg.popdex_agent_key.as_deref().ok_or("POPDEX_AGENT_KEY is not set")?;
-            Arc::new(PopdexLive::new(cfg.network, account, key, prices)?)
-        }
-    };
+    let master = Arc::new(MasterKey::from_hex(&cfg.master_key.0)?);
+    let users = Arc::new(Users::open(&cfg.users_file, &cfg.audit_file)?);
+    let fee_rate = cfg.fee.as_ref().map(|f| f.rate_f64());
+    // one PopDEX request budget for this IP, shared by onboarding and every user's venue
+    let budget = shared_budget(700);
+    let rest = RestClient::new(cfg.network, budget.clone()).map_err(|e| e.to_string())?;
+    let onboarding =
+        Arc::new(Onboarding::new(users.clone(), master.clone(), rest, cfg.network, cfg.fee.clone(), &cfg.bot_handle, cfg.agent_days, cfg.linkers.clone()));
+    let order_fee = cfg.fee.as_ref().map(|f| BuilderFee { builder: f.builder, rate: f.rate_fixed });
+    let accounts = Arc::new(Accounts::new(cfg.exec_mode, cfg.network, prices, master, users.clone(), order_fee, fee_rate, cfg.paper_balance_usd, budget));
+    // every ready user's venue is warm before the first mention is read
+    let ready = accounts.sync(now_ms());
     let model = cfg.model_url.as_deref().map(|u| ModelClient::new(u, cfg.model_min_confidence)).transpose()?;
     let claims = ClaimLog::open(&cfg.state_file).map_err(|e| format!("{}: {e}", cfg.state_file.display()))?;
     let app = Arc::new(App {
         bot_handle: cfg.bot_handle.clone(),
         bot_user_id: bot_user_id.clone(),
-        allowed_authors: cfg.allowed_authors.iter().cloned().collect::<HashSet<_>>(),
         max_age_secs: cfg.max_age_secs,
         max_leverage: cfg.max_leverage,
         x: x.clone(),
         resolver: Resolver { model, max_trade_usd: cfg.max_trade_usd, max_leverage: cfg.max_leverage },
-        popdex,
+        accounts,
+        onboarding: onboarding.clone(),
         markets,
         replier: Replier::new(cfg.reply_mode, x.clone()),
         claims: Mutex::new(claims),
         health: Mutex::new(Health::default()),
         // on start only the last MVP_MAX_AGE_SECS are read: nothing older is executed anyway
-        since: Mutex::new(Since::Time(pinmaker_popdex::ws::now_ms() / 1000 - cfg.max_age_secs)),
+        since: Mutex::new(Since::Time(now_secs() - cfg.max_age_secs)),
         resume_at_ms: Mutex::new(0),
         queues: Mutex::new(Default::default()),
     });
@@ -193,57 +251,72 @@ async fn main() -> Result<(), String> {
         network: cfg.network.name(),
     });
     tracing::info!(
-        "pinmaker-mvp: @{} ({bot_user_id}) | mentions {} | exec {} on {} | replies {} | {} allowed author(s) | model {}",
+        "pinmaker-mvp: @{} ({bot_user_id}) | mentions {} | exec {} on {} | replies {} | fee {} | min ${} | {} user(s), {ready} ready | site {}",
         cfg.bot_handle,
         match cfg.source {
-            Source::Filtered => "Filtered Stream (trades from allowed authors only) + catch-up search".to_string(),
+            Source::Filtered => "Filtered Stream + catch-up search".to_string(),
             Source::Activity => format!("Activity API stream + poll every {} s", cfg.poll.as_secs_f64()),
             Source::Poll => format!("poll every {} s", cfg.poll.as_secs_f64()),
         },
         shared.exec,
         shared.network,
         shared.reply,
-        cfg.allowed_authors.len(),
-        if cfg.model_url.is_some() { "on" } else { "off" }
+        cfg.fee.as_ref().map_or("none".to_string(), |f| format!("{} per fill", f.rate)),
+        cfg.min_trade_usd,
+        users.len(),
+        cfg.public_url,
     );
 
-    match (cfg.source, cfg.x_bearer.clone()) {
+    match (cfg.source, cfg.x_bearer.as_ref().map(|b| b.0.clone())) {
         (Source::Filtered, Some(bearer)) => {
-            let mut authors: Vec<String> = cfg.allowed_authors.iter().cloned().collect();
-            authors.sort();
-            let queries = filtered::rules(&cfg.bot_handle, &authors)?;
-            let coverage = Arc::new(Mutex::new(Coverage::starting(now_secs() - cfg.max_age_secs)));
-            spawn_filtered(x.clone(), app.clone(), bearer, queries.clone(), coverage.clone());
-            // X allows 450 recent searches per 15 minutes per app: one every 2 s, and a round
-            // runs one search per rule
-            let every = cfg.poll.max(Duration::from_secs(2 * queries.len() as u64));
-            let a = app.clone();
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(every);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    tick.tick().await;
-                    let round = now_secs();
-                    let Some(from) = coverage.lock().expect("coverage lock").pending(round) else { continue };
-                    if a.catch_up(&queries, from).await.is_ok() {
-                        coverage.lock().expect("coverage lock").searched(round);
-                    }
+            let book = Arc::new(RuleBook::new(&cfg.bot_handle));
+            let authors = users.tradeable(now_ms(), fee_rate);
+            let rules_for = match book.refresh(&x, &authors).await {
+                Ok(_) => authors,
+                Err(e) => {
+                    tracing::error!("could not set the Filtered Stream rules ({e}); retrying within a minute, the catch-up search covers meanwhile");
+                    vec!["(not set)".to_string()]
                 }
-            });
+            };
+            let coverage = Arc::new(Mutex::new(Coverage::starting(now_secs() - cfg.max_age_secs)));
+            spawn_follow_users(app.clone(), x.clone(), Some(book.clone()), rules_for);
+            spawn_filtered(x.clone(), app.clone(), bearer, book.clone(), coverage.clone());
+            spawn_catch_up(app.clone(), book, coverage, cfg.poll);
         }
         (Source::Activity, Some(bearer)) => {
+            spawn_follow_users(app.clone(), x.clone(), None, vec![]);
             spawn_activity(x.clone(), app.clone(), bearer, bot_user_id.clone(), cfg.stream_replies);
             spawn_poll(app.clone(), cfg.poll);
         }
-        _ => spawn_poll(app.clone(), cfg.poll),
+        _ => {
+            spawn_follow_users(app.clone(), x.clone(), None, vec![]);
+            spawn_poll(app.clone(), cfg.poll);
+        }
     }
 
-    let router = Router::new().route("/health", get(health)).with_state(shared);
+    let secret = match &cfg.session_secret {
+        Some(s) => hex::decode(s.0.trim()).map_err(|_| "MVP_SESSION_SECRET is not hex".to_string())?,
+        None => random_bytes::<32>()?.to_vec(),
+    };
+    let site_config = json!({
+        "bot": cfg.bot_handle,
+        "network": cfg.network.name(),
+        "chain_id": cfg.network.chain_id(),
+        "rpc": cfg.network.rpc_url(),
+        "fee": cfg.fee.as_ref().map(|f| json!({"rate": f.rate, "builder": format!("{:#x}", f.builder)})),
+        "min_trade_usd": cfg.min_trade_usd,
+        "max_trade_usd": cfg.max_trade_usd,
+        "max_leverage": cfg.max_leverage,
+        "agent_days": cfg.agent_days,
+        "exec": shared.exec,
+    });
+    let site = Arc::new(Site::new(onboarding, &secret, &cfg.public_url, site_config));
+    let router = Router::new().route("/health", get(health)).with_state(shared).merge(web::router(site));
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.map_err(|e| e.to_string())?;
-    tracing::info!("health on http://{}/health", cfg.bind);
+    tracing::info!("site on {} (listening on {})", cfg.public_url, cfg.bind);
     // Nothing to switch off on the way out: both streams bill what they deliver, and with no
     // stream open nothing is delivered. Rules and subscriptions are reused on the next start.
-    axum::serve(listener, router)
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

@@ -1,14 +1,26 @@
 # Pinmaker MVP: trade by mention
 
-One flow, nothing else:
+Users link their X account and their PopDEX wallet once on the site. After that, a trade they
+post on X runs on **their own PopDEX account**, through a trading agent they approved for that
+account only, with Pinmaker's Builder fee on each fill.
 
 Everything on X goes through the official X API v2 and nothing else: no third-party
 readers or scrapers.
 
+0. **Onboarding (the site, `apps/web`):** the user's wallet signs everything; see Security.
+   - Sign in with the wallet (Sign-In with Ethereum).
+   - Link X: post a one-time code (`@bot #pinlink CODE`) from the X account, then confirm on
+     the site that the account shown is theirs.
+   - Approve a PopDEX trading agent (`approveAgent`, this account only, 30 days). It can
+     trade and cancel; it cannot withdraw or move funds.
+   - Authorize the Builder fee (`authorizeBuilder`, exactly 0.1% on futures, 0 on spot).
+   - Leave at any time: revoke the agent and the fee from the same page.
 1. **Mention monitoring:** X's Filtered Stream, in real time, reading trades only.
    - Rules that X applies before delivery: the post mentions the bot, contains a trade word
-     (an action or a market the parser reads), comes from an allowed author (`from:<id>`),
-     and is not a repost or a quote.
+     (an action or a market the parser reads), comes from a user who can trade
+     (`from:<id>`), and is not a repost or a quote. One more rule lets link posts through.
+   - The rules follow the users: someone who finishes onboarding is added within a second,
+     someone who leaves is removed, without a restart.
    - Chatter, questions and strangers are never delivered, so they are never read or
      billed.
    - X pushes matches over `GET /2/tweets/search/stream`. After a drop, and at start, recent
@@ -36,15 +48,23 @@ readers or scrapers.
    - **Action or market missing:** a small local structured model (`model/`, GLiNER2.5-Decide)
      may fill it, only above `MVP_MODEL_MIN_CONFIDENCE`. It never supplies a size or leverage
      and never settles a conflict (two markets, two sizes).
-6. **Execute:** on PopDEX only.
-   - `paper`: fills at the live touch from PopDEX's public book feed.
-   - `live`: a signed market order from the trading agent; `close` is a reduce-only market
-     order for the whole position.
+6. **Execute:** on PopDEX only, on the poster's own account.
+   - `paper`: fills at the live touch from PopDEX's public book feed, a paper balance per
+     user.
+   - `live`: a market order signed by the user's own agent, carrying Pinmaker's Builder fee;
+     `close` is a reduce-only market order for the whole position (the fee applies there
+     too).
+   - The smallest trade is `MVP_MIN_TRADE_USD` ($15) of position size, checked after the
+     size is rounded down to the market's lot. At the 0.1% fee, $15 pays for X's $0.015 per
+     command. The refusal names the smallest amount that works at that price.
 7. **Reply:** to the original post through the X API (`POST /2/tweets`, OAuth 1.0a, the bot
    account's own keys).
 
-Code: `crates/mvp` (Axum, Tokio), on top of `crates/popdex` (PopDEX client: signing,
-calldata cross-checked against viem, RPC with a send lock, REST, book feed).
+Code:
+- `crates/mvp` (Axum, Tokio): the bot, the user store and the site's API.
+- `crates/popdex`: the PopDEX client (signing, calldata cross-checked against viem, RPC with
+  a send lock, REST, book feed).
+- `apps/web` (Next.js, Tailwind): the onboarding site. It proxies `/api` to the Rust server.
 
 ## Speed
 
@@ -55,7 +75,9 @@ Built for the lowest latency from a mention to the trade and the reply:
 | Mention arrives | Pushed by X over the Filtered Stream as it matches; no polling wait. X gives the Filtered Stream's P99 delay as about 4 to 5 s; the Activity API's delay is not published, so it stays available to compare live |
 | Read | From the pushed post; no extra request unless the text is incomplete |
 | Price | Already in memory from PopDEX's public book feed |
-| Balance and positions (live) | Already in memory from PopDEX's account channel; REST only as a fallback |
+| The user's venue | Warm before the mention arrives: the agent key is opened from its seal once, when the user becomes ready, and their account channel is already connected. A mention costs one map lookup to reach it |
+| Balance and positions (live) | Already in memory from the user's PopDEX account channel; REST only as a fallback |
+| Fee and minimum | No extra work: the fee is two arguments on the same order, the minimum is checked in memory |
 | Order | Signed locally, sent, receipt checked every 50 ms. Leverage is set only when it changes. |
 | Reply | Sent as soon as the order is confirmed |
 | Many mentions | Different authors run in parallel; one author's commands keep their order |
@@ -64,8 +86,8 @@ Measured in-process (release build, local stand-ins, `processing_time_per_mentio
 
 | Percentile | Time per mention |
 |---|---|
-| p50 | about 4 ms |
-| p95 | about 5.6 ms |
+| p50 | about 3.6 ms |
+| p95 | about 4.3 ms |
 
 That covers the claim written and synced to disk, parse, resolve, a paper fill and a signed
 reply. The rest is the network:
@@ -82,6 +104,8 @@ Run it on a server near these services rather than a home connection, and always
 Requires Rust stable. On macOS with an unaccepted Xcode licence, export
 `DEVELOPER_DIR=/Library/Developer/CommandLineTools` first.
 
+Two processes: the Rust server (the bot and the site's API) and the site.
+
 From the X Developer Console (an app on pay-per-use, ideally created by the bot account
 itself; see Costs), with the app's permissions set to Read and write:
 
@@ -90,26 +114,42 @@ export X_API_KEY=... X_API_SECRET=...           # the app's consumer key and sec
 export X_ACCESS_TOKEN=... X_ACCESS_SECRET=...   # the bot account's access token and secret
 export X_BEARER_TOKEN=...                       # the app's Bearer token (streams, rules, search)
 export MVP_BOT_HANDLE=yourbot                   # the bot's X handle, without @
-export MVP_ALLOWED_AUTHORS=1234567890           # numeric X user ids allowed to trade, comma separated
+export MVP_ALLOWED_AUTHORS=1234567890,...       # X user ids who may link (a closed beta), or * for anyone
+export MVP_MASTER_KEY=$(openssl rand -hex 32)   # seals the agent keys; keep it safe and stable
+export MVP_BUILDER_ADDRESS=0x...                # the Builder account that receives the fee (address only)
 cargo run --release -p pinmaker-mvp
+```
+
+```bash
+pnpm install
+pnpm --dir apps/web build
+pnpm --dir apps/web start                       # the site on http://localhost:3100
 ```
 
 That runs in paper mode with replies written to the log, with real-time mentions on.
 
+- **The master key:** losing it loses every sealed agent (users approve again); leaking it
+  together with the users file exposes the agents (they can trade, not withdraw). Keep it
+  in a secret store, never in the repository.
+- **The Builder account:** a normal PopDEX account with at least $1,000 of equity (PopDEX's
+  rule for Builders). Only its address is set here. Its key never goes on this server; the
+  owner claims the fees from it with `withdrawBuilderFee()`.
+- **The site's address:** in production set `MVP_PUBLIC_URL=https://your.site`, serve the
+  site behind TLS, and keep the Rust server on localhost (the site proxies `/api` to it,
+  `PINMAKER_API_URL` on the site's side, default `http://127.0.0.1:8080`).
 - **Account check:** at start `GET /2/users/me` reads the account the keys belong to. The
   program refuses to start if it is not `MVP_BOT_HANDLE`.
-- **Rules:** at start the program sets the app's Filtered Stream rules for the bot and the
-  allowed authors (tag `pinmaker-mvp trades`). It adds what is missing, deletes its own
-  stale rules, and leaves other rules alone with a warning, since what they match is
-  delivered and billed too. A change to `MVP_ALLOWED_AUTHORS` takes effect on the next
-  start. Nothing has to be switched off on exit: the stream bills what it delivers, and
-  with no stream open nothing is delivered.
+- **Rules:** the program keeps the app's Filtered Stream rules in line with the users (tags
+  starting `pinmaker-mvp`). It adds what is missing, deletes its own stale rules, and leaves
+  other rules alone with a warning, since what they match is delivered and billed too.
+  Nothing has to be switched off on exit: the stream bills what it delivers, and with no
+  stream open nothing is delivered.
 - **Activity API (`MVP_MENTIONS=activity`):** the program subscribes the app to mentions
   and replies for the bot (tag `pinmaker-mvp`), or finds the subscriptions from an earlier
   run. To retire them, list them with `GET /2/activity/subscriptions` and delete each with
   `DELETE /2/activity/subscriptions/:id`.
-- **Health:** `curl http://127.0.0.1:8080/health` shows whether the stream is connected and
-  the last handling time in ms.
+- **Health:** `curl http://127.0.0.1:8080/health` shows whether the stream is connected,
+  how many users there are and how many can trade, and the last handling time in ms.
 
 Posting replies publicly and executing live each need their own lock, on purpose:
 
@@ -118,15 +158,10 @@ Posting replies publicly and executing live each need their own lock, on purpose
 export MVP_REPLY_MODE=post
 export PINMAKER_X_ALLOW_POST=yourbot    # must equal MVP_BOT_HANDLE
 
-# live execution on PopDEX
+# live execution on PopDEX, on each user's own account
 export MVP_EXEC_MODE=live POPDEX_NETWORK=testnet
-export POPDEX_ACCOUNT=0x...             # the PopDEX account
-export POPDEX_AGENT_KEY=0x...           # its approved trading agent's private key
 export PINMAKER_ALLOW_SEND=testnet      # must equal POPDEX_NETWORK
 ```
-
-The agent must already be approved for the account on PopDEX. The approval step itself is not
-part of this MVP: the web wizard that did it was removed. Agent keys cannot withdraw on PopDEX.
 
 ### All settings
 
@@ -135,17 +170,25 @@ part of this MVP: the web wizard that did it was removed. Agent keys cannot with
 | `X_API_KEY`, `X_API_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_SECRET` | required | the app's keys and the bot account's tokens (OAuth 1.0a): the account check, post reads, mentions poll, subscriptions, replies |
 | `X_BEARER_TOKEN` | required with a stream | the app's Bearer token: both streams, the rules and the catch-up search |
 | `MVP_BOT_HANDLE` | required | bot handle; checked against the keys at start |
-| `MVP_ALLOWED_AUTHORS` | required | X user ids that may trade; everyone else is ignored |
+| `MVP_ALLOWED_AUTHORS` | required | X user ids who may link an account (a closed beta), or `*` for anyone. Each linked account trades only its own wallet |
+| `MVP_MASTER_KEY` | required | 64 hex characters; seals the agent keys (`openssl rand -hex 32`) |
+| `MVP_BUILDER_ADDRESS` | required with a fee | the Builder account that receives the fee (its address only) |
+| `MVP_BUILDER_FEE` | `0.001` | the fee on each fill as a fraction, 0 to 0.001 (PopDEX's futures maximum, 0.1%); `0` charges none |
+| `MVP_MIN_TRADE_USD` | `15` | the smallest position, after rounding to the lot |
+| `MVP_PUBLIC_URL` | `http://localhost:3100` | the site as users open it: the wallet sign-in names it and requests must come from it. https, or plain http only on localhost |
+| `MVP_SESSION_SECRET` | random per start | signs the session cookies (64+ hex characters); set it so sign-ins survive a restart |
+| `MVP_AGENT_EXPIRY_DAYS` | `30` | how long an approved agent lasts; the site offers a renewal in the last 7 days |
+| `MVP_USERS_FILE` | `mvp-users.json` | the user store (owner-only file permissions) |
+| `MVP_AUDIT_FILE` | `mvp-audit.log` | every sign-in, link and setup change, without secrets |
 | `MVP_BOT_USER_ID` | read from the keys | the bot's own id; only needed if `GET /2/users/me` cannot be reached at start |
-| `MVP_MENTIONS` | `filtered` | `filtered`: the Filtered Stream, only trades from allowed authors are read. `activity`: the Activity API stream plus the mentions poll, every mention is read and billed. `poll`: the mentions poll alone |
+| `MVP_MENTIONS` | `filtered` | `filtered`: the Filtered Stream, only trades from users who can trade (and link posts) are read. `activity`: the Activity API stream plus the mentions poll, every mention is read and billed. `poll`: the mentions poll alone |
 | `MVP_STREAM_REPLIES` | `on` | `activity` only: also subscribe to replies addressed to the bot (`post.reply.create`) |
 | `MVP_POLL_MS` | `30000` with a stream, `3000` for `poll` | at least 3000 (X allows 300 mentions reads per 15 minutes per user). With `filtered`: how often the catch-up search runs while a gap is open, at least 2 s per rule (X allows 450 searches per 15 minutes); with the stream up and no gap it does not run. An empty read costs nothing |
 | `MVP_MAX_AGE_SECS` | `600` | older mentions are never executed |
 | `MVP_EXEC_MODE` | `paper` | `paper` or `live` |
 | `POPDEX_NETWORK` | `testnet` | `testnet` or `mainnet` |
-| `POPDEX_ACCOUNT`, `POPDEX_AGENT_KEY` | none | live only |
 | `PINMAKER_ALLOW_SEND` | unset (locked) | live only: must equal the network name |
-| `MVP_PAPER_BALANCE` | `1000` | paper balance in USD |
+| `MVP_PAPER_BALANCE` | `1000` | paper balance in USD, per user |
 | `MVP_MAX_TRADE_USD` | `100` | largest size per command |
 | `MVP_MAX_LEVERAGE` | `20` | leverage cap, never above the venue's maximum |
 | `MVP_REPLY_MODE` | `log` | `log` or `post` |
@@ -154,9 +197,36 @@ part of this MVP: the web wizard that did it was removed. Agent keys cannot with
 | `MVP_MODEL_MIN_CONFIDENCE` | `0.85` | below this a model answer is ignored |
 | `MVP_STATE_FILE` | `mvp-state.log` | ids of handled mentions; a restart never re-executes them |
 | `MVP_MARKETS_FILE` | `config/markets.toml` | PopDEX market specs |
-| `MVP_BIND` | `127.0.0.1:8080` | health endpoint |
+| `MVP_BIND` | `127.0.0.1:8080` | the API and the health endpoint (keep it on localhost) |
 | `X_API_BASE` | `https://api.x.com` | for tests |
 | `RUST_LOG` | `info` | log level |
+| `PINMAKER_API_URL` (the site) | `http://127.0.0.1:8080` | where the site proxies `/api` |
+
+### Security
+
+- **The user's wallet signs every PopDEX setup step, and the site sends it.** The server
+  prepares the exact call, gives the page EIP-712 typed data only for calls it prepared for
+  that wallet, checks the signature is that wallet's, and reads PopDEX afterwards to see what
+  took effect. It never signs or sends for a user's wallet.
+- **Agents can trade, never withdraw.** Each is approved for one account only
+  (`isGlobal = false`), named `PINMAKER` (one of the account's 10 agent slots), with an
+  expiry, and rotated with `replaceAgent` rather than approved twice. The signer refuses any
+  call for another account, and any call outside orders and leverage.
+- **Agent keys are sealed:** a fresh key per approval, sealed at once with AES-256-GCM under
+  a per-key data key, itself sealed with `MVP_MASTER_KEY`, bound to the wallet and the
+  agent's address. The key is opened once, when the user becomes ready, and dropped from the
+  store when the agent is revoked.
+- **Linking X needs both sides:** a post with the one-time code proves the X account, and the
+  signed-in wallet confirms it. A guessed code can never attach someone else's X account to a
+  wallet. Codes are single use and last 15 minutes; one X account trades one wallet.
+- **The site:** sessions in an HttpOnly, SameSite=Strict cookie (Secure on https); every
+  write needs the `x-pinmaker` header and the site's own Origin; a strict CSP (network calls
+  only to the site and PopDEX's RPC), no framing, no referrer; 16 KB bodies; rate limits on
+  sign-in, codes and setup steps.
+- **What a compromise could do:** someone with the master key and the users file could trade
+  (not withdraw) users' accounts until the agents are revoked; someone who takes over a
+  user's X account could trade that user's account within the caps
+  (`MVP_MAX_TRADE_USD`, `MVP_MAX_LEVERAGE`). Users can revoke from the site or from PopDEX.
 
 ### Costs
 
@@ -164,7 +234,8 @@ X pay-per-use prices, from X's pricing page (checked 2026-11-26; X can change th
 
 | What | When | Price |
 |---|---|---|
-| A post the Filtered Stream delivers (default) | only trade-like posts from allowed authors; chatter, strangers, reposts and quotes are not delivered and cost nothing | $0.005 |
+| A post the Filtered Stream delivers (default) | only trade-like posts from users who can trade, and link posts; chatter, strangers, reposts and quotes are not delivered and cost nothing | $0.005 |
+| A link post | once per user | $0.005 |
 | A post the catch-up search returns | only after a drop or at start, with the same rules | $0.005 |
 | A post the Activity API stream delivers (`activity`) | every mention and reply, from anyone, whatever it says | $0.005 |
 | A mention from the mentions poll (`activity`, `poll`) | every mention returned | $0.001 if the bot account owns the developer app (owned read), else $0.005 |
@@ -176,6 +247,10 @@ X bills a post once per 24-hour UTC window, so a post seen by both a stream and 
 or poll on the same day is billed once. Pay-per-use reads are capped at 3 million posts a
 month.
 
+Pinmaker's income is the Builder fee: 0.1% of each fill, so $0.015 on a $15 trade (the cost
+of its command) and $0.10 on a $100 trade, at open and again at close. PopDEX credits it to
+the Builder account, from which the owner claims it.
+
 ### Needs a live test
 
 These follow X's documentation but have not been run against the real API yet:
@@ -186,6 +261,14 @@ These follow X's documentation but have not been run against the real API yet:
   `filtered` and `activity`;
 - creating the Activity API subscriptions with OAuth 1.0a user keys;
 - whether a pushed long post carries its note text (if not, the read by id covers it).
+
+And on PopDEX, from its Builder guide but not yet run end to end:
+- the onboarding transactions from a real wallet: `approveAgent` (or `replaceAgent`) and
+  `authorizeBuilder` as EIP-712 transactions with the default gas limit, sent from the
+  browser to PopDEX's RPC;
+- the agent list's `name` field reading back as `PINMAKER`, and the authorized Builders list
+  format;
+- a live order carrying the Builder fee, and the fee arriving at the Builder account.
 
 ### Optional model sidecar
 
@@ -208,7 +291,15 @@ cargo test --workspace
 model. The stand-in re-checks every OAuth signature and Bearer token, streams events in
 chunks, and matches recent search roughly the way X's rules do. Covered:
 - the three examples above;
-- an author not on the list;
+- an X account nobody linked;
+- onboarding on the site end to end: sign-in, the header and Origin checks, a nonce used
+  once, linking X with the wallet's confirmation, only prepared calls signable and only by
+  the wallet, the agent and the fee confirmed from PopDEX, the user's trade on their own
+  account, leaving, and the key dropped from the store;
+- link codes: a guessed code, a used code, a post older than its code, an X account not on
+  the list, and one X account moving between wallets;
+- each user trading only their own account;
+- the smallest trade counted after rounding to the lot;
 - implied leverage and refusals;
 - model gating;
 - the poll cursor (a start time first, then `since_id`) and waiting out a 429;
@@ -220,7 +311,7 @@ chunks, and matches recent search roughly the way X's rules do. Covered:
 - the Filtered Stream rules: within the search limit, every author in exactly one rule,
   kept in sync without touching other rules;
 - the Filtered Stream: a post split across chunks, another rule's match ignored, no
-  backfill asked for, and a catch-up search that returns only trades from allowed authors;
+  backfill asked for, and a catch-up search that returns only trades from users who can trade;
 - when a catch-up search is needed and when the gap is closed;
 - Activity API subscriptions created once, with the user keys;
 - the Activity API stream: keep-alives, an event split across chunks, mention and reply
@@ -229,8 +320,12 @@ chunks, and matches recent search roughly the way X's rules do. Covered:
 
 ## Behaviour worth knowing
 
-- **Only listed authors trade.** Without the list, anyone who mentions the bot could trade
-  the configured account; other authors are ignored without a reply.
+- **Only linked users trade, each on their own account.** Posts from X accounts nobody
+  linked are ignored without a reply (with the Filtered Stream they are never even
+  delivered). A linked user whose setup is not complete gets the reason when they try to
+  trade.
+- **No links in replies:** a reply with a URL costs X's $0.200 instead of $0.010, so replies
+  name "the Pinmaker site" instead.
 - **Only trades are answered.** Everything else is left unanswered (for now), and is not
   claimed, so a full-text copy of the same post from another source can still be handled.
 - **At most once per post:** its id is written and synced to `MVP_STATE_FILE` before anything
@@ -263,11 +358,11 @@ Everything below exists in full on the `m6-x` branch.
 
 | Removed | Why |
 |---|---|
-| `apps/web` (Next.js site: landing, fees, safety, start wizard, cabinet, X linking UI, animations) | No frontend in scope |
+| The earlier `apps/web` (landing, fees, safety, cabinet, animations) | Replaced by a minimal onboarding site (`apps/web`, Next.js and Tailwind): link X and the wallet, approve, authorize the fee, leave |
 | `crates/core` (maker strategy, quoting, risk model, Python parity tests) | Volume quoting is out of scope |
 | `crates/engine` (session actor, scheduler, paper queue model, kill switch, watchdog, estimates, stats) | Replaced by direct PopDEX execution, which is a shorter path for single trades |
-| `crates/store` (Postgres and in-memory store, encrypted agent keys, audit chain, X tables) | No database in scope; the state file covers at-most-once |
-| `crates/api` (HTTP API: sign-in, sessions, account, agents, X routes, simulator, CLI) | Extra endpoints out of scope; the MVP serves `GET /health` only |
+| `crates/store` (Postgres and in-memory store, audit chain, X tables) | No database in scope: a JSON user store and an audit log cover this MVP. Its key sealing lives on in `crates/mvp/src/crypto.rs` |
+| `crates/api` (sessions, account, engine routes, simulator, CLI) | Only onboarding is in scope. Its wallet sign-in and setup-call flow live on in `crates/mvp/src/siwe.rs`, `onboarding.rs` and `web.rs` |
 | `crates/x` (volume and stats commands, image cards, DM reports, linking, spend cap, dry run) | Out of scope. Its OAuth signer and mentions polling live on in `crates/mvp/src/oauth1.rs` and `crates/mvp/src/xapi.rs` |
 | twitterapi.io (mention stream and poll) and FxTwitter (post reads), used by the first MVP build | Replaced by the official X API only: X's own licensed route, with real-time push |
 | `services/tv-feed` (TradingView reference sidecar) | Only the engine used it |
@@ -277,10 +372,10 @@ Everything below exists in full on the `m6-x` branch.
 
 | Disabled or limited | How |
 |---|---|
-| PopDEX client modules not on this path (wallet setup typed data, referral, MegaPop reads) | Kept as library code in `crates/popdex`, not called by the MVP |
+| PopDEX client modules not on this path (referral, MegaPop reads) | Kept as library code in `crates/popdex`, not called by the MVP. There is no referral step: users are bound to nothing but the agent and the fee |
 
 | Kept on purpose | Why |
 |---|---|
 | `PINMAKER_ALLOW_SEND` and `PINMAKER_X_ALLOW_POST` locks, paper and log defaults | The owner's rule: nothing trades or posts publicly without an explicit go |
-| `MVP_ALLOWED_AUTHORS`, `MVP_MAX_TRADE_USD`, `MVP_MAX_LEVERAGE` | Without them a mention from anyone could trade the account at any size |
+| `MVP_ALLOWED_AUTHORS`, `MVP_MAX_TRADE_USD`, `MVP_MAX_LEVERAGE` | A closed beta by default, and caps on every command |
 | `tools/xcheck` | Checks PopDEX calldata byte for byte against viem (`crates/popdex/tests/xcheck.rs`) |

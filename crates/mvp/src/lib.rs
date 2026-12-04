@@ -6,22 +6,32 @@
 //!   mentions poll is the alternative. Both streams are held by `push`. The reply goes out
 //!   through `POST /2/tweets` (`reply`), only for trades.
 //! - Command: deterministic parser (`command`), smart resolution (`resolve`).
+//! - Users: each links an X account and a PopDEX wallet on the site (`web`, `onboarding`,
+//!   `siwe`) and approves a trading agent for their own account; its key is sealed
+//!   (`crypto`) in the user store (`users`).
+//! - Execution: each user's own PopDEX account, through their agent, with Pinmaker's Builder
 //!
 //! Everything else the earlier codebase did (volume sessions, the strategy engine, the web
 //! app, the store, cards, linking, stats) was removed for this MVP; see README.md.
 
+pub mod accounts;
 pub mod activity;
 pub mod command;
 pub mod config;
+pub mod crypto;
 pub mod filtered;
 pub mod markets;
 pub mod mentions;
 pub mod oauth1;
+pub mod onboarding;
 pub mod pipeline;
 pub mod prices;
 pub mod push;
 pub mod reply;
 pub mod resolve;
+pub mod siwe;
 pub mod state;
+pub mod users;
 pub mod venues;
+pub mod web;
 pub mod xapi;

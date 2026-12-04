@@ -119,6 +119,13 @@ impl Markets {
         Ok(Self(out))
     }
 
+    /// Raises every market's minimum position to at least `usd` (`MVP_MIN_TRADE_USD`).
+    pub fn raise_min(&mut self, usd: f64) {
+        for m in self.0.values_mut() {
+            m.min_notional = m.min_notional.max(usd);
+        }
+    }
+
     pub fn get(&self, m: Market) -> &MarketInfo {
         &self.0[&m]
     }

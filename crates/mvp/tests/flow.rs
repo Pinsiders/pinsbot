@@ -1,40 +1,66 @@
 //! The MVP flow end to end against a stand-in for the X API (which re-checks every OAuth
-//! signature and Bearer token, and streams Activity API events in chunks) and the model
-//! sidecar, with PopDEX paper execution on fixed prices.
+//! signature and Bearer token, and streams events in chunks), PopDEX's REST and the model
+//! sidecar, with PopDEX paper execution on fixed prices. Every trader is a user who finished
+//! onboarding: X linked, their own agent sealed and active, the Builder fee authorized.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
-use std::path::Path;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use alloy_primitives::{Address, Bytes};
+use alloy_signer::SignerSync;
+use alloy_signer_local::PrivateKeySigner;
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use pinmaker_mvp::accounts::Accounts;
 use pinmaker_mvp::activity;
-use pinmaker_mvp::config::ReplyMode;
-use pinmaker_mvp::filtered;
+use pinmaker_mvp::config::{ExecMode, ReplyMode};
+use pinmaker_mvp::crypto::{MasterKey, agent_aad};
+use pinmaker_mvp::filtered::{self, RuleBook};
 use pinmaker_mvp::markets::{MarketInfo, Markets};
 use pinmaker_mvp::mentions::{MentionRef, SNOWFLAKE_EPOCH_MS, format_time, parse_time, snowflake_secs};
 use pinmaker_mvp::oauth1::{self, Credentials};
+use pinmaker_mvp::onboarding::{Fee, Linkers, Onboarding};
 use pinmaker_mvp::pipeline::{App, Health};
 use pinmaker_mvp::prices::PriceBook;
 use pinmaker_mvp::push::{Link, Stop};
 use pinmaker_mvp::reply::Replier;
 use pinmaker_mvp::resolve::{ModelClient, Resolver};
 use pinmaker_mvp::state::ClaimLog;
+use pinmaker_mvp::users::{Agent, AgentStatus, Users, XLink};
 use pinmaker_mvp::venues::popdex::PopdexPaper;
 use pinmaker_mvp::venues::{Fill, Venue};
+use pinmaker_mvp::web::{self, Site};
 use pinmaker_mvp::xapi::{Since, XApi};
+use pinmaker_popdex::Network;
+use pinmaker_popdex::calls::BuilderFee;
+use pinmaker_popdex::eip712::{self, UserAction};
+use pinmaker_popdex::fixed::dec_to_u256;
+use pinmaker_popdex::rest::{RestClient, shared_budget};
 use serde_json::{Value, json};
 
 const BOT: &str = "7";
 const ANA: &str = "111";
 const STRANGER: &str = "999";
 const BEARER: &str = "app-token";
+const BUILDER: &str = "0x00000000000000000000000000000000000b0b0b";
+const MASTER: [u8; 32] = [7; 32];
+
+fn fee() -> Fee {
+    Fee { builder: BUILDER.parse().unwrap(), rate: "0.001".into(), rate_fixed: dec_to_u256("0.001").unwrap() }
+}
+
+/// The wallet a test X account trades.
+fn wallet_of(x_user_id: &str) -> String {
+    format!("0x{x_user_id:0>40}")
+}
 
 fn creds() -> Credentials {
     Credentials { consumer_key: "ck".into(), consumer_secret: "cs".into(), token: "7-tok".into(), token_secret: "ts".into() }
@@ -72,6 +98,9 @@ struct Mock {
     searches: Vec<HashMap<String, String>>,
     /// posts recent search returned, and so billed
     search_returned: usize,
+    /// PopDEX REST: agents and authorized Builders per wallet
+    pd_agents: HashMap<String, Vec<Value>>,
+    pd_builders: HashMap<String, Vec<Value>>,
 }
 
 type S = Arc<Mutex<Mock>>;
@@ -268,6 +297,16 @@ async fn search_recent(State(s): State<S>, headers: HeaderMap, Query(q): Query<H
     Json(json!({"data": data, "includes": {"users": users}, "meta": {"result_count": data.len()}})).into_response()
 }
 
+async fn pd_agents(State(s): State<S>, UrlPath(w): UrlPath<String>) -> Response {
+    let rows = s.lock().unwrap().pd_agents.get(&w.to_lowercase()).cloned().unwrap_or_default();
+    Json(json!({"code": "200", "msg": "success", "data": rows})).into_response()
+}
+
+async fn pd_builders(State(s): State<S>, UrlPath(w): UrlPath<String>) -> Response {
+    let rows = s.lock().unwrap().pd_builders.get(&w.to_lowercase()).cloned().unwrap_or_default();
+    Json(json!({"code": "200", "msg": "success", "data": rows, "cursor": rows.len().to_string(), "total": rows.len().to_string()})).into_response()
+}
+
 async fn decide(State(s): State<S>, Json(body): Json<Value>) -> Response {
     let mut m = s.lock().unwrap();
     m.model_calls += 1;
@@ -281,7 +320,7 @@ async fn decide(State(s): State<S>, Json(body): Json<Value>) -> Response {
 }
 
 async fn rig(balance: f64, claims: &Path) -> (Arc<App>, S) {
-    rig_with(Arc::new(PopdexPaper::new(prices(), balance)), &[ANA], claims).await
+    rig_with(None, balance, &[ANA], claims).await
 }
 
 fn prices() -> PriceBook {
@@ -307,24 +346,85 @@ async fn serve() -> (String, S) {
         .route("/2/tweets/search/stream/rules", get(list_rules).post(change_rules))
         .route("/2/tweets/search/recent", get(search_recent))
         .route("/decide", post(decide))
+        .route("/api/v1/account/{w}/agents", get(pd_agents))
+        .route("/api/v1/account/{w}/authorized-builders", get(pd_builders))
         .with_state(s.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (base, s)
 }
 
-async fn rig_with(venue: Arc<dyn Venue>, authors: &[&str], claims: &Path) -> (Arc<App>, S) {
+/// Writes a user who finished onboarding: X linked, an active agent with a real sealed key,
+/// and the fee authorized at our rate.
+fn make_ready(users: &Users, master: &MasterKey, x_user_id: &str, handle: &str) {
+    let now = pinmaker_popdex::ws::now_ms();
+    let wallet = wallet_of(x_user_id);
+    let key = PrivateKeySigner::random();
+    let agent = format!("{:#x}", key.address());
+    let sealed = master.seal(key.to_bytes().as_slice(), &agent_aad(&wallet, &agent, "trading")).unwrap();
+    users
+        .update(&wallet, now, |all, w| {
+            let u = all.get_mut(w).unwrap();
+            u.x = Some(XLink { user_id: x_user_id.into(), handle: handle.into(), at_ms: now });
+            u.agent = Some(Agent {
+                address: agent,
+                sealed: Some(sealed),
+                status: AgentStatus::Active,
+                created_ms: now,
+                expires_at_ms: now + 30 * 86_400_000,
+                replaces: None,
+            });
+            u.builder_cap = Some("0.001".into());
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn side_file(claims: &Path, ext: &str) -> PathBuf {
+    let p = claims.with_extension(ext);
+    let _ = std::fs::remove_file(&p);
+    p
+}
+
+/// The app with `authors` onboarded and their paper venues warm; `venue` replaces them all.
+async fn rig_with(venue: Option<Arc<dyn Venue>>, balance: f64, authors: &[&str], claims: &Path) -> (Arc<App>, S) {
     let (base, s) = serve().await;
-    let markets = Markets::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/markets.toml")).unwrap();
+    let mut markets = Markets::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/markets.toml")).unwrap();
+    markets.raise_min(15.0);
     let x = Arc::new(XApi::new(&base, creds(), Some(BEARER.into())).unwrap());
+    let master = Arc::new(MasterKey::from_bytes(&MASTER).unwrap());
+    let users = Arc::new(Users::open(&side_file(claims, "users.json"), &side_file(claims, "audit.log")).unwrap());
+    for a in authors {
+        make_ready(&users, &master, a, &format!("user{a}"));
+    }
+    let rest = RestClient::with_base(&base, shared_budget(700)).unwrap();
+    let onboarding = Arc::new(Onboarding::new(users.clone(), master.clone(), rest, Network::Testnet, Some(fee()), "pinbot", 30, Linkers::Anyone));
+    let f = fee();
+    let accounts = Arc::new(Accounts::new(
+        ExecMode::Paper,
+        Network::Testnet,
+        prices(),
+        master,
+        users,
+        Some(BuilderFee { builder: f.builder, rate: f.rate_fixed }),
+        Some(0.001),
+        balance,
+        shared_budget(700),
+    ));
+    assert_eq!(accounts.sync(pinmaker_popdex::ws::now_ms()), authors.len(), "every onboarded user is warm");
+    if let Some(v) = venue {
+        for a in authors {
+            accounts.set_venue(a, &wallet_of(a), v.clone());
+        }
+    }
     let app = Arc::new(App {
         bot_handle: "pinbot".into(),
         bot_user_id: BOT.into(),
-        allowed_authors: authors.iter().map(|a| a.to_string()).collect::<HashSet<_>>(),
         max_age_secs: 600,
         max_leverage: 20,
         x: x.clone(),
         resolver: Resolver { model: Some(ModelClient::new(&base, 0.85).unwrap()), max_trade_usd: 100.0, max_leverage: 20 },
-        popdex: venue,
+        accounts,
+        onboarding,
         markets,
         replier: Replier::new(ReplyMode::Post, x),
         claims: Mutex::new(ClaimLog::open(claims).unwrap()),
@@ -520,7 +620,7 @@ impl Venue for Slow {
 async fn authors_run_in_parallel_and_each_in_order() {
     let claims = temp("parallel");
     let venue: Arc<dyn Venue> = Arc::new(Slow(PopdexPaper::new(prices(), 1_000.0), Duration::from_millis(300)));
-    let (app, s) = rig_with(venue, &[ANA, "222"], &claims).await;
+    let (app, s) = rig_with(Some(venue), 1_000.0, &[ANA, "222"], &claims).await;
     add(&s, 1, ANA, "long btc 20$", 4);
     add(&s, 2, "222", "long eth 30$", 3);
     add(&s, 3, ANA, "close btc", 2);
@@ -643,7 +743,8 @@ async fn filtered_stream_rules_are_kept_in_sync() {
         m.rules.push(("old".into(), "@pinbot long (from:1)".into(), Some(filtered::TAG.into())));
         m.rules.push(("theirs".into(), "#something".into(), Some("another use".into())));
     }
-    let wanted = filtered::rules("pinbot", &[ANA.to_string(), "222".to_string()]).unwrap();
+    let wanted: Vec<(String, String)> =
+        filtered::rules("pinbot", &[ANA.to_string(), "222".to_string()]).unwrap().into_iter().map(|r| (r, filtered::TAG.to_string())).collect();
     assert_eq!(wanted.len(), 1);
     let ids = filtered::sync(&x, &wanted).await.unwrap();
     let rules = s.lock().unwrap().rules.clone();
@@ -652,6 +753,15 @@ async fn filtered_stream_rules_are_kept_in_sync() {
     // a restart with the same authors changes nothing
     assert_eq!(filtered::sync(&x, &wanted).await.unwrap(), ids);
     assert_eq!(s.lock().unwrap().rule_changes.len(), 2, "one add and one delete, the first time only");
+
+    // the book follows the users: the link rule always, a trade rule once someone can trade
+    let book = RuleBook::new("pinbot");
+    book.refresh(&x, &[]).await.unwrap();
+    assert_eq!(book.queries(), [filtered::link_rule("pinbot")], "nobody ready: only link posts get through");
+    book.refresh(&x, &["555".to_string()]).await.unwrap();
+    assert!(book.queries()[1].contains("from:555"));
+    let rules = s.lock().unwrap().rules.clone();
+    assert!(rules.iter().all(|r| r.0 == "theirs" || r.1 == book.queries()[0] || r.1 == book.queries()[1]), "the earlier trade rule is gone: {rules:?}");
 }
 
 #[tokio::test]
@@ -660,9 +770,10 @@ async fn the_filtered_stream_delivers_trades_and_a_search_catches_up_after_a_dro
     let (app, s) = rig(1_000.0, &claims).await;
     let base = s.lock().unwrap().base.clone();
     let x = XApi::new(&base, creds(), Some(BEARER.into())).unwrap();
-    let queries = filtered::rules("pinbot", &[ANA.to_string()]).unwrap();
-    let ids = filtered::sync(&x, &queries).await.unwrap();
-    let rule = ids.iter().next().unwrap().clone();
+    let book = Arc::new(RuleBook::new("pinbot"));
+    book.refresh(&x, &[ANA.to_string()]).await.unwrap();
+    let queries = book.queries();
+    let rule = s.lock().unwrap().rules.iter().find(|r| r.2.as_deref() == Some(filtered::TAG)).unwrap().0.clone();
 
     let line = |id: &str, rule: &str, text: &str| {
         json!({"data": post_json(id, ANA, text), "includes": {"users": [{"id": ANA, "username": "ana"}]}, "matching_rules": [{"id": rule, "tag": filtered::TAG}]})
@@ -676,7 +787,8 @@ async fn the_filtered_stream_delivers_trades_and_a_search_catches_up_after_a_dro
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     let links = Arc::new(Mutex::new(Vec::new()));
     let l = links.clone();
-    let runner = tokio::spawn(async move { filtered::run(&x, BEARER, ids, tx, move |link| l.lock().unwrap().push(link)).await });
+    let b = book.clone();
+    let runner = tokio::spawn(async move { filtered::run(&x, BEARER, b, tx, move |link| l.lock().unwrap().push(link)).await });
     let mut handled = Vec::new();
     while let Some(m) = rx.recv().await {
         handled.push(app.dispatch(m).await.unwrap());
@@ -699,9 +811,244 @@ async fn the_filtered_stream_delivers_trades_and_a_search_catches_up_after_a_dro
     assert_eq!(replies(&s)[1], (missed, "Closed BTC on PopDEX paper: sold 0.0003 at ~60,000.".into()));
     let m = s.lock().unwrap();
     assert_eq!(m.search_returned, 2, "only trades from allowed authors are read");
-    assert_eq!(m.searches[0]["query"], queries[0]);
+    assert_eq!(
+        (m.searches[0]["query"].as_str(), m.searches[1]["query"].as_str()),
+        (queries[0].as_str(), queries[1].as_str()),
+        "the link rule and the trade rule"
+    );
     assert_eq!(m.replies.len(), 2, "no reply to chatter");
     drop(m);
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+async fn the_smallest_trade_counts_after_rounding_to_the_lot() {
+    let claims = temp("min");
+    let (app, s) = rig(1_000.0, &claims).await;
+    let id = add(&s, 1, ANA, "@pinbot long btc 15$", 1);
+    let r = app.dispatch(pushed(&id, ANA, "@pinbot long btc 15$")).await.unwrap().unwrap();
+    assert_eq!(
+        r, "Not executed: the smallest BTC trade is $15; BTC trades in steps of $6.00 at this price, so use $18.00 or more.",
+        "$15 of BTC rounds down to $12"
+    );
+    let id = add(&s, 2, ANA, "@pinbot short eth 16$", 1);
+    let r = app.dispatch(pushed(&id, ANA, "@pinbot short eth 16$")).await.unwrap().unwrap();
+    assert_eq!(r, "Short ETH $16.00 at 1x on PopDEX paper: sold 0.005 at ~3,000.", "$15.00 after rounding is enough");
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+async fn each_user_trades_only_their_own_account() {
+    let claims = temp("own");
+    let (app, s) = rig_with(None, 1_000.0, &[ANA, "222"], &claims).await;
+    let a = add(&s, 1, ANA, "@pinbot long btc 20$", 2);
+    assert!(app.dispatch(pushed(&a, ANA, "@pinbot long btc 20$")).await.unwrap().unwrap().starts_with("Long BTC"));
+    let b = add(&s, 2, "222", "@pinbot close btc", 1);
+    assert_eq!(
+        app.dispatch(pushed(&b, "222", "@pinbot close btc")).await.unwrap().unwrap(),
+        "Not executed: there is no open BTC position.",
+        "Ana's position is not 222's"
+    );
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+async fn link_codes_are_single_use_and_need_the_wallet_to_confirm() {
+    let claims = temp("link");
+    let (app, _s) = rig_with(None, 1_000.0, &[], &claims).await;
+    let ob = app.onboarding.clone();
+    let now = pinmaker_popdex::ws::now_ms();
+    let (alice, bob) = (wallet_of("a11ce"), wallet_of("b0b"));
+    let code = ob.link_code(&alice, now).unwrap()["code"].as_str().unwrap().to_string();
+    let post = format!("@pinbot #pinlink {code}");
+    assert_eq!(ob.offer_link("@pinbot #pinlink ABCDEFGHJK", "555", "carol", Some(now), now), None, "a guessed code does nothing");
+    assert_eq!(ob.offer_link(&post, "555", "carol", Some(now), now).as_deref(), Some(alice.as_str()));
+    assert_eq!(ob.offer_link(&post, "666", "mallory", Some(now), now), None, "a code works once");
+    let me = ob.status(&alice, now);
+    assert_eq!((me["x"].clone(), me["x_pending"]["handle"].clone()), (Value::Null, json!("carol")), "posted, but not linked until the wallet says so");
+    assert_eq!(ob.confirm_link(&alice, now).unwrap()["x"]["handle"], "carol");
+    assert!(ob.confirm_link(&alice, now).is_err(), "nothing left to confirm");
+    // the same X account proving itself for another wallet moves there
+    let code = ob.link_code(&bob, now).unwrap()["code"].as_str().unwrap().to_string();
+    ob.offer_link(&format!("@pinbot #pinlink {code}"), "555", "carol", Some(now), now).unwrap();
+    ob.confirm_link(&bob, now).unwrap();
+    assert_eq!((ob.status(&alice, now)["x"].clone(), ob.status(&bob, now)["x"]["handle"].clone()), (Value::Null, json!("carol")), "one X account, one wallet");
+    // a code from before the post was written, or for an account not on the list, does nothing
+    let late = ob.link_code(&alice, now).unwrap()["code"].as_str().unwrap().to_string();
+    assert_eq!(ob.offer_link(&format!("@pinbot #pinlink {late}"), "555", "carol", Some(now - 120_000), now), None, "the post is older than the code");
+    let only = Onboarding::new(
+        app.accounts.users.clone(),
+        Arc::new(MasterKey::from_bytes(&MASTER).unwrap()),
+        RestClient::with_base("http://127.0.0.1:9", shared_budget(10)).unwrap(),
+        Network::Testnet,
+        None,
+        "pinbot",
+        30,
+        Linkers::Only(HashSet::from(["777".to_string()])),
+    );
+    let c = only.link_code(&alice, now).unwrap()["code"].as_str().unwrap().to_string();
+    assert_eq!(only.offer_link(&format!("@pinbot #pinlink {c}"), "555", "carol", Some(now), now), None, "not on MVP_ALLOWED_AUTHORS");
+    // a link post is never a trade and never answered
+    assert_eq!(app.dispatch(pushed(&snowflake(1, 1), "555", "@pinbot #pinlink ABCDEFGHJK long btc 20$")).await.unwrap(), None);
+    let _ = std::fs::remove_file(&claims);
+}
+
+struct Http {
+    base: String,
+    cookie: Option<String>,
+    http: reqwest::Client,
+}
+
+impl Http {
+    async fn get(&self, path: &str) -> (u16, Value) {
+        let mut rb = self.http.get(format!("{}/api{path}", self.base));
+        if let Some(c) = &self.cookie {
+            rb = rb.header("cookie", c);
+        }
+        let r = rb.send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn post_with(&self, path: &str, body: Value, header: bool, origin: &str) -> (u16, Value, Option<String>) {
+        let mut rb = self.http.post(format!("{}/api{path}", self.base)).header("origin", origin).json(&body);
+        if header {
+            rb = rb.header("x-pinmaker", "1");
+        }
+        if let Some(c) = &self.cookie {
+            rb = rb.header("cookie", c);
+        }
+        let r = rb.send().await.unwrap();
+        let set = r.headers().get("set-cookie").and_then(|v| v.to_str().ok()).map(str::to_string);
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null), set)
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        let (s, v, _) = self.post_with(path, body, true, &self.base.clone()).await;
+        (s, v)
+    }
+}
+
+fn sign_action(key: &PrivateKeySigner, call: &Value, nonce: u64, chain: u64) -> String {
+    let action = UserAction {
+        targetChainId: Network::Testnet.chain_id(),
+        to: call["to"].as_str().unwrap().parse::<Address>().unwrap(),
+        nonce,
+        gasLimit: eip712::DEFAULT_GAS_LIMIT,
+        data: call["data"].as_str().unwrap().parse::<Bytes>().unwrap(),
+    };
+    let sig = key.sign_hash_sync(&eip712::signing_hash(&action, chain)).unwrap();
+    format!("0x{}", hex::encode(sig.as_bytes()))
+}
+
+#[tokio::test]
+async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
+    let claims = temp("onboard");
+    let (app, s) = rig(1_000.0, &claims).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site_url = format!("http://{}", listener.local_addr().unwrap());
+    let site = Arc::new(Site::new(app.onboarding.clone(), &[9u8; 32], &site_url, json!({"bot": "pinbot"})));
+    tokio::spawn(async move { axum::serve(listener, web::router(site).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+    let mut web = Http { base: site_url.clone(), cookie: None, http: reqwest::Client::new() };
+    let user = PrivateKeySigner::random();
+    let wallet = format!("{:#x}", user.address());
+
+    // 1. sign in with the wallet
+    let (_, n) = web.get(&format!("/auth/nonce?address={wallet}")).await;
+    assert_eq!(n["address"].as_str().unwrap(), user.address().to_checksum(None), "the message gets the checksummed address");
+    let message = format!(
+        "{} wants you to sign in with your Ethereum account:\n{}\n\nSign in to Pinmaker.\n\nURI: {site_url}\nVersion: 1\nChain ID: 1\nNonce: {}\nIssued At: {}",
+        n["domain"].as_str().unwrap(),
+        n["address"].as_str().unwrap(),
+        n["nonce"].as_str().unwrap(),
+        format_time(now_secs())
+    );
+    let signature = format!("0x{}", hex::encode(user.sign_message_sync(message.as_bytes()).unwrap().as_bytes()));
+    let body = json!({"message": message, "signature": signature});
+    assert_eq!(web.post_with("/auth/sign-in", body.clone(), false, &site_url).await.0, 403, "writes need the x-pinmaker header");
+    assert_eq!(web.post_with("/auth/sign-in", body.clone(), true, "https://evil.example").await.0, 403, "and this site's origin");
+    let (status, me, cookie) = web.post_with("/auth/sign-in", body.clone(), true, &site_url).await;
+    assert_eq!((status, me["wallet"].as_str()), (200, Some(wallet.as_str())));
+    let cookie = cookie.unwrap();
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"), "{cookie}");
+    assert_eq!(web.post_with("/auth/sign-in", body, true, &site_url).await.0, 401, "a nonce signs in once");
+    assert_eq!(web.get("/me").await.0, 401, "no cookie, no session");
+    web.cookie = Some(cookie.split(';').next().unwrap().to_string());
+    assert_eq!(web.get("/me").await.1["wallet"].as_str(), Some(wallet.as_str()));
+
+    // 2. link X: the post proves the account, the wallet confirms it
+    let (_, code) = web.post("/link/code", json!({})).await;
+    let text = code["text"].as_str().unwrap().to_string();
+    assert!(text.starts_with("@pinbot #pinlink "), "{text}");
+    let link_post = MentionRef { author_handle: "carol".into(), ..pushed(&snowflake(1, 1), "555", &text) };
+    assert_eq!(app.dispatch(link_post).await.unwrap(), None, "a link post is never answered");
+    assert_eq!(web.get("/me").await.1["x_pending"]["handle"], "carol");
+    assert_eq!(web.post("/link/confirm", json!({})).await.1["x"]["handle"], "carol");
+    let trade = || pushed(&snowflake(9, 0), "555", "@pinbot long eth 30$");
+    assert_eq!(
+        app.dispatch(trade()).await.unwrap().unwrap(),
+        "Not executed: PopDEX access is not approved; approve it on the Pinmaker site.",
+        "linked, not set up yet: a try at a trade gets the reason"
+    );
+
+    // 3. the trading agent: only the prepared call can be signed, only by this wallet
+    let (_, prep) = web.post("/agent/prepare", json!({})).await;
+    let step = prep["step"].clone();
+    assert_eq!((step["kind"].as_str(), step["call"]["to"].as_str()), (Some("approve_agent"), Some("0x0000000000000000000000000000000000001008")));
+    let call = step["call"].clone();
+    assert_eq!(
+        web.post("/tx/typed-data", json!({"to": call["to"], "data": "0x1234", "nonce": 0, "signature_chain_id": 1})).await.0,
+        400,
+        "not a prepared call"
+    );
+    let (st, typed) = web.post("/tx/typed-data", json!({"to": call["to"], "data": call["data"], "nonce": 3, "signature_chain_id": 1})).await;
+    assert_eq!((st, typed["primaryType"].as_str()), (200, Some("UserAction")));
+    let other = PrivateKeySigner::random();
+    let tx = |sig: String| json!({"to": call["to"], "data": call["data"], "nonce": 3, "signature_chain_id": 1, "signature": sig});
+    assert_eq!(web.post("/tx/encode", tx(sign_action(&other, &call, 3, 1))).await.0, 400, "signed by another wallet");
+    let (st, enc) = web.post("/tx/encode", tx(sign_action(&user, &call, 3, 1))).await;
+    assert!(st == 200 && enc["raw"].as_str().unwrap().starts_with("0x7f"), "{enc}");
+    // the page sent it; PopDEX now lists the agent
+    let agent = step["agent"].as_str().unwrap().to_string();
+    let listed = json!({"agent": agent, "expiresAt": (pinmaker_popdex::ws::now_ms() + 30 * 86_400_000).to_string(), "name": "PINMAKER", "isExpired": false, "agentType": "0"});
+    s.lock().unwrap().pd_agents.insert(wallet.clone(), vec![listed]);
+    let (_, me) = web.post("/confirm", json!({})).await;
+    assert_eq!((me["agent"]["status"].as_str(), me["ready"].as_bool()), (Some("active"), Some(false)), "the fee is not authorized yet");
+    assert_eq!(web.post("/agent/prepare", json!({})).await.1["step"], Value::Null, "nothing more to sign");
+
+    // 4. the fee: exactly our rate, futures only
+    let (_, fee) = web.post("/fee/prepare", json!({})).await;
+    assert_eq!((fee["step"]["kind"].as_str(), fee["step"]["call"]["to"].as_str()), (Some("authorize_fee"), Some("0x0000000000000000000000000000000000001012")));
+    s.lock().unwrap().pd_builders.insert(wallet.clone(), vec![json!({"builderWalletId": BUILDER, "spotMaxFeeRate": "0", "futuresMaxFeeRate": "0.001"})]);
+    let (_, me) = web.post("/confirm", json!({})).await;
+    assert_eq!((me["fee"]["authorized"].as_bool(), me["ready"].as_bool()), (Some(true), Some(true)));
+
+    // 5. her venue is warm and her trade runs on her own account
+    assert_eq!(app.accounts.sync(pinmaker_popdex::ws::now_ms()), 2, "Ana and Carol");
+    assert_eq!(app.dispatch(trade()).await.unwrap().unwrap(), "Long ETH $30.00 at 1x on PopDEX paper: bought 0.009 at ~3,001.");
+    // the agent key is on disk only sealed
+    let u = app.accounts.users.get(&wallet).unwrap();
+    let key = Onboarding::open_agent(&MasterKey::from_bytes(&MASTER).unwrap(), &u).unwrap();
+    assert_eq!(format!("{:#x}", key.address()), agent);
+    let file = std::fs::read_to_string(claims.with_extension("users.json")).unwrap();
+    assert!(!file.contains(&hex::encode(key.to_bytes())), "the private key never appears in the store");
+    let audit = std::fs::read_to_string(claims.with_extension("audit.log")).unwrap();
+    assert!(audit.contains("agent.created") && audit.contains("x.linked") && !audit.contains(&hex::encode(key.to_bytes())));
+
+    // 6. leaving: revoke the agent and the fee, then the key is dropped
+    let (_, leave) = web.post("/leave/prepare", json!({})).await;
+    let kinds: Vec<&str> = leave["calls"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["revoke_agent", "revoke_fee"]);
+    {
+        let mut m = s.lock().unwrap();
+        m.pd_agents.insert(wallet.clone(), vec![]);
+        m.pd_builders.insert(wallet.clone(), vec![]);
+    }
+    let (_, me) = web.post("/confirm", json!({})).await;
+    assert_eq!((me["agent"]["status"].as_str(), me["fee"]["authorized"].as_bool(), me["ready"].as_bool()), (Some("revoked"), Some(false), Some(false)));
+    assert!(app.accounts.users.get(&wallet).unwrap().agent.unwrap().sealed.is_none(), "the revoked key is gone from the store");
+    assert_eq!(app.accounts.sync(pinmaker_popdex::ws::now_ms()), 1);
+    let again = pushed(&snowflake(10, 0), "555", "@pinbot long eth 30$");
+    assert!(app.dispatch(again).await.unwrap().unwrap().starts_with("Not executed: PopDEX access is not approved"));
     let _ = std::fs::remove_file(&claims);
 }
 

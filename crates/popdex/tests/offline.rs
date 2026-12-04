@@ -66,7 +66,7 @@ fn a_cancel_only_signer_signs_cancels_and_nothing_else() {
     let q = [NewQuote { client_id: id, side: 1, px: 61000.0, sz: 0.0004 }];
     for refused in [
         calls::batch_place_post_only(USER, &btc, &q).unwrap(),
-        calls::reduce_only_market(USER, &btc, id, -1, 0.0004, "0.01").unwrap(),
+        calls::reduce_only_market(USER, &btc, id, -1, 0.0004, "0.01", None).unwrap(),
         calls::update_leverage(USER, 20000, 3),
     ] {
         let err = s.sign(&refused, 3, GAS).unwrap_err();

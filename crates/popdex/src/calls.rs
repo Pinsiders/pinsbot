@@ -1,12 +1,14 @@
 //! Calldata for the calls Pinmaker makes. Agent-signed: batch place (post-only), batch
-//! cancel, cancel all, reduce-only market exit, leverage. Wallet-signed setup calls
-//! (approve, revoke and rotate agents) are built here too but never go through the agent
-//! signer.
+//! cancel, cancel all, market orders (with an optional Builder fee), leverage. Wallet-signed
+//! setup calls (approve, revoke and rotate agents; authorize and revoke the Builder fee) are
+//! built here too but never go through the agent signer.
 
 use alloy_primitives::{Address, B64, B256, Bytes, U256};
 use alloy_sol_types::SolCall;
 
-use crate::abi::{BatchPlaceOrderItem, IAccount, IOrder, IReferral, IUserConfig, OptionalBool, OptionalCategory, OptionalOrderCategory, UpdateLeverageRequest};
+use crate::abi::{
+    BatchPlaceOrderItem, IAccount, IBuilder, IOrder, IReferral, IUserConfig, OptionalBool, OptionalCategory, OptionalOrderCategory, UpdateLeverageRequest,
+};
 use crate::config::precompile;
 use crate::error::{Error, Result};
 use crate::fixed::{dec_to_u256, f64_to_u256};
@@ -16,6 +18,19 @@ use crate::order_params::{Function, OrderParams, category, side};
 pub struct Call {
     pub to: Address,
     pub data: Bytes,
+}
+
+/// A Builder fee on an order: the Builder's address and the rate it charges on each fill, as
+/// an 18-decimal fraction (1e15 = 0.1%). The rate must be at or below the cap the user's
+/// main wallet granted with `authorizeBuilder`; PopDEX refuses the order otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuilderFee {
+    pub builder: Address,
+    pub rate: U256,
+}
+
+fn builder_args(fee: Option<BuilderFee>) -> (Address, U256) {
+    fee.map_or((Address::ZERO, U256::ZERO), |f| (f.builder, f.rate))
 }
 
 /// What the client needs to know about a market to encode orders.
@@ -111,7 +126,8 @@ pub fn cancel_all(account: Address, symbol_id: u16) -> Call {
 /// A market order that may open a position (a trade the user asked for), with a slippage cap
 /// (e.g. "0.01" = 1%) and STP CancelMaker so it cancels our own resting quote instead of
 /// trading with it.
-pub fn market_order(account: Address, m: &MarketRef, client_id: B256, side_: i8, qty: f64, slippage: &str) -> Result<Call> {
+pub fn market_order(account: Address, m: &MarketRef, client_id: B256, side_: i8, qty: f64, slippage: &str, fee: Option<BuilderFee>) -> Result<Call> {
+    let (builder, builder_fee_rate) = builder_args(fee);
     let data = IOrder::placeOrderCall {
         account,
         clientOrderId: client_id,
@@ -120,8 +136,8 @@ pub fn market_order(account: Address, m: &MarketRef, client_id: B256, side_: i8,
         price: U256::ZERO,
         qty: f64_to_u256(qty, m.qty_decimals)?,
         slippage: dec_to_u256(slippage)?,
-        builder: Address::ZERO,
-        builderFeeRate: U256::ZERO,
+        builder,
+        builderFeeRate: builder_fee_rate,
     }
     .abi_encode();
     Ok(Call { to: precompile::ORDER, data: data.into() })
@@ -129,7 +145,8 @@ pub fn market_order(account: Address, m: &MarketRef, client_id: B256, side_: i8,
 
 /// Emergency exit: reduce-only market order with a slippage cap (e.g. "0.01" = 1%),
 /// STP CancelMaker so it cancels our own resting quote instead of trading with it.
-pub fn reduce_only_market(account: Address, m: &MarketRef, client_id: B256, side_: i8, qty: f64, slippage: &str) -> Result<Call> {
+pub fn reduce_only_market(account: Address, m: &MarketRef, client_id: B256, side_: i8, qty: f64, slippage: &str, fee: Option<BuilderFee>) -> Result<Call> {
+    let (builder, builder_fee_rate) = builder_args(fee);
     let data = IOrder::placeOrderCall {
         account,
         clientOrderId: client_id,
@@ -138,8 +155,8 @@ pub fn reduce_only_market(account: Address, m: &MarketRef, client_id: B256, side
         price: U256::ZERO,
         qty: f64_to_u256(qty, m.qty_decimals)?,
         slippage: dec_to_u256(slippage)?,
-        builder: Address::ZERO,
-        builderFeeRate: U256::ZERO,
+        builder,
+        builderFeeRate: builder_fee_rate,
     }
     .abi_encode();
     Ok(Call { to: precompile::ORDER, data: data.into() })
@@ -169,6 +186,23 @@ pub fn revoke_agent(agent: Address) -> Call {
 pub fn replace_agent(old_agent: Address, new_agent: Address, expires_at_ms: u64, initial_nonce: u64) -> Call {
     let data = IAccount::replaceAgentCall { oldAgent: old_agent, newAgent: new_agent, expiresAt: expires_at_ms, initialNonce: initial_nonce }.abi_encode();
     Call { to: precompile::ACCOUNT, data: data.into() }
+}
+
+/// Wallet-signed: set this account's agent to expire at `new_expires_at_ms` (renewal).
+pub fn update_agent_expiration(agent: Address, new_expires_at_ms: u64) -> Call {
+    Call { to: precompile::ACCOUNT, data: IAccount::updateAgentExpirationCall { agent, newExpiresAt: new_expires_at_ms }.abi_encode().into() }
+}
+
+/// Wallet-signed: let `builder` charge at most `futures_max_fee_rate` (18-decimal fraction)
+/// on this account's futures orders. The spot cap is 0: Pinmaker places no spot orders.
+pub fn authorize_builder(builder: Address, futures_max_fee_rate: U256) -> Call {
+    let data = IBuilder::authorizeBuilderCall { builder, spotMaxFeeRate: U256::ZERO, futuresMaxFeeRate: futures_max_fee_rate }.abi_encode();
+    Call { to: precompile::BUILDER, data: data.into() }
+}
+
+/// Wallet-signed: stop `builder` from charging fees on new orders.
+pub fn revoke_builder(builder: Address) -> Call {
+    Call { to: precompile::BUILDER, data: IBuilder::revokeBuilderCall { builder }.abi_encode().into() }
 }
 
 /// Referral code as PopDEX stores it: `^[0-9A-Z]{1,8}$`, ASCII, right-padded to 8 bytes.
