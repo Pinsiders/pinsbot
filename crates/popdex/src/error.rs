@@ -16,7 +16,7 @@ pub enum Error {
     RateLimited(f64),
     #[error("request skipped: optional call while the IP weight budget is near its limit")]
     BudgetSkipped,
-    #[error("sending transactions is locked (set REDART_ALLOW_SEND to the network name to unlock)")]
+    #[error("sending transactions is locked (set BOT_ALLOW_SEND to the network name to unlock)")]
     SendLocked,
     #[error("signer refused: {0}")]
     SignerRefused(String),

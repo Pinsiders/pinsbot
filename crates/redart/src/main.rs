@@ -49,17 +49,17 @@ async fn health(State(s): State<Arc<Shared>>) -> Json<Value> {
 }
 
 /// The bot's user id, from the keys themselves. Refuses to start when the keys belong to
-/// another account than REDART_BOT_HANDLE (replies would come from the wrong account).
+/// another account than THE_BOT_HANDLE (replies would come from the wrong account).
 async fn bot_account(x: &XApi, cfg: &Config) -> Result<String, String> {
     let mut last = String::new();
     for attempt in 1..=3 {
         match x.me().await {
             Ok((id, username)) => {
                 if !username.eq_ignore_ascii_case(&cfg.bot_handle) {
-                    return Err(format!("the X keys belong to @{username}, not @{} (REDART_BOT_HANDLE)", cfg.bot_handle));
+                    return Err(format!("the X keys belong to @{username}, not @{} (THE_BOT_HANDLE)", cfg.bot_handle));
                 }
                 if cfg.bot_user_id.as_deref().is_some_and(|set| set != id) {
-                    return Err(format!("REDART_BOT_USER_ID is not @{username}'s id ({id})"));
+                    return Err(format!("THE_BOT_USER_ID is not @{username}'s id ({id})"));
                 }
                 return Ok(id);
             }
@@ -72,10 +72,10 @@ async fn bot_account(x: &XApi, cfg: &Config) -> Result<String, String> {
     }
     match &cfg.bot_user_id {
         Some(id) => {
-            tracing::warn!("could not check the X keys ({last}); using REDART_BOT_USER_ID {id}");
+            tracing::warn!("could not check the X keys ({last}); using THE_BOT_USER_ID {id}");
             Ok(id.clone())
         }
-        None => Err(format!("could not read the bot account from the X keys ({last}); set REDART_BOT_USER_ID or check the keys")),
+        None => Err(format!("could not read the bot account from the X keys ({last}); set THE_BOT_USER_ID or check the keys")),
     }
 }
 
@@ -314,7 +314,7 @@ async fn main() -> Result<(), String> {
         replier: Replier::new(cfg.reply_mode, x.clone()),
         claims: Mutex::new(claims),
         health: Mutex::new(Health::default()),
-        // on start only the last REDART_MAX_AGE_SECS are read: nothing older is executed anyway
+        // on start only the last BOT_MAX_AGE_SECS are read: nothing older is executed anyway
         since: Mutex::new(Since::Time(now_secs() - cfg.max_age_secs)),
         resume_at_ms: Mutex::new(0),
         queues: Mutex::new(Default::default()),
@@ -373,7 +373,7 @@ async fn main() -> Result<(), String> {
     }
 
     let secret = match &cfg.session_secret {
-        Some(s) => hex::decode(s.0.trim()).map_err(|_| "REDART_SESSION_SECRET is not hex".to_string())?,
+        Some(s) => hex::decode(s.0.trim()).map_err(|_| "BOT_SESSION_SECRET is not hex".to_string())?,
         None => random_bytes::<32>()?.to_vec(),
     };
     let site_config = json!({

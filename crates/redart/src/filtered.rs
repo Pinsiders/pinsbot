@@ -44,7 +44,7 @@ pub enum Match {
     /// An action word and a market: only posts that can run as written (the default).
     ActionAndMarket,
     /// An action word or a market: posts missing one of them too, for the local model to
-    /// fill (only when `REDART_MODEL_URL` is set).
+    /// fill (only when `BOT_MODEL_URL` is set).
     Either,
 }
 

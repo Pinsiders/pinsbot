@@ -1,11 +1,11 @@
 //! The JSON API the site (`apps/web`, Next.js) uses for onboarding (`onboarding.rs` for PopDEX
-//! proxies `/api` here, so to the browser it is one origin: `REDART_PUBLIC_URL`. Served by the
+//! proxies `/api` here, so to the browser it is one origin: `BOT_PUBLIC_URL`. Served by the
 //! same Axum server as `/health`.
 //!
 //! Security:
 //! - Session: an HMAC-signed token in an HttpOnly, SameSite=Strict cookie (Secure on https).
 //! - Writes (every POST) need the `x-redart: 1` header and, when the browser sends one, an
-//!   Origin equal to `REDART_PUBLIC_URL`. A cross-site page can send neither without CORS, which
+//!   Origin equal to `BOT_PUBLIC_URL`. A cross-site page can send neither without CORS, which
 //!   is never enabled.
 //! - Responses are never cached or framed, and never sniffed as another type.
 //! - "Connect X" (`xlogin.rs`): the callback is matched to the flow the signed-in wallet
@@ -13,7 +13,7 @@
 //!   the same `state`, sent on X's redirect back).
 //! - Bodies are capped at 16 KB; sign-in, X connections and setup steps are rate limited, per
 //!   client address. The address comes from the proxy's `X-Real-IP` / `X-Forwarded-For` only
-//!   when the request came from this machine or `REDART_TRUST_PROXY` is on (a deployment
+//!   when the request came from this machine or `BOT_TRUST_PROXY` is on (a deployment
 //!   where only the reverse proxy can reach this server).
 
 use std::collections::HashMap;
@@ -61,7 +61,7 @@ fn now_ms() -> i64 {
 }
 
 impl Site {
-    /// `public_url` is the site's own address (`REDART_PUBLIC_URL`); `config` is what the page
+    /// `public_url` is the site's own address (`BOT_PUBLIC_URL`); `config` is what the page
     /// shows (fee, limits, network, bot).
     pub fn new(ob: Arc<Onboarding>, x: Arc<XLogin>, session_secret: &[u8], public_url: &str, config: Value) -> Self {
         let origin = public_url.trim_end_matches('/').to_string();
@@ -158,7 +158,7 @@ impl FromRequestParts<Arc<Site>> for SameSite {
 }
 
 /// The client's address: the connection's, or, when the connection is a trusted proxy (this
-/// machine, or any peer with `REDART_TRUST_PROXY`), its `X-Real-IP` or first
+/// machine, or any peer with `BOT_TRUST_PROXY`), its `X-Real-IP` or first
 /// `X-Forwarded-For` entry.
 fn peer(site: &Site, ci: &ConnectInfo<SocketAddr>, headers: &HeaderMap) -> String {
     let ip = ci.0.ip();

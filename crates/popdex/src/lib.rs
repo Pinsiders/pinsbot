@@ -5,7 +5,7 @@
 //!   and account channels (orders, fills, positions).
 //! - Writes: calldata for the Order and UserConfig precompiles, signed by an agent key
 //!   whose signer refuses anything but trading calls for its own account. Sending is
-//!   locked unless `REDART_ALLOW_SEND` names the network (see [`rpc::SendGate`]).
+//!   locked unless `BOT_ALLOW_SEND` names the network (see [`rpc::SendGate`]).
 
 pub mod abi;
 pub mod book;

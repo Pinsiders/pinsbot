@@ -11,7 +11,7 @@ use crate::config::{Network, precompile};
 use crate::error::{Error, Result};
 use crate::rest::{SharedBudget, header_u32};
 
-/// Sending is locked unless `REDART_ALLOW_SEND` equals the network's name ("testnet"
+/// Sending is locked unless `BOT_ALLOW_SEND` equals the network's name ("testnet"
 /// or "mainnet"). The owner's rule: nothing is sent without an explicit go.
 #[derive(Debug, Clone, Copy)]
 pub struct SendGate {
@@ -24,7 +24,7 @@ impl SendGate {
         Self { network, unlocked: false }
     }
     pub fn from_env(network: Network) -> Self {
-        Self::from_value(network, std::env::var("REDART_ALLOW_SEND").ok().as_deref())
+        Self::from_value(network, std::env::var("BOT_ALLOW_SEND").ok().as_deref())
     }
     /// The rule itself: unlocked only when the value names exactly this network.
     pub fn from_value(network: Network, value: Option<&str>) -> Self {

@@ -1,13 +1,13 @@
 // The redart site. It talks to the Rust server only through /api, proxied below, so the
 // session cookie, the same-origin check and the wallet sign-in all live on this site's own
-// address (REDART_PUBLIC_URL on the server). The wallet's setup actions go straight from the
+// address (BOT_PUBLIC_URL on the server). The wallet's setup actions go straight from the
 
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // In production the reverse proxy (deploy/Caddyfile) sends /api straight to the server; this
 // rewrite serves development and setups without it. It is fixed at build time.
-const api = process.env.REDART_API_URL ?? 'http://127.0.0.1:8080';
+const api = process.env.BOT_API_URL ?? 'http://127.0.0.1:8080';
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const dev = process.env.NODE_ENV !== 'production';
 const popdexRpc = ['https://api.popdex.xyz', 'https://testnet-api.popdex.xyz'];

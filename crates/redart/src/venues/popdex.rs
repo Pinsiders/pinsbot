@@ -57,7 +57,7 @@ pub struct PopdexLive {
 
 impl PopdexLive {
     /// One user's account, traded by their own agent `key` (approved for that account only).
-    /// Sending also needs `REDART_ALLOW_SEND=<network>`; without it every order is refused
+    /// Sending also needs `BOT_ALLOW_SEND=<network>`; without it every order is refused
     /// by the PopDEX client's send gate.
     /// `budget` is PopDEX's request budget for this IP, shared by every user's venue.
     pub fn new(
@@ -146,7 +146,7 @@ impl PopdexLive {
         let tx = self.signer.sign(&call, nonce, GAS).map_err(|e| e.to_string())?;
         match self.rpc.send_raw(&tx.raw).await {
             Ok(_) => {}
-            Err(PdError::SendLocked) => return Err("sending is locked on this server (REDART_ALLOW_SEND)".into()),
+            Err(PdError::SendLocked) => return Err("sending is locked on this server (BOT_ALLOW_SEND)".into()),
             Err(e) => return Err(e.to_string()),
         }
         let hash = tx.hash;

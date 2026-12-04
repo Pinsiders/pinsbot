@@ -2,7 +2,7 @@
 //! happens, so nothing is polled on the fast path.
 //!
 //! - Subscriptions: `post.mention.create` (the bot's handle in a post's text) and, unless
-//!   `REDART_STREAM_REPLIES=off`, `post.reply.create` (a reply addressed to the bot; X does not
+//!   `BOT_STREAM_REPLIES=off`, `post.reply.create` (a reply addressed to the bot; X does not
 //!   count the automatic "Replying to" handles as a mention). Both filter on the bot's user
 //!   id. They are private events, so they are created with the bot's own user token. They
 //!   never expire and are reused on the next start (matched by event type and user id).

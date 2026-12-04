@@ -2,7 +2,7 @@
 //! earlier codebase's store.
 //!
 //! - Each secret gets its own random 256-bit data key (DEK). The secret is sealed with the
-//!   DEK, and the DEK is sealed with the master key (KEK) from `REDART_MASTER_KEY`.
+//!   DEK, and the DEK is sealed with the master key (KEK) from `BOT_MASTER_KEY`.
 //! - Both seals bind associated data (wallet, agent address, role), so a sealed key copied
 //!   onto another user fails to open.
 //! - Nothing here ever logs or formats key material; buffers holding it are zeroized.

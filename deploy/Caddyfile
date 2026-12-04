@@ -3,7 +3,7 @@
 #
 # /api goes straight to the server, everything else to the site. /health is not exposed.
 
-{$REDART_DOMAIN} {
+{$BOT_DOMAIN} {
 	encode zstd gzip
 
 	header {

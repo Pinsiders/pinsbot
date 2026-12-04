@@ -21,12 +21,12 @@ services:
     env_file: .env
     environment:
       # inside the compose network only; never published on the host
-      REDART_BIND: 0.0.0.0:8080
-      REDART_TRUST_PROXY: "on"
-      REDART_USERS_FILE: /data/users.json
-      REDART_AUDIT_FILE: /data/audit.log
-      REDART_STATE_FILE: /data/state.log
-      REDART_PUBLIC_URL: https://${REDART_DOMAIN:?set REDART_DOMAIN in .env}
+      BOT_BIND: 0.0.0.0:8080
+      BOT_TRUST_PROXY: "on"
+      BOT_USERS_FILE: /data/users.json
+      BOT_AUDIT_FILE: /data/audit.log
+      BOT_STATE_FILE: /data/state.log
+      BOT_PUBLIC_URL: https://${BOT_DOMAIN:?set BOT_DOMAIN in .env}
     volumes:
       - redart-data:/data
     restart: unless-stopped
@@ -38,8 +38,8 @@ services:
       context: .
       dockerfile: deploy/web.Dockerfile
       args:
-        REDART_API_URL: http://server:8080
-        REDART_SITE_URL: https://${REDART_DOMAIN:?set REDART_DOMAIN in .env}
+        BOT_API_URL: http://server:8080
+        BOT_SITE_URL: https://${BOT_DOMAIN:?set BOT_DOMAIN in .env}
     depends_on:
       - server
     restart: unless-stopped
@@ -52,7 +52,7 @@ services:
       - "443:443"
       - "443:443/udp"
     environment:
-      REDART_DOMAIN: ${REDART_DOMAIN:?set REDART_DOMAIN in .env}
+      BOT_DOMAIN: ${BOT_DOMAIN:?set BOT_DOMAIN in .env}
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data

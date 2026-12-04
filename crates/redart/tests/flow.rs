@@ -1104,7 +1104,7 @@ async fn an_x_account_trades_one_wallet_and_only_if_allowed() {
         30,
         Linkers::Only(HashSet::from(["777".to_string()])),
     );
-    assert_eq!(only.link_x(&alice, "555", "carol", now).unwrap_err().status, 403, "not on REDART_ALLOWED_AUTHORS");
+    assert_eq!(only.link_x(&alice, "555", "carol", now).unwrap_err().status, 403, "not on BOT_ALLOWED_AUTHORS");
     // a post that looks like the old link post is just chatter: never a trade, never answered
     assert_eq!(app.dispatch(pushed(&snowflake(1, 1), "555", "@pinbot #redartlink ABCDEFGHJK")).await.unwrap(), None);
     let _ = std::fs::remove_file(&claims);

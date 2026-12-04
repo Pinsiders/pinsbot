@@ -18,11 +18,11 @@ WORKDIR /app
 COPY --from=build /src/target/release/redart /usr/local/bin/redart
 USER redart
 # Reachable only on the compose network: the reverse proxy is the one way in.
-ENV REDART_BIND=0.0.0.0:8080 \
-    REDART_TRUST_PROXY=on \
-    REDART_USERS_FILE=/data/users.json \
-    REDART_AUDIT_FILE=/data/audit.log \
-    REDART_STATE_FILE=/data/state.log \
+ENV BOT_BIND=0.0.0.0:8080 \
+    BOT_TRUST_PROXY=on \
+    BOT_USERS_FILE=/data/users.json \
+    BOT_AUDIT_FILE=/data/audit.log \
+    BOT_STATE_FILE=/data/state.log \
     RUST_LOG=info
 VOLUME ["/data"]
 EXPOSE 8080

@@ -23,7 +23,7 @@ readers or scrapers.
      word (`long`, `short`, `close`) **and** a market the parser reads, comes from a user who
      can trade (`from:<id>`), and is not a repost or a quote. Nothing else is ever
      delivered, so `@bot btc to the moon` or `@bot long day` costs nothing. With the local
-     model on (`REDART_MODEL_URL`), an action word or a market is enough, so the model can
+     model on (`BOT_MODEL_URL`), an action word or a market is enough, so the model can
      fill the other.
    - The rules follow the users: someone who finishes onboarding is added within a second,
      someone who leaves is removed, without a restart.
@@ -31,7 +31,7 @@ readers or scrapers.
      billed.
    - X pushes matches over `GET /2/tweets/search/stream`. After a drop, and at start, recent
      search (`GET /2/tweets/search/recent`) with the same rules covers the gap.
-   - Alternatives (`REDART_MENTIONS`): the Activity API stream (`activity`), which delivers
+   - Alternatives (`BOT_MENTIONS`): the Activity API stream (`activity`), which delivers
      and bills every mention, or the mentions poll alone (`poll`).
 2. **Trade or not:** only a trade gets a reply.
    - A trade is a complete command, or a try at one: at least two of action, market and
@@ -55,9 +55,9 @@ readers or scrapers.
 5. **Smart resolution:**
    - **Leverage left out:** 1x when the size fits the available balance. Otherwise the
      implied leverage `ceil(size / available)` is used, if it is within the venue's maximum
-     and `REDART_MAX_LEVERAGE`; above that the trade is refused with the number it would need.
+     and `BOT_MAX_LEVERAGE`; above that the trade is refused with the number it would need.
    - **Action or market missing:** a small local structured model (`model/`, GLiNER2.5-Decide)
-     may fill it, only above `REDART_MODEL_MIN_CONFIDENCE`. It never supplies a size or leverage
+     may fill it, only above `BOT_MODEL_MIN_CONFIDENCE`. It never supplies a size or leverage
      and never settles a conflict (two markets, two sizes).
    default).
    - `paper`: fills at the live touch from that venue's public price feed, a paper balance
@@ -68,7 +68,7 @@ readers or scrapers.
    - `live` on PopDEX: a market order signed by the user's own agent, carrying redart's
      Builder fee; `close` is a reduce-only market order for the whole position (the fee
      applies there too).
-   - The smallest trade is `REDART_MIN_TRADE_USD` ($15) of position size, checked after the
+   - The smallest trade is `BOT_MIN_TRADE_USD` ($15) of position size, checked after the
      0.1% fee, $15 pays for X's $0.015 per command. The refusal names the smallest amount
      that works at that price.
    - A user set up on one venue who names the other gets the reason and a hint (`add p to
@@ -102,7 +102,7 @@ a "not loaded yet" reply.
   `TECH100` is redart's `US100`.
 - The price feeds follow the markets a post can name today (BTC, ETH, US500, US100).
 - The sizing checks each market's own minimum value and minimum size, raised to
-  `REDART_MIN_TRADE_USD`, and its own leverage limit.
+  `BOT_MIN_TRADE_USD`, and its own leverage limit.
 
 ## Speed
 
@@ -158,7 +158,7 @@ pnpm --dir apps/web dev                         # the site on http://127.0.0.1:3
 
 That runs in paper mode with replies written to the log, with real-time mentions on. Open
 the site at exactly `http://127.0.0.1:3100`: the wallet sign-in is bound to the site's
-address (`REDART_PUBLIC_URL`), and X accepts `127.0.0.1`, not `localhost`, as a local
+address (`BOT_PUBLIC_URL`), and X accepts `127.0.0.1`, not `localhost`, as a local
 callback.
 
 - **The master key:** losing it loses every sealed agent (users approve again); leaking it
@@ -170,16 +170,16 @@ callback.
   - PopDEX: it needs at least $1,000 of equity; the owner claims the fees with
     `withdrawBuilderFee()`.
 - **The site's address:** on your machine the site proxies `/api` to the Rust server
-  (`REDART_API_URL` on the site's side, default `http://127.0.0.1:8080`). On a server, Caddy
+  (`BOT_API_URL` on the site's side, default `http://127.0.0.1:8080`). On a server, Caddy
   sends `/api` to it directly (see Deploy).
 - **Account check:** at start `GET /2/users/me` reads the account the keys belong to. The
-  program refuses to start if it is not `REDART_BOT_HANDLE`.
+  program refuses to start if it is not `THE_BOT_HANDLE`.
 - **Rules:** the program keeps the app's Filtered Stream rules in line with the users (tags
   starting `redart`). It adds what is missing, deletes its own stale rules, and leaves
   other rules alone with a warning, since what they match is delivered and billed too.
   Nothing has to be switched off on exit: the stream bills what it delivers, and with no
   stream open nothing is delivered.
-- **Activity API (`REDART_MENTIONS=activity`):** the program subscribes the app to mentions
+- **Activity API (`BOT_MENTIONS=activity`):** the program subscribes the app to mentions
   and replies for the bot (tag `redart`), or finds the subscriptions from an earlier
   run. To retire them, list them with `GET /2/activity/subscriptions` and delete each with
   `DELETE /2/activity/subscriptions/:id`.
@@ -190,12 +190,12 @@ Posting replies publicly and executing live each need their own lock, on purpose
 
 ```bash
 # public replies
-export REDART_REPLY_MODE=post
-export REDART_X_ALLOW_POST=yourbot    # must equal REDART_BOT_HANDLE
+export BOT_REPLY_MODE=post
+export BOT_X_ALLOW_POST=yourbot    # must equal THE_BOT_HANDLE
 
 # live execution, on each user's own accounts; each venue has its own lock
-export REDART_EXEC_MODE=live
-export REDART_ALLOW_SEND=testnet      # PopDEX: must equal POPDEX_NETWORK
+export BOT_EXEC_MODE=live
+export BOT_ALLOW_SEND=testnet      # PopDEX: must equal POPDEX_NETWORK
 ```
 
 ### All settings
@@ -205,35 +205,35 @@ export REDART_ALLOW_SEND=testnet      # PopDEX: must equal POPDEX_NETWORK
 | `X_API_KEY`, `X_API_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_SECRET` | required | the app's keys and the bot account's tokens (OAuth 1.0a): the account check, post reads, mentions poll, subscriptions, replies |
 | `X_BEARER_TOKEN` | required with a stream | the app's Bearer token: both streams, the rules and the catch-up search |
 | `X_CLIENT_ID`, `X_CLIENT_SECRET` | required | the app's OAuth 2.0 Client ID and Secret, for "Connect X" on the site. Register `https://<your domain>/api/x/callback` (and `http://127.0.0.1:3100/api/x/callback` for local tests) as callback URLs in the app's User authentication settings |
-| `REDART_BOT_HANDLE` | required | bot handle; checked against the keys at start |
-| `REDART_ALLOWED_AUTHORS` | required | X user ids who may link an account (a closed beta), or `*` for anyone. Each linked account trades only its own wallet |
-| `REDART_MASTER_KEY` | required | 64 hex characters; seals the agent keys (`openssl rand -hex 32`) |
-| `REDART_BUILDER_FEE` | `0.001` | PopDEX's fee on each fill as a fraction, 0 to 0.001 (PopDEX's futures maximum, 0.1%); `0` charges none |
-| `REDART_MIN_TRADE_USD` | `15` | the smallest position, after rounding to the lot |
-| `REDART_PUBLIC_URL` | `http://127.0.0.1:3100` | the site as users open it: the wallet sign-in names it, requests must come from it, and Connect X returns to `<it>/api/x/callback`. https, or plain http only on 127.0.0.1 or localhost |
-| `REDART_SESSION_SECRET` | random per start | signs the session cookies (64+ hex characters); set it so sign-ins survive a restart |
-| `REDART_USERS_FILE` | `redart-users.json` | the user store (owner-only file permissions) |
-| `REDART_AUDIT_FILE` | `redart-audit.log` | every sign-in, link and setup change, without secrets |
-| `REDART_BOT_USER_ID` | read from the keys | the bot's own id; only needed if `GET /2/users/me` cannot be reached at start |
-| `REDART_MENTIONS` | `filtered` | `filtered`: the Filtered Stream, only trades from users who can trade are read. `activity`: the Activity API stream plus the mentions poll, every mention is read and billed. `poll`: the mentions poll alone |
-| `REDART_STREAM_REPLIES` | `on` | `activity` only: also subscribe to replies addressed to the bot (`post.reply.create`) |
-| `REDART_POLL_MS` | `30000` with a stream, `3000` for `poll` | at least 3000 (X allows 300 mentions reads per 15 minutes per user). With `filtered`: how often the catch-up search runs while a gap is open, at least 2 s per rule (X allows 450 searches per 15 minutes); with the stream up and no gap it does not run. An empty read costs nothing |
-| `REDART_MAX_AGE_SECS` | `600` | older mentions are never executed |
-| `REDART_EXEC_MODE` | `paper` | `paper` or `live` |
+| `THE_BOT_HANDLE` | required | bot handle; checked against the keys at start |
+| `BOT_ALLOWED_AUTHORS` | required | X user ids who may link an account (a closed beta), or `*` for anyone. Each linked account trades only its own wallet |
+| `BOT_MASTER_KEY` | required | 64 hex characters; seals the agent keys (`openssl rand -hex 32`) |
+| `BOT_BUILDER_FEE` | `0.001` | PopDEX's fee on each fill as a fraction, 0 to 0.001 (PopDEX's futures maximum, 0.1%); `0` charges none |
+| `BOT_MIN_TRADE_USD` | `15` | the smallest position, after rounding to the lot |
+| `BOT_PUBLIC_URL` | `http://127.0.0.1:3100` | the site as users open it: the wallet sign-in names it, requests must come from it, and Connect X returns to `<it>/api/x/callback`. https, or plain http only on 127.0.0.1 or localhost |
+| `BOT_SESSION_SECRET` | random per start | signs the session cookies (64+ hex characters); set it so sign-ins survive a restart |
+| `BOT_USERS_FILE` | `redart-users.json` | the user store (owner-only file permissions) |
+| `BOT_AUDIT_FILE` | `redart-audit.log` | every sign-in, link and setup change, without secrets |
+| `THE_BOT_USER_ID` | read from the keys | the bot's own id; only needed if `GET /2/users/me` cannot be reached at start |
+| `BOT_MENTIONS` | `filtered` | `filtered`: the Filtered Stream, only trades from users who can trade are read. `activity`: the Activity API stream plus the mentions poll, every mention is read and billed. `poll`: the mentions poll alone |
+| `BOT_STREAM_REPLIES` | `on` | `activity` only: also subscribe to replies addressed to the bot (`post.reply.create`) |
+| `BOT_POLL_MS` | `30000` with a stream, `3000` for `poll` | at least 3000 (X allows 300 mentions reads per 15 minutes per user). With `filtered`: how often the catch-up search runs while a gap is open, at least 2 s per rule (X allows 450 searches per 15 minutes); with the stream up and no gap it does not run. An empty read costs nothing |
+| `BOT_MAX_AGE_SECS` | `600` | older mentions are never executed |
+| `BOT_EXEC_MODE` | `paper` | `paper` or `live` |
 | `POPDEX_NETWORK` | `testnet` | `testnet` or `mainnet` |
-| `REDART_ALLOW_SEND` | unset (locked) | PopDEX, live only: must equal `POPDEX_NETWORK` |
-| `REDART_PAPER_BALANCE` | `1000` | paper balance in USD, per user and venue |
-| `REDART_MAX_TRADE_USD` | `100` | largest size per command |
-| `REDART_MAX_LEVERAGE` | `20` | leverage cap, never above the venue's maximum |
-| `REDART_REPLY_MODE` | `log` | `log` or `post` |
-| `REDART_X_ALLOW_POST` | unset (locked) | post only: must equal the bot handle |
-| `REDART_MODEL_URL` | none (model off) | e.g. `http://127.0.0.1:8090` |
-| `REDART_MODEL_MIN_CONFIDENCE` | `0.85` | below this a model answer is ignored |
-| `REDART_STATE_FILE` | `redart-state.log` | ids of handled mentions; a restart never re-executes them |
-| `REDART_BIND` | `127.0.0.1:8080` | the API and the health endpoint (keep it on localhost) |
+| `BOT_ALLOW_SEND` | unset (locked) | PopDEX, live only: must equal `POPDEX_NETWORK` |
+| `BOT_PAPER_BALANCE` | `1000` | paper balance in USD, per user and venue |
+| `BOT_MAX_TRADE_USD` | `100` | largest size per command |
+| `BOT_MAX_LEVERAGE` | `20` | leverage cap, never above the venue's maximum |
+| `BOT_REPLY_MODE` | `log` | `log` or `post` |
+| `BOT_X_ALLOW_POST` | unset (locked) | post only: must equal the bot handle |
+| `BOT_MODEL_URL` | none (model off) | e.g. `http://127.0.0.1:8090` |
+| `BOT_MODEL_MIN_CONFIDENCE` | `0.85` | below this a model answer is ignored |
+| `BOT_STATE_FILE` | `redart-state.log` | ids of handled mentions; a restart never re-executes them |
+| `BOT_BIND` | `127.0.0.1:8080` | the API and the health endpoint (keep it on localhost) |
 | `X_API_BASE` | `https://api.x.com` | for tests |
 | `RUST_LOG` | `info` | log level |
-| `REDART_API_URL` (the site) | `http://127.0.0.1:8080` | where the site proxies `/api` |
+| `BOT_API_URL` (the site) | `http://127.0.0.1:8080` | where the site proxies `/api` |
 
 ### Security
 
@@ -252,7 +252,7 @@ export REDART_ALLOW_SEND=testnet      # PopDEX: must equal POPDEX_NETWORK
     approved twice. The signer refuses any call for another account, and any call outside
     orders and leverage.
 - **Agent keys are sealed:** a fresh key per approval, sealed at once with AES-256-GCM under
-  a per-key data key, itself sealed with `REDART_MASTER_KEY`, bound to the wallet, the
+  a per-key data key, itself sealed with `BOT_MASTER_KEY`, bound to the wallet, the
   key is opened once, when the user becomes ready, and dropped from the store when the agent
   is revoked or expires.
 - **Connect X proves the account on X's own page:** OAuth 2.0 with PKCE, scopes
@@ -266,7 +266,7 @@ export REDART_ALLOW_SEND=testnet      # PopDEX: must equal POPDEX_NETWORK
 - **What a compromise could do:** someone with the master key and the users file could trade
   (not withdraw) users' accounts until the agents are revoked; someone who takes over a
   user's X account could trade that user's account within the caps
-  (`REDART_MAX_TRADE_USD`, `REDART_MAX_LEVERAGE`). Users can revoke from the site, or on
+  (`BOT_MAX_TRADE_USD`, `BOT_MAX_LEVERAGE`). Users can revoke from the site, or on
 
 ### Costs
 
@@ -324,7 +324,7 @@ And on PopDEX, from its Builder guide but not yet run end to end:
 ```bash
 pip install "gliner2[local]"
 python model/decide_server.py           # serves POST /decide on 127.0.0.1:8090
-export REDART_MODEL_URL=http://127.0.0.1:8090
+export BOT_MODEL_URL=http://127.0.0.1:8090
 ```
 
 Needs a live test: the model card shows labels but not confidence scores. If no confidence comes
@@ -373,14 +373,14 @@ cleanly on SIGTERM. Its streams reconnect on start, the catch-up search covers t
 restart, and the claim log keeps every post from running twice.
 
 - **Data:** the `redart-data` volume holds the users file, the audit log and the claim log.
-  Back it up regularly. Keep `REDART_MASTER_KEY` backed up separately: the key opens the
+  Back it up regularly. Keep `BOT_MASTER_KEY` backed up separately: the key opens the
   sealed agents, so never keep the two together.
 - **One server at a time:** X's Filtered Stream allows one connection per app. A second
   copy would push the first one off.
   `pushed N ms after it was posted` log lines. Docker adds no measurable time to the
   trade path.
-- **The locks:** in `.env`, as everywhere: `REDART_EXEC_MODE=live` with
-  `REDART_X_ALLOW_POST`.
+- **The locks:** in `.env`, as everywhere: `BOT_EXEC_MODE=live` with
+  `BOT_X_ALLOW_POST`.
 - **The images:** both run as a non-root user and include a health check. The server image
   builds from Rust stable (`rust:1-bookworm`), and the site image from Node 22.
 
@@ -434,7 +434,7 @@ streams events in chunks, and matches recent search roughly the way X's rules do
   name "the redart site" instead.
 - **Only trades are answered.** Everything else is left unanswered (for now), and is not
   claimed, so a full-text copy of the same post from another source can still be handled.
-- **At most once per post:** its id is written and synced to `REDART_STATE_FILE` before anything
+- **At most once per post:** its id is written and synced to `BOT_STATE_FILE` before anything
   is executed.
 - **Missed posts:** after a drop the stream reconnects with X's recommended backoff.
   - The Filtered Stream has no backfill on pay-per-use (Enterprise only). Recent search
@@ -446,7 +446,7 @@ streams events in chunks, and matches recent search roughly the way X's rules do
 - **Silent stream:** X sends a keep-alive at least every 20 s; after 30 s of silence the
   connection is treated as dead and reopened.
 - **Age from the post id:** a post's age comes from its id (X ids carry their creation time),
-  so the `REDART_MAX_AGE_SECS` rule never depends on a date field's format.
+  so the `BOT_MAX_AGE_SECS` rule never depends on a date field's format.
 - **A refused token stops the stream** (401 or 403), and the catch-up search (or the
   mentions poll) keeps running.
 - **Authors must match:** if a post read by id names a different author than the delivered
@@ -481,5 +481,5 @@ Everything below exists in full on the `m6-x` branch.
 
 | Kept on purpose | Why |
 |---|---|
-| `REDART_ALLOWED_AUTHORS`, `REDART_MAX_TRADE_USD`, `REDART_MAX_LEVERAGE` | A closed beta by default, and caps on every command |
+| `BOT_ALLOWED_AUTHORS`, `BOT_MAX_TRADE_USD`, `BOT_MAX_LEVERAGE` | A closed beta by default, and caps on every command |
 | `tools/xcheck` | Checks PopDEX calldata byte for byte against viem (`crates/popdex/tests/xcheck.rs`) |

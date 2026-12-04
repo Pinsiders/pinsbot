@@ -11,11 +11,11 @@ COPY tools/xcheck/package.json tools/xcheck/
 RUN pnpm install --frozen-lockfile --filter @redart/web...
 COPY apps/web apps/web
 # /api goes to the server through the reverse proxy; this is only the site's own fallback
-ARG REDART_API_URL=http://server:8080
-ENV REDART_API_URL=$REDART_API_URL
+ARG BOT_API_URL=http://server:8080
+ENV BOT_API_URL=$BOT_API_URL
 # the site's own address, for the absolute links in its social card
-ARG REDART_SITE_URL=https://redart.bot
-ENV REDART_SITE_URL=$REDART_SITE_URL
+ARG BOT_SITE_URL=https://redart.bot
+ENV BOT_SITE_URL=$BOT_SITE_URL
 RUN pnpm --filter @redart/web build
 
 FROM node:22-bookworm-slim

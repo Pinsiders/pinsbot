@@ -30,7 +30,7 @@ pub struct Spec {
     pub lot: f64,
     /// Smallest size, in base units.
     pub min_qty: f64,
-    /// Smallest position in USD: the venue's own minimum raised to `REDART_MIN_TRADE_USD`.
+    /// Smallest position in USD: the venue's own minimum raised to `BOT_MIN_TRADE_USD`.
     pub min_notional: f64,
     pub max_leverage: u32,
 }

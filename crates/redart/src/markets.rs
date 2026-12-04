@@ -103,7 +103,7 @@ fn num(s: &str, what: &str, symbol: &str) -> Result<f64, String> {
 /// Every market PopDEX lists, by canonical ticker.
 pub struct Markets {
     by_market: RwLock<HashMap<Market, MarketInfo>>,
-    /// `REDART_MIN_TRADE_USD`: a market's minimum is raised to it.
+    /// `BOT_MIN_TRADE_USD`: a market's minimum is raised to it.
     min_trade_usd: f64,
 }
 
@@ -231,7 +231,7 @@ pub(crate) mod tests {
         assert_eq!(m.get(&Market::new("TSLA")).unwrap().lot, 0.01);
         assert_eq!(m.get(&Market::new("SOL")).unwrap_err(), "SOL is not traded on PopDEX");
         let s = m.spec(&Market::new("ETH")).unwrap();
-        assert_eq!((s.quote_key.as_str(), s.min_notional), ("ETHUSDT", 15.0), "PopDEX's $10 minimum raised to REDART_MIN_TRADE_USD");
+        assert_eq!((s.quote_key.as_str(), s.min_notional), ("ETHUSDT", 15.0), "PopDEX's $10 minimum raised to BOT_MIN_TRADE_USD");
         assert_eq!(m.symbols_for(&Market::KNOWN), ["BTCUSDT", "ETHUSDT", "US500USDT", "TECH100USDT"]);
         assert!(Markets::new(15.0).get(&Market::new("BTC")).unwrap_err().contains("not loaded yet"));
     }
