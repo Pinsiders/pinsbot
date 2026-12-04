@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -254,6 +255,28 @@ impl Users {
         Ok(Self { db, audit: audit.to_path_buf(), state: Mutex::new(Store::new(users)) })
     }
 
+    /// Opens the store, waiting up to `wait` while another process still holds it. During a
+    /// deploy the new server starts while the old one is still stopping, and takes the store
+    /// over the moment the old one lets go, which shortens the handover to about a second.
+    /// The lock still keeps it to one process: everything that talks to X or PopDEX starts
+    /// only after this returns.
+    pub fn open_when_free(path: &Path, audit: &Path, wait: Duration) -> Result<Self, String> {
+        let deadline = Instant::now() + wait;
+        let mut said = false;
+        loop {
+            match Self::open(path, audit) {
+                Err(e) if e.contains("already open") && Instant::now() < deadline => {
+                    if !said {
+                        tracing::info!("waiting for the previous server to release {}", path.display());
+                        said = true;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                done => return done,
+            }
+        }
+    }
+
     pub fn get(&self, wallet: &str) -> Option<User> {
         self.state.lock().expect("users lock").users.get(&wallet.to_lowercase()).cloned()
     }
@@ -440,6 +463,16 @@ mod tests {
         users.update("0xABC", now, ready_user(now)).unwrap();
         users.audit(now, "0xabc", "test", json!({}));
         assert!(Users::open(&p, &a).err().unwrap().contains("already open"), "one process owns the store");
+        assert!(Users::open_when_free(&p, &a, Duration::from_millis(250)).err().unwrap().contains("already open"), "it waits only so long");
+        // the next server takes the store over as soon as the old one lets go
+        let old = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(users);
+        });
+        let taken = Instant::now();
+        let users = Users::open_when_free(&p, &a, Duration::from_secs(10)).unwrap();
+        assert!(taken.elapsed() >= Duration::from_millis(250) && taken.elapsed() < Duration::from_secs(3));
+        old.join().unwrap();
         drop(users);
         let again = Users::open(&p, &a).unwrap();
         let u = again.get("0xabc").unwrap();

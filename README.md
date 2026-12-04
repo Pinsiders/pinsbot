@@ -350,6 +350,62 @@ post from running twice.
 - **The locks:** `BOT_EXEC_MODE=live` with `BOT_ALLOW_SEND`, and `BOT_REPLY_MODE=post` with
   `BOT_X_ALLOW_POST`.
 
+### On the Pinsider server (behind k3s)
+
+`bot.pinsider.org` runs on the Pinsider server's k3s, behind its Traefik ingress like
+pinsider.org, stage and kit (k3s owns ports 80 and 443 there, so the Caddy setup above is not
+used). `deploy/k3s/pins.yaml` is the whole setup, a template `pins-deploy` fills in:
+
+| Part | In k3s | Updates |
+|---|---|---|
+| `pins-web` | two replicas | rolling: a new pod must pass its health check before an old one leaves, and an old one drains 5 s first. No gap, and the bot is never touched |
+| `pins-server` | one process (one X stream per app, one store file), on the `pins-data` volume | replaced only when the server itself changes: the new pod starts while the old one stops and takes the store over the moment it is free, a handover of a few seconds in which the API answers 503 and the site retries on its own; the catch-up search covers mentions meanwhile |
+
+Settings come from the secret `pins-env` (the server's `.env`). Cloudflare proxies the
+domain and serves the public certificate; the origin has a self-signed one (`pinsider-bot-tls`).
+After changing `.env` on the server:
+
+```bash
+kubectl -n pinsider create secret generic pins-env --from-env-file=/root/pins/.env --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n pinsider rollout restart deploy/pins-server
+```
+
+## CI/CD
+
+`.github/workflows/ci-cd.yml` checks every push and pull request, and ships every push to
+`main` that changes a part:
+
+1. **Plan:** which parts changed since their last release, and their next versions.
+2. **Checks**, only for what changed: Rust (fmt, clippy, tests) for the server, typecheck and
+   build for the site. The site's and the server's images build in parallel (main only).
+3. **Deploy**, only when every check passed, one at a time: the images go over SSH to
+   `pins-deploy` on the server (`deploy/k3s/pins-deploy`, the only command the CI key may run),
+   which imports them into k3s, applies the manifest with the new image for each part shipped
+   and the live image for the rest, waits for the rollout, checks the live site and API through
+   Traefik, and rolls every changed part back if anything fails.
+4. **Tags** and a GitHub release, only once the release is live.
+
+A change to the site ships only the site. Run the workflow by hand from the Actions tab to ship
+a part again (`parts: all`) or take a bigger version step. On the server, `pins-deploy status`
+shows what is live and `/var/lib/pins/history.log` every release.
+
+## Versioning
+
+Each part has its own version and the whole app has one, all kept as git tags by
+`scripts/release.mjs`:
+
+| | Tags | Moves when | Floor |
+|---|---|---|---|
+| server | `server/vX.Y.Z` | `crates/`, `Cargo.toml`, `Cargo.lock` or its Dockerfile changed | `Cargo.toml` workspace version |
+| web | `web/vX.Y.Z` | `apps/web/`, the pnpm workspace files or its Dockerfile changed | `apps/web/package.json` |
+| app | `vX.Y.Z`, with a GitHub release | any part ships, or `deploy/k3s/` changed | root `package.json` |
+
+A release moves a patch by default; a commit in its range that says `[minor]` or `[major]`
+(or `BREAKING CHANGE`) moves it further, and the app moves as far as its biggest part. Raise a
+floor to jump (to 1.0.0 for the launch, say). `pnpm release:plan` shows what the next release
+would be. The site's footer shows what is live (app, web and server), `/api/config` and
+`/health` carry the server's, and every image is labelled with its version and commit.
+
 ## Test
 
 ```bash

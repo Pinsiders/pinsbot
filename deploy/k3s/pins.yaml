@@ -1,0 +1,290 @@
+# PINS on the Pinsider server's k3s, behind its Traefik ingress like the other Pinsider sites.
+# A template: pins-deploy (deploy/k3s/pins-deploy) fills in the two images and applies it.
+#
+#   web     two replicas, rolling updates with no gap: a new pod must pass its health check
+#           before an old one leaves, and an old one drains 5 s before it stops. A change to
+#           the site never touches the bot.
+#   server  the bot and the site's API, one process by design (one X stream per app, one
+#           store file, one PopDEX budget per IP). Replaced only when its own image or
+#           settings change: the new pod starts while the old one stops, waits for the old
+#           one to release the store (the lock keeps it to one bot), and takes over within a
+#           few seconds; the API answers 503 meanwhile, which the site retries on its own,
+#           and the catch-up search covers mentions in the gap.
+#
+# Settings come from the secret pins-env (the server's .env); the store, audit log and claim
+# log live on the pins-data volume. TLS: the self-signed origin certificate pinsider-bot-tls,
+# Cloudflare serving the public one in front.
+
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pins-data
+  namespace: pinsider
+  labels:
+    app.kubernetes.io/name: pins
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pins-server
+  namespace: pinsider
+  labels:
+    app.kubernetes.io/name: pins
+    app.kubernetes.io/component: server
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  # the new pod starts while the old one stops, so its start-up overlaps the old one's exit;
+  # it opens the store (and only then X and PopDEX) once the old one has let go of it
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: pins-server
+  template:
+    metadata:
+      labels:
+        app: pins-server
+        app.kubernetes.io/name: pins
+        app.kubernetes.io/component: server
+    spec:
+      enableServiceLinks: false
+      # 2 s to leave the ingress's list while still answering, then up to 25 s to stop cleanly
+      terminationGracePeriodSeconds: 27
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+      # (no init step: local-path creates the volume's folder writable for uid 10001)
+      containers:
+        - name: server
+          image: ${PINS_SERVER_IMAGE}
+          imagePullPolicy: Never
+          envFrom:
+            - secretRef:
+                name: pins-env
+          env:
+            - name: BOT_BIND
+              value: 0.0.0.0:8080
+            - name: BOT_TRUST_PROXY
+              value: "on"
+            - name: BOT_PUBLIC_URL
+              value: https://bot.pinsider.org
+            - name: BOT_USERS_FILE
+              value: /data/users.redb
+            - name: BOT_AUDIT_FILE
+              value: /data/audit.log
+            - name: BOT_STATE_FILE
+              value: /data/state.log
+          ports:
+            - name: http
+              containerPort: 8080
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 1
+            failureThreshold: 90
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 1
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          lifecycle:
+            # leave the ingress's list (Traefik catches up within 2 s) before stopping, so no
+            # request lands on a closing pod; short, since the new pod waits for this one
+            preStop:
+              exec:
+                command: ["sleep", "2"]
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 768Mi }
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: pins-data
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pins-web
+  namespace: pinsider
+  labels:
+    app.kubernetes.io/name: pins
+    app.kubernetes.io/component: web
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  minReadySeconds: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: pins-web
+  template:
+    metadata:
+      labels:
+        app: pins-web
+        app.kubernetes.io/name: pins
+        app.kubernetes.io/component: web
+    spec:
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: web
+          image: ${PINS_WEB_IMAGE}
+          imagePullPolicy: Never
+          env:
+            # Next's standalone server binds to HOSTNAME, which would otherwise be the pod name
+            - name: HOSTNAME
+              value: 0.0.0.0
+            - name: PORT
+              value: "3100"
+          ports:
+            - name: http
+              containerPort: 3100
+          readinessProbe:
+            httpGet: { path: /, port: http }
+            periodSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: /, port: http }
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          lifecycle:
+            # leave the ingress's list before stopping, so no request lands on a closing pod
+            preStop:
+              exec:
+                command: ["sleep", "5"]
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { memory: 512Mi }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pins-web
+  namespace: pinsider
+  labels:
+    app.kubernetes.io/name: pins
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: pins-web
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pins-web
+  namespace: pinsider
+  labels:
+    app.kubernetes.io/name: pins
+  annotations:
+    traefik.ingress.kubernetes.io/service.serverstransport: pinsider-pins-transport@kubernetescrd
+spec:
+  type: ClusterIP
+  selector:
+    app: pins-web
+  ports:
+    - name: http
+      port: 8996
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pins-api
+  namespace: pinsider
+  labels:
+    app.kubernetes.io/name: pins
+  annotations:
+    traefik.ingress.kubernetes.io/service.serverstransport: pinsider-pins-transport@kubernetescrd
+spec:
+  type: ClusterIP
+  selector:
+    app: pins-server
+  ports:
+    - name: http
+      port: 8997
+      targetPort: http
+      protocol: TCP
+---
+# Give up on a pod that does not answer within 2 s (one just removed, before Traefik's list
+# catches up), so the retry below tries again quickly instead of waiting 30 s.
+apiVersion: traefik.io/v1alpha1
+kind: ServersTransport
+metadata:
+  name: pins-transport
+  namespace: pinsider
+  labels:
+    app.kubernetes.io/name: pins
+spec:
+  forwardingTimeouts:
+    dialTimeout: 2s
+---
+# A request that finds the server between two pods is tried again instead of failing.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: pins-retry
+  namespace: pinsider
+  labels:
+    app.kubernetes.io/name: pins
+spec:
+  retry:
+    attempts: 6
+    initialInterval: 300ms
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pins
+  namespace: pinsider
+  labels:
+    app.kubernetes.io/name: pins
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: pinsider-pins-retry@kubernetescrd
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - bot.pinsider.org
+      secretName: pinsider-bot-tls
+  rules:
+    - host: bot.pinsider.org
+      http:
+        paths:
+          # /api to the server, everything else to the site; /health and /admin are never routed
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: pins-api
+                port:
+                  number: 8997
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: pins-web
+                port:
+                  number: 8996

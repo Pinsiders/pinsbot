@@ -57,6 +57,10 @@ every market and code.
   Users in `users.rs` (redb), onboarding in `onboarding.rs`, `web.rs`, `siwe.rs`, `xlogin.rs`.
 - `crates/popdex`: PopDEX client (calls, signing, REST, RPC, receipts).
 - `apps/web`: Next.js and Tailwind site; `components/Onboarding.tsx` is the page.
+- `deploy/k3s`: production on the Pinsider server's k3s, behind its Traefik ingress (README,
+  "On the Pinsider server", "CI/CD", "Versioning"). Pushes to main deploy through
+  `.github/workflows/ci-cd.yml`; never start the repo's Caddy there (k3s owns 80 and 443 for the
+  other Pinsider sites), and never deploy by hand around `pins-deploy`.
 
 ## Commands
 

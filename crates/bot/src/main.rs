@@ -83,6 +83,7 @@ async fn health(State(s): State<Arc<Shared>>) -> Json<Value> {
         "stream_connected": h.stream_connected, "last_poll_ms": h.last_poll_ms, "last_error": h.last_error,
         "handled": h.handled, "last_handle_ms": h.last_handle_ms,
         "users": s.app.accounts.users.len(), "ready_users": s.app.accounts.ready(),
+        "version": bot::release::Release::current().json(),
     }))
 }
 
@@ -339,7 +340,8 @@ async fn main() -> Result<(), String> {
     let bot_user_id = bot_account(&x, &cfg).await?;
     let prices = PriceBook::new("PopDEX");
     let master = Arc::new(MasterKey::from_hex(&cfg.master_key.0)?);
-    let users = Arc::new(Users::open(&cfg.users_file, &cfg.audit_file)?);
+    // during a deploy the previous server may still be stopping: take the store over when it lets go
+    let users = Arc::new(Users::open_when_free(&cfg.users_file, &cfg.audit_file, Duration::from_secs(60))?);
     // one PopDEX request budget for this IP, shared by onboarding and every user's venue
     let budget = shared_budget(700);
     let rest = RestClient::new(cfg.network, budget.clone()).map_err(|e| e.to_string())?;
@@ -383,6 +385,8 @@ async fn main() -> Result<(), String> {
         reply: if cfg.reply_mode == ReplyMode::Post { "post" } else { "log" },
         network: cfg.network.name(),
     });
+    let release = bot::release::Release::current();
+    tracing::info!("PINS {} (server {}, commit {})", release.app, release.server, release.commit);
     tracing::info!(
         "PINS: @{} ({bot_user_id}) | mentions {} | exec {} on PopDEX {} | replies {} | fee {} | min ${} | {} user(s), {ready} ready | site {}",
         cfg.bot_handle,
@@ -446,6 +450,8 @@ async fn main() -> Result<(), String> {
         "codes": bot::codes::site_tables(),
         "strikes_to_block": bot::users::STRIKES_TO_BLOCK,
         "admin": cfg.admin_handle,
+        // what is live: this server's version, the app release it shipped in, its commit
+        "version": bot::release::Release::current().json(),
             "network": h.network.name(),
             "api": h.network.api_url(),
             "fee": h.fee.map(|f| json!({"rate": f.rate(), "builder": format!("{:#x}", f.address)})),

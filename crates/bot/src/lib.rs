@@ -30,6 +30,7 @@ pub mod onboarding;
 pub mod pipeline;
 pub mod prices;
 pub mod push;
+pub mod release;
 pub mod reply;
 pub mod resolve;
 pub mod siwe;

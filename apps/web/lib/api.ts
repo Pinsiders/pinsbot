@@ -42,6 +42,8 @@ export interface SiteConfig {
   strikes_to_block: number;
   /** the X account blocked users message to be unblocked */
   admin: string;
+  /** What is live on the server: its version, the app release it shipped in, its commit. */
+  version?: { server: string; app: string; commit: string };
   min_trade_usd: number;
   agent_days: number;
   exec: 'paper' | 'live';
@@ -103,6 +105,29 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The server is one process by design (one X stream per app, one store), so a deploy of it
+ * leaves a gap of a few seconds while the new one takes over. The proxy answers 502, 503 or
+ * 504 then, before the request reaches the server, so asking again is safe; a read also
+ * retries a dropped connection. About 10 s in all, then the error stands.
+ */
+const RETRY_MS = [400, 900, 1800, 3000, 4000];
+
+const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+async function fetchRiding(url: string, init: RequestInit, read: boolean): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    const wait = RETRY_MS[attempt];
+    try {
+      const res = await fetch(url, init);
+      if (wait === undefined || ![502, 503, 504].includes(res.status)) return res;
+    } catch (e) {
+      if (wait === undefined || !read) throw e;
+    }
+    await sleep(wait);
+  }
+}
+
 export async function api<T>(path: string, body?: unknown): Promise<T> {
   const init: RequestInit = { credentials: 'same-origin', headers: { 'x-bot': '1' } };
   if (body !== undefined) {
@@ -110,7 +135,7 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
     init.headers = { 'x-bot': '1', 'content-type': 'application/json' };
     init.body = JSON.stringify(body);
   }
-  const res = await fetch(`/api${path}`, init);
+  const res = await fetchRiding(`/api${path}`, init, body === undefined);
   const data: unknown = await res.json().catch(() => null);
   if (!res.ok) {
     const msg = data && typeof data === 'object' && 'error' in data ? String((data as { error: unknown }).error) : `Request failed (${res.status})`;

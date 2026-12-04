@@ -1,9 +1,12 @@
 {
   "name": "bot",
+  "version": "0.1.0",
+  "description": "PINS. This version is the whole app's release (tags vX.Y.Z); the parts have their own: apps/web/package.json (web/vX.Y.Z) and Cargo.toml (server/vX.Y.Z). See VERSIONING in README.md.",
   "private": true,
   "packageManager": "pnpm@10.23.0",
   "scripts": {
     "check": "cargo test --workspace",
-    "web": "pnpm --dir apps/web dev"
+    "web": "pnpm --dir apps/web dev",
+    "release:plan": "node scripts/release.mjs plan"
   }
 }

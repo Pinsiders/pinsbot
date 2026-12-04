@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# PINS deploys on the Pinsider server, installed as /usr/local/bin/pins-deploy. It is the only
+# command GitHub Actions' key can run (authorized_keys: command="/usr/local/bin/pins-deploy",
+# restrict), chosen by the command the client asks for:
+#
+#   ssh root@server deploy < bundle.tar   a release: release.json, the k3s manifest, and the
+#                                         images of the parts that changed (zstd tarballs)
+#   ssh root@server status                what is live, as JSON
+#
+# A deploy imports the images into k3s, applies the manifest with the new image for each part
+# shipped and the live image for the rest, waits for the rollouts, and checks the site and the
+# API through Traefik the way visitors reach them. If anything fails, every part this deploy
+# changed is rolled back to what was live, and the command fails (so CI tags nothing).
+# One deploy at a time.
+
+set -euo pipefail
+
+NS=pinsider
+HOST=bot.pinsider.org
+STATE=/var/lib/pins
+REPO=docker.io/library
+KEEP=5
+
+log() { printf '[pins-deploy] %s\n' "$*"; }
+die() { log "error: $*"; exit 1; }
+k() { kubectl -n "$NS" "$@"; }
+
+image_of() { k get deploy "$1" -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true; }
+generation_of() { k get deploy "$1" -o jsonpath='{.metadata.generation}' 2>/dev/null || echo 0; }
+
+status() {
+  jq -n --arg web "$(image_of pins-web)" --arg server "$(image_of pins-server)" \
+    --argjson release "$(cat "$STATE/release.json" 2>/dev/null || echo null)" \
+    '{web: $web, server: $server, release: $release}'
+}
+
+# The site and the API through Traefik on this host, as visitors reach them past Cloudflare.
+smoke() {
+  local web_version="$1" server_version="$2" html cfg got_server i
+  for i in $(seq 1 45); do
+    html=$(curl -fsk --max-time 5 --resolve "$HOST:443:127.0.0.1" "https://$HOST/" || true)
+    cfg=$(curl -fsk --max-time 5 --resolve "$HOST:443:127.0.0.1" "https://$HOST/api/config" || true)
+    got_server=$(jq -r '.version.server // empty' <<<"$cfg" 2>/dev/null || true)
+    if [ -n "$html" ] && [ -n "$got_server" ] \
+      && { [ -z "$web_version" ] || grep -q "data-web-version=\"$web_version\"" <<<"$html"; } \
+      && { [ -z "$server_version" ] || [ "$got_server" = "$server_version" ]; }; then
+      log "live: site ok${web_version:+ (web $web_version)}, API ok (server $got_server)"
+      return 0
+    fi
+    sleep 2
+  done
+  log "the live check failed: site $([ -n "$html" ] && echo answered || echo 'did not answer'), API reports server '${got_server:-nothing}'"
+  return 1
+}
+
+# Older PINS images in containerd, beyond the last $KEEP releases and what is live.
+prune() {
+  local keep part img
+  keep=$( { tail -n "$KEEP" "$STATE/history.log" 2>/dev/null | jq -r '.web_image, .server_image'; image_of pins-web; image_of pins-server; } | sort -u)
+  for part in web server; do
+    k3s ctr -n k8s.io images ls -q | grep "^$REPO/pins-$part:" | while read -r img; do
+      grep -qxF "$img" <<<"$keep" || { k3s ctr -n k8s.io images rm "$img" >/dev/null 2>&1 && log "pruned $img"; } || true
+    done
+  done
+}
+
+deploy() {
+  mkdir -p "$STATE"
+  exec 9>/run/pins-deploy.lock
+  flock -w 900 9 || die "another deploy is still running"
+
+  # global, so the exit trap still sees it after the function returns
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  tar -x -C "$work" -f - || die "could not read the bundle"
+  local rel="$work/release.json"
+  [ -f "$rel" ] && [ -f "$work/k3s/pins.yaml" ] || die "the bundle has no release.json or k3s/pins.yaml"
+
+  local app sha web_version server_version web_tag server_tag
+  app=$(jq -r '.app.version' "$rel")
+  sha=$(jq -r '.sha' "$rel")
+  web_version=$(jq -r '.web.version // empty' "$rel")
+  server_version=$(jq -r '.server.version // empty' "$rel")
+  web_tag=$(jq -r '.web.tag // empty' "$rel")
+  server_tag=$(jq -r '.server.tag // empty' "$rel")
+  log "release $app (${sha:0:7}): web ${web_version:-unchanged}, server ${server_version:-unchanged}"
+
+  local part tag file
+  for part in web server; do
+    tag=$([ "$part" = web ] && echo "$web_tag" || echo "$server_tag")
+    [ -n "$tag" ] || continue
+    file="$work/images/$part.tar.zst"
+    [ -f "$file" ] || die "the bundle has no $part image"
+    log "importing pins-$part:$tag"
+    zstd -dcq "$file" >"$work/$part.tar"
+    k3s ctr -n k8s.io images import "$work/$part.tar" >/dev/null
+    rm -f "$work/$part.tar"
+    k3s ctr -n k8s.io images ls -q | grep -qxF "$REPO/pins-$part:$tag" || die "pins-$part:$tag is not in k3s after the import"
+  done
+
+  local web_image server_image
+  web_image=${web_tag:+$REPO/pins-web:$web_tag}
+  web_image=${web_image:-$(image_of pins-web)}
+  server_image=${server_tag:+$REPO/pins-server:$server_tag}
+  server_image=${server_image:-$(image_of pins-server)}
+  [ -n "$web_image" ] && [ -n "$server_image" ] || die "a part that was never deployed has no image in this release"
+
+  local before_web before_server
+  before_web=$(generation_of pins-web)
+  before_server=$(generation_of pins-server)
+  PINS_WEB_IMAGE=$web_image PINS_SERVER_IMAGE=$server_image \
+    envsubst '${PINS_WEB_IMAGE} ${PINS_SERVER_IMAGE}' <"$work/k3s/pins.yaml" >"$work/rendered.yaml"
+  log "applying the manifest"
+  k apply -f "$work/rendered.yaml"
+
+  # Only what this deploy changed rolls; the other part keeps running untouched.
+  local changed=() d ok=1
+  [ "$(generation_of pins-server)" != "$before_server" ] && changed+=(pins-server)
+  [ "$(generation_of pins-web)" != "$before_web" ] && changed+=(pins-web)
+  log "rolling: ${changed[*]:-nothing (settings only)}"
+  for d in "${changed[@]}"; do
+    k rollout status "deploy/$d" --timeout="$([ "$d" = pins-web ] && echo 300s || echo 180s)" || { ok=0; break; }
+  done
+  [ "$ok" = 1 ] && { smoke "$web_version" "$server_version" || ok=0; }
+
+  if [ "$ok" = 0 ]; then
+    for d in "${changed[@]}"; do
+      log "logs of $d:"
+      k logs "deploy/$d" --tail=40 --all-containers 2>&1 | sed 's/^/    /' || true
+    done
+    for d in "${changed[@]}"; do
+      if [ "$(generation_of "$d")" -gt 1 ]; then
+        log "rolling $d back"
+        k rollout undo "deploy/$d" && k rollout status "deploy/$d" --timeout=300s || log "the rollback of $d needs a look"
+      fi
+    done
+    die "release $app did not go live; what was live before is back"
+  fi
+
+  jq -n --arg app "$app" --arg sha "$sha" --arg web "${web_version:-}" --arg server "${server_version:-}" \
+    --arg web_image "$web_image" --arg server_image "$server_image" --arg at "$(date -u +%FT%TZ)" \
+    --argjson prev "$(cat "$STATE/release.json" 2>/dev/null || echo '{}')" \
+    '{app: $app, sha: $sha, at: $at, web_image: $web_image, server_image: $server_image,
+      web: (if $web == "" then $prev.web else $web end), server: (if $server == "" then $prev.server else $server end)}' \
+    >"$STATE/release.json.new"
+  mv "$STATE/release.json.new" "$STATE/release.json"
+  jq -c . "$STATE/release.json" >>"$STATE/history.log"
+  prune
+  log "release $app is live"
+}
+
+case "${SSH_ORIGINAL_COMMAND:-${1:-}}" in
+  deploy) deploy ;;
+  status) status ;;
+  *) die "unknown command; use: deploy (bundle on stdin) or status" ;;
+esac

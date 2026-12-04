@@ -7,6 +7,8 @@ import { confirmUntil, declined, provider, sendSetupCall, signIn } from '@/lib/w
 
 import { ArrowRight, ArrowUpRight } from 'lucide-react';
 
+import { WEB, liveApp } from '@/lib/version';
+
 import { Commands } from './Commands';
 import { Faq } from './Faq';
 import { GlassLight } from './hero/GlassLight';
@@ -601,6 +603,10 @@ export function Onboarding() {
           <div className="grid gap-2">
             <Lockup />
             <p className="max-w-md text-[13px] text-dim">Trade the tweet on PopDEX. Official X API only; access keys stored encrypted, for your own account only.</p>
+            <p className="font-mono text-[11px] text-dim" data-web-version={WEB.version} title={`commit ${WEB.commit}${cfg?.version ? ` / ${cfg.version.commit}` : ''}`}>
+              PINS {liveApp(WEB.app, cfg?.version?.app)} · web {WEB.version}
+              {cfg?.version ? ` · server ${cfg.version.server}` : ''}
+            </p>
           </div>
           <nav className="flex flex-wrap gap-x-6 gap-y-2 text-[13px] font-semibold text-dim" aria-label="Footer">
             <a href={`https://x.com/${bot}`} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 transition-colors hover:text-fg">

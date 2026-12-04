@@ -1,0 +1,268 @@
+# PINS CI/CD. Every push and pull request is checked; every push to main that changes a part
+# ships that part, and only that part, to bot.pinsider.org with no downtime.
+#
+#   plan      which parts changed since their last release, and their next versions
+#             (scripts/release.mjs: server/vX.Y.Z, web/vX.Y.Z, and the app's vX.Y.Z)
+#   checks    Rust (fmt, clippy, tests) when the server changed; the site (typecheck, build)
+#             when the site changed
+#   images    the changed parts' images, built in parallel with the checks (main only)
+#   deploy    after every check passed: ships the images over SSH to pins-deploy on the
+#             server, which rolls them out in k3s, checks the live site and API, and rolls
+#             back on any failure. Only then are the release's tags and GitHub release made.
+#
+# A site-only change never restarts the bot. Deploys never overlap. Run it by hand from the
+# Actions tab to ship a part again or force a bigger version step.
+#
+# Secrets: PINS_DEPLOY_KEY (an SSH key the server allows to run pins-deploy only),
+# PINS_DEPLOY_HOST, PINS_DEPLOY_KNOWN_HOSTS (the server's host keys).
+
+name: CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      parts:
+        description: "Parts to ship: auto (what changed), all, web or server"
+        type: choice
+        default: auto
+        options: [auto, all, web, server]
+      bump:
+        description: "Version step: auto (from the commit messages), patch, minor or major"
+        type: choice
+        default: auto
+        options: [auto, patch, minor, major]
+
+permissions:
+  contents: read
+
+# One run per branch at a time. Pull requests cancel their older run; main queues, so every
+# release finishes, and a waiting run ships everything not yet released.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.98.0"
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      infra: ${{ steps.plan.outputs.infra }}
+      web: ${{ steps.plan.outputs.web }}
+      server: ${{ steps.plan.outputs.server }}
+      app_version: ${{ steps.plan.outputs.app_version }}
+      web_version: ${{ steps.plan.outputs.web_version }}
+      web_tag: ${{ steps.plan.outputs.web_tag }}
+      server_version: ${{ steps.plan.outputs.server_version }}
+      server_tag: ${{ steps.plan.outputs.server_tag }}
+      short: ${{ steps.plan.outputs.short }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test the versioning
+        run: node --test scripts/release.test.mjs
+      - name: Plan the release
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          PARTS: ${{ inputs.parts || 'auto' }}
+          BUMP: ${{ inputs.bump || 'auto' }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            node scripts/release.mjs plan --base "$BASE" --out plan.json --github
+          else
+            node scripts/release.mjs plan --parts "$PARTS" --bump "$BUMP" --out plan.json --github
+          fi
+      - name: Summary
+        run: |
+          {
+            echo "### Release plan"
+            echo
+            echo "| part | ships | version |"
+            echo "|---|---|---|"
+            echo "| server | ${{ steps.plan.outputs.server }} | ${{ steps.plan.outputs.server_version || 'unchanged' }} |"
+            echo "| web | ${{ steps.plan.outputs.web }} | ${{ steps.plan.outputs.web_version || 'unchanged' }} |"
+            echo "| app | ${{ steps.plan.outputs.release }} | ${{ steps.plan.outputs.app_version || 'unchanged' }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plan
+          path: plan.json
+          retention-days: 14
+
+  rust:
+    name: Server checks
+    needs: plan
+    if: needs.plan.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  web:
+    name: Site checks
+    needs: plan
+    if: needs.plan.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --filter @bot/web...
+      - run: pnpm --dir apps/web typecheck
+      - run: pnpm --dir apps/web build
+        env:
+          NEXT_TELEMETRY_DISABLED: 1
+
+  image-server:
+    name: Server image
+    needs: plan
+    if: github.event_name != 'pull_request' && needs.plan.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/server.Dockerfile
+          load: true
+          tags: pins-server:${{ needs.plan.outputs.server_tag }}
+          build-args: |
+            PINS_VERSION=${{ needs.plan.outputs.server_version }}
+            PINS_APP_VERSION=${{ needs.plan.outputs.app_version }}
+            PINS_COMMIT=${{ needs.plan.outputs.short }}
+          cache-from: type=gha,scope=server
+          cache-to: type=gha,mode=max,scope=server
+      - name: Save the image
+        run: docker save "pins-server:${{ needs.plan.outputs.server_tag }}" | zstd -T0 -12 -q -o server.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-server
+          path: server.tar.zst
+          compression-level: 0
+          retention-days: 3
+
+  image-web:
+    name: Site image
+    needs: plan
+    if: github.event_name != 'pull_request' && needs.plan.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/web.Dockerfile
+          load: true
+          tags: pins-web:${{ needs.plan.outputs.web_tag }}
+          build-args: |
+            BOT_API_URL=http://pins-api.pinsider.svc.cluster.local:8997
+            BOT_SITE_URL=https://bot.pinsider.org
+            PINS_WEB_VERSION=${{ needs.plan.outputs.web_version }}
+            PINS_APP_VERSION=${{ needs.plan.outputs.app_version }}
+            PINS_COMMIT=${{ needs.plan.outputs.short }}
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,mode=max,scope=web
+      - name: Save the image
+        run: docker save "pins-web:${{ needs.plan.outputs.web_tag }}" | zstd -T0 -12 -q -o web.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-web
+          path: web.tar.zst
+          compression-level: 0
+          retention-days: 3
+
+  deploy:
+    name: Deploy
+    needs: [plan, rust, web, image-server, image-web]
+    # after every check that ran passed; skipped checks (parts that did not change) are fine
+    if: >-
+      always() && github.event_name != 'pull_request' && needs.plan.outputs.release == 'true' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment:
+      name: production
+      url: https://bot.pinsider.org
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: plan
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.server == 'true'
+        with:
+          name: image-server
+          path: bundle/images
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.web == 'true'
+        with:
+          name: image-web
+          path: bundle/images
+      - name: Build the bundle
+        run: |
+          mkdir -p bundle/k3s bundle/images
+          cp deploy/k3s/pins.yaml bundle/k3s/
+          jq '{sha, app, web: (.web // null), server: (.server // null), infra}' plan.json > bundle/release.json
+          cat bundle/release.json
+          tar -C bundle -cf bundle.tar .
+          ls -la bundle/images
+      - name: Ship it
+        env:
+          KEY: ${{ secrets.PINS_DEPLOY_KEY }}
+          HOST: ${{ secrets.PINS_DEPLOY_HOST }}
+          KNOWN_HOSTS: ${{ secrets.PINS_DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/pins && chmod 600 ~/.ssh/pins
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/pins -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 \
+            "root@$HOST" deploy < bundle.tar
+      - name: Tag the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP: ${{ needs.plan.outputs.app_version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          tags=$(node scripts/release.mjs tag --plan plan.json)
+          git push origin $tags
+          node scripts/release.mjs notes --plan plan.json > notes.md
+          gh release create "v$APP" --title "PINS $APP" --notes-file notes.md --verify-tag
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
