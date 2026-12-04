@@ -1,8 +1,9 @@
 [workspace]
 resolver = "2"
-# MVP: only the PopDEX client and the mention -> trade -> reply binary. The strategy core,
-# engine, store, API server and the earlier X crate were removed (see README.md).
-members = ["crates/popdex", "crates/mvp"]
+# redart: the PopDEX client and the redart server (mention -> trade -> reply, and the site's
+# API). The earlier strategy core, engine, store, API server and X crate were removed (see
+# README.md).
+members = ["crates/popdex", "crates/redart"]
 
 [workspace.package]
 version = "0.1.0"
@@ -34,7 +35,7 @@ hex = "0.4"
 toml = "1.2"
 axum = "0.8"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-pinmaker-popdex = { path = "crates/popdex" }
+redart-popdex = { path = "crates/popdex" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

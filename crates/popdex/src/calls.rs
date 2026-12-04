@@ -1,4 +1,4 @@
-//! Calldata for the calls Pinmaker makes. Agent-signed: batch place (post-only), batch
+//! Calldata for the calls redart makes. Agent-signed: batch place (post-only), batch
 //! cancel, cancel all, market orders (with an optional Builder fee), leverage. Wallet-signed
 //! setup calls (approve, revoke and rotate agents; authorize and revoke the Builder fee) are
 //! built here too but never go through the agent signer.
@@ -194,7 +194,7 @@ pub fn update_agent_expiration(agent: Address, new_expires_at_ms: u64) -> Call {
 }
 
 /// Wallet-signed: let `builder` charge at most `futures_max_fee_rate` (18-decimal fraction)
-/// on this account's futures orders. The spot cap is 0: Pinmaker places no spot orders.
+/// on this account's futures orders. The spot cap is 0: redart places no spot orders.
 pub fn authorize_builder(builder: Address, futures_max_fee_rate: U256) -> Call {
     let data = IBuilder::authorizeBuilderCall { builder, spotMaxFeeRate: U256::ZERO, futuresMaxFeeRate: futures_max_fee_rate }.abi_encode();
     Call { to: precompile::BUILDER, data: data.into() }

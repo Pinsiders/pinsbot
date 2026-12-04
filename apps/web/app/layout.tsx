@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'Pinmaker: trade on PopDEX from X',
+  title: 'redart: trade on PopDEX from X',
   description: 'Link your X account and your PopDEX wallet once, then trade by posting on X.',
   referrer: 'no-referrer',
 };

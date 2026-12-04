@@ -1,15 +1,15 @@
-# Pinmaker MVP: trade by mention
+# redart: trade on PopDEX by posting on X
 
 Users link their X account and their PopDEX wallet once on the site. After that, a trade they
 post on X runs on **their own PopDEX account**, through a trading agent they approved for that
-account only, with Pinmaker's Builder fee on each fill.
+account only, with redart's Builder fee on each fill.
 
 Everything on X goes through the official X API v2 and nothing else: no third-party
 readers or scrapers.
 
 0. **Onboarding (the site, `apps/web`):** the user's wallet signs everything; see Security.
    - Sign in with the wallet (Sign-In with Ethereum).
-   - Link X: post a one-time code (`@bot #pinlink CODE`) from the X account, then confirm on
+   - Link X: post a one-time code (`@bot #redartlink CODE`) from the X account, then confirm on
      the site that the account shown is theirs.
    - Approve a PopDEX trading agent (`approveAgent`, this account only, 30 days). It can
      trade and cancel; it cannot withdraw or move funds.
@@ -25,7 +25,7 @@ readers or scrapers.
      billed.
    - X pushes matches over `GET /2/tweets/search/stream`. After a drop, and at start, recent
      search (`GET /2/tweets/search/recent`) with the same rules covers the gap.
-   - Alternatives (`MVP_MENTIONS`): the Activity API stream (`activity`), which delivers
+   - Alternatives (`REDART_MENTIONS`): the Activity API stream (`activity`), which delivers
      and bills every mention, or the mentions poll alone (`poll`).
 2. **Trade or not:** only a trade gets a reply.
    - A trade is a complete command, or a try at one: at least two of action, market and
@@ -44,24 +44,24 @@ readers or scrapers.
 5. **Smart resolution:**
    - **Leverage left out:** 1x when the size fits the available balance. Otherwise the
      implied leverage `ceil(size / available)` is used, if it is within the venue's maximum
-     and `MVP_MAX_LEVERAGE`; above that the trade is refused with the number it would need.
+     and `REDART_MAX_LEVERAGE`; above that the trade is refused with the number it would need.
    - **Action or market missing:** a small local structured model (`model/`, GLiNER2.5-Decide)
-     may fill it, only above `MVP_MODEL_MIN_CONFIDENCE`. It never supplies a size or leverage
+     may fill it, only above `REDART_MODEL_MIN_CONFIDENCE`. It never supplies a size or leverage
      and never settles a conflict (two markets, two sizes).
 6. **Execute:** on PopDEX only, on the poster's own account.
    - `paper`: fills at the live touch from PopDEX's public book feed, a paper balance per
      user.
-   - `live`: a market order signed by the user's own agent, carrying Pinmaker's Builder fee;
+   - `live`: a market order signed by the user's own agent, carrying redart's Builder fee;
      `close` is a reduce-only market order for the whole position (the fee applies there
      too).
-   - The smallest trade is `MVP_MIN_TRADE_USD` ($15) of position size, checked after the
+   - The smallest trade is `REDART_MIN_TRADE_USD` ($15) of position size, checked after the
      size is rounded down to the market's lot. At the 0.1% fee, $15 pays for X's $0.015 per
      command. The refusal names the smallest amount that works at that price.
 7. **Reply:** to the original post through the X API (`POST /2/tweets`, OAuth 1.0a, the bot
    account's own keys).
 
 Code:
-- `crates/mvp` (Axum, Tokio): the bot, the user store and the site's API.
+- `crates/redart` (Axum, Tokio): the bot, the user store and the site's API.
 - `crates/popdex`: the PopDEX client (signing, calldata cross-checked against viem, RPC with
   a send lock, REST, book feed).
 - `apps/web` (Next.js, Tailwind): the onboarding site. It proxies `/api` to the Rust server.
@@ -101,32 +101,30 @@ Run it on a server near these services rather than a home connection, and always
 
 ## Run
 
-Requires Rust stable. On macOS with an unaccepted Xcode licence, export
-`DEVELOPER_DIR=/Library/Developer/CommandLineTools` first.
+On a server, use Docker (see Deploy). To run on your own machine:
 
-Two processes: the Rust server (the bot and the site's API) and the site.
+Requires Rust stable and Node 22 with pnpm. On macOS with an unaccepted Xcode licence,
+export `DEVELOPER_DIR=/Library/Developer/CommandLineTools` first.
 
-From the X Developer Console (an app on pay-per-use, ideally created by the bot account
-itself; see Costs), with the app's permissions set to Read and write:
+Two processes: the Rust server (the bot and the site's API) and the site. Every setting is
+listed, with comments, in `.env.example`. You need, from the X Developer Console, an app on
+pay-per-use (ideally created by the bot account itself; see Costs) with its permissions
+set to Read and write.
 
 ```bash
-export X_API_KEY=... X_API_SECRET=...           # the app's consumer key and secret
-export X_ACCESS_TOKEN=... X_ACCESS_SECRET=...   # the bot account's access token and secret
-export X_BEARER_TOKEN=...                       # the app's Bearer token (streams, rules, search)
-export MVP_BOT_HANDLE=yourbot                   # the bot's X handle, without @
-export MVP_ALLOWED_AUTHORS=1234567890,...       # X user ids who may link (a closed beta), or * for anyone
-export MVP_MASTER_KEY=$(openssl rand -hex 32)   # seals the agent keys; keep it safe and stable
-export MVP_BUILDER_ADDRESS=0x...                # the Builder account that receives the fee (address only)
-cargo run --release -p pinmaker-mvp
+cp .env.example .env                            # fill it in; it is never committed
+set -a; source .env; set +a
+cargo run --release -p redart                   # the bot and the API on 127.0.0.1:8080
 ```
 
 ```bash
 pnpm install
-pnpm --dir apps/web build
-pnpm --dir apps/web start                       # the site on http://localhost:3100
+pnpm --dir apps/web dev                         # the site on http://localhost:3100
 ```
 
-That runs in paper mode with replies written to the log, with real-time mentions on.
+That runs in paper mode with replies written to the log, with real-time mentions on. Open
+the site at exactly `http://localhost:3100` (the wallet sign-in is bound to the site's
+address, `REDART_PUBLIC_URL`).
 
 - **The master key:** losing it loses every sealed agent (users approve again); leaking it
   together with the users file exposes the agents (they can trade, not withdraw). Keep it
@@ -134,18 +132,18 @@ That runs in paper mode with replies written to the log, with real-time mentions
 - **The Builder account:** a normal PopDEX account with at least $1,000 of equity (PopDEX's
   rule for Builders). Only its address is set here. Its key never goes on this server; the
   owner claims the fees from it with `withdrawBuilderFee()`.
-- **The site's address:** in production set `MVP_PUBLIC_URL=https://your.site`, serve the
-  site behind TLS, and keep the Rust server on localhost (the site proxies `/api` to it,
-  `PINMAKER_API_URL` on the site's side, default `http://127.0.0.1:8080`).
+- **The site's address:** on your machine the site proxies `/api` to the Rust server
+  (`REDART_API_URL` on the site's side, default `http://127.0.0.1:8080`). On a server, Caddy
+  sends `/api` to it directly (see Deploy).
 - **Account check:** at start `GET /2/users/me` reads the account the keys belong to. The
-  program refuses to start if it is not `MVP_BOT_HANDLE`.
+  program refuses to start if it is not `REDART_BOT_HANDLE`.
 - **Rules:** the program keeps the app's Filtered Stream rules in line with the users (tags
-  starting `pinmaker-mvp`). It adds what is missing, deletes its own stale rules, and leaves
+  starting `redart`). It adds what is missing, deletes its own stale rules, and leaves
   other rules alone with a warning, since what they match is delivered and billed too.
   Nothing has to be switched off on exit: the stream bills what it delivers, and with no
   stream open nothing is delivered.
-- **Activity API (`MVP_MENTIONS=activity`):** the program subscribes the app to mentions
-  and replies for the bot (tag `pinmaker-mvp`), or finds the subscriptions from an earlier
+- **Activity API (`REDART_MENTIONS=activity`):** the program subscribes the app to mentions
+  and replies for the bot (tag `redart`), or finds the subscriptions from an earlier
   run. To retire them, list them with `GET /2/activity/subscriptions` and delete each with
   `DELETE /2/activity/subscriptions/:id`.
 - **Health:** `curl http://127.0.0.1:8080/health` shows whether the stream is connected,
@@ -155,12 +153,12 @@ Posting replies publicly and executing live each need their own lock, on purpose
 
 ```bash
 # public replies
-export MVP_REPLY_MODE=post
-export PINMAKER_X_ALLOW_POST=yourbot    # must equal MVP_BOT_HANDLE
+export REDART_REPLY_MODE=post
+export REDART_X_ALLOW_POST=yourbot    # must equal REDART_BOT_HANDLE
 
 # live execution on PopDEX, on each user's own account
-export MVP_EXEC_MODE=live POPDEX_NETWORK=testnet
-export PINMAKER_ALLOW_SEND=testnet      # must equal POPDEX_NETWORK
+export REDART_EXEC_MODE=live POPDEX_NETWORK=testnet
+export REDART_ALLOW_SEND=testnet      # must equal POPDEX_NETWORK
 ```
 
 ### All settings
@@ -169,38 +167,38 @@ export PINMAKER_ALLOW_SEND=testnet      # must equal POPDEX_NETWORK
 |---|---|---|
 | `X_API_KEY`, `X_API_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_SECRET` | required | the app's keys and the bot account's tokens (OAuth 1.0a): the account check, post reads, mentions poll, subscriptions, replies |
 | `X_BEARER_TOKEN` | required with a stream | the app's Bearer token: both streams, the rules and the catch-up search |
-| `MVP_BOT_HANDLE` | required | bot handle; checked against the keys at start |
-| `MVP_ALLOWED_AUTHORS` | required | X user ids who may link an account (a closed beta), or `*` for anyone. Each linked account trades only its own wallet |
-| `MVP_MASTER_KEY` | required | 64 hex characters; seals the agent keys (`openssl rand -hex 32`) |
-| `MVP_BUILDER_ADDRESS` | required with a fee | the Builder account that receives the fee (its address only) |
-| `MVP_BUILDER_FEE` | `0.001` | the fee on each fill as a fraction, 0 to 0.001 (PopDEX's futures maximum, 0.1%); `0` charges none |
-| `MVP_MIN_TRADE_USD` | `15` | the smallest position, after rounding to the lot |
-| `MVP_PUBLIC_URL` | `http://localhost:3100` | the site as users open it: the wallet sign-in names it and requests must come from it. https, or plain http only on localhost |
-| `MVP_SESSION_SECRET` | random per start | signs the session cookies (64+ hex characters); set it so sign-ins survive a restart |
-| `MVP_AGENT_EXPIRY_DAYS` | `30` | how long an approved agent lasts; the site offers a renewal in the last 7 days |
-| `MVP_USERS_FILE` | `mvp-users.json` | the user store (owner-only file permissions) |
-| `MVP_AUDIT_FILE` | `mvp-audit.log` | every sign-in, link and setup change, without secrets |
-| `MVP_BOT_USER_ID` | read from the keys | the bot's own id; only needed if `GET /2/users/me` cannot be reached at start |
-| `MVP_MENTIONS` | `filtered` | `filtered`: the Filtered Stream, only trades from users who can trade (and link posts) are read. `activity`: the Activity API stream plus the mentions poll, every mention is read and billed. `poll`: the mentions poll alone |
-| `MVP_STREAM_REPLIES` | `on` | `activity` only: also subscribe to replies addressed to the bot (`post.reply.create`) |
-| `MVP_POLL_MS` | `30000` with a stream, `3000` for `poll` | at least 3000 (X allows 300 mentions reads per 15 minutes per user). With `filtered`: how often the catch-up search runs while a gap is open, at least 2 s per rule (X allows 450 searches per 15 minutes); with the stream up and no gap it does not run. An empty read costs nothing |
-| `MVP_MAX_AGE_SECS` | `600` | older mentions are never executed |
-| `MVP_EXEC_MODE` | `paper` | `paper` or `live` |
+| `REDART_BOT_HANDLE` | required | bot handle; checked against the keys at start |
+| `REDART_ALLOWED_AUTHORS` | required | X user ids who may link an account (a closed beta), or `*` for anyone. Each linked account trades only its own wallet |
+| `REDART_MASTER_KEY` | required | 64 hex characters; seals the agent keys (`openssl rand -hex 32`) |
+| `REDART_BUILDER_ADDRESS` | required with a fee | the Builder account that receives the fee (its address only) |
+| `REDART_BUILDER_FEE` | `0.001` | the fee on each fill as a fraction, 0 to 0.001 (PopDEX's futures maximum, 0.1%); `0` charges none |
+| `REDART_MIN_TRADE_USD` | `15` | the smallest position, after rounding to the lot |
+| `REDART_PUBLIC_URL` | `http://localhost:3100` | the site as users open it: the wallet sign-in names it and requests must come from it. https, or plain http only on localhost |
+| `REDART_SESSION_SECRET` | random per start | signs the session cookies (64+ hex characters); set it so sign-ins survive a restart |
+| `REDART_AGENT_EXPIRY_DAYS` | `30` | how long an approved agent lasts; the site offers a renewal in the last 7 days |
+| `REDART_USERS_FILE` | `redart-users.json` | the user store (owner-only file permissions) |
+| `REDART_AUDIT_FILE` | `redart-audit.log` | every sign-in, link and setup change, without secrets |
+| `REDART_BOT_USER_ID` | read from the keys | the bot's own id; only needed if `GET /2/users/me` cannot be reached at start |
+| `REDART_MENTIONS` | `filtered` | `filtered`: the Filtered Stream, only trades from users who can trade (and link posts) are read. `activity`: the Activity API stream plus the mentions poll, every mention is read and billed. `poll`: the mentions poll alone |
+| `REDART_STREAM_REPLIES` | `on` | `activity` only: also subscribe to replies addressed to the bot (`post.reply.create`) |
+| `REDART_POLL_MS` | `30000` with a stream, `3000` for `poll` | at least 3000 (X allows 300 mentions reads per 15 minutes per user). With `filtered`: how often the catch-up search runs while a gap is open, at least 2 s per rule (X allows 450 searches per 15 minutes); with the stream up and no gap it does not run. An empty read costs nothing |
+| `REDART_MAX_AGE_SECS` | `600` | older mentions are never executed |
+| `REDART_EXEC_MODE` | `paper` | `paper` or `live` |
 | `POPDEX_NETWORK` | `testnet` | `testnet` or `mainnet` |
-| `PINMAKER_ALLOW_SEND` | unset (locked) | live only: must equal the network name |
-| `MVP_PAPER_BALANCE` | `1000` | paper balance in USD, per user |
-| `MVP_MAX_TRADE_USD` | `100` | largest size per command |
-| `MVP_MAX_LEVERAGE` | `20` | leverage cap, never above the venue's maximum |
-| `MVP_REPLY_MODE` | `log` | `log` or `post` |
-| `PINMAKER_X_ALLOW_POST` | unset (locked) | post only: must equal the bot handle |
-| `MVP_MODEL_URL` | none (model off) | e.g. `http://127.0.0.1:8090` |
-| `MVP_MODEL_MIN_CONFIDENCE` | `0.85` | below this a model answer is ignored |
-| `MVP_STATE_FILE` | `mvp-state.log` | ids of handled mentions; a restart never re-executes them |
-| `MVP_MARKETS_FILE` | `config/markets.toml` | PopDEX market specs |
-| `MVP_BIND` | `127.0.0.1:8080` | the API and the health endpoint (keep it on localhost) |
+| `REDART_ALLOW_SEND` | unset (locked) | live only: must equal the network name |
+| `REDART_PAPER_BALANCE` | `1000` | paper balance in USD, per user |
+| `REDART_MAX_TRADE_USD` | `100` | largest size per command |
+| `REDART_MAX_LEVERAGE` | `20` | leverage cap, never above the venue's maximum |
+| `REDART_REPLY_MODE` | `log` | `log` or `post` |
+| `REDART_X_ALLOW_POST` | unset (locked) | post only: must equal the bot handle |
+| `REDART_MODEL_URL` | none (model off) | e.g. `http://127.0.0.1:8090` |
+| `REDART_MODEL_MIN_CONFIDENCE` | `0.85` | below this a model answer is ignored |
+| `REDART_STATE_FILE` | `redart-state.log` | ids of handled mentions; a restart never re-executes them |
+| `REDART_MARKETS_FILE` | `config/markets.toml` | PopDEX market specs |
+| `REDART_BIND` | `127.0.0.1:8080` | the API and the health endpoint (keep it on localhost) |
 | `X_API_BASE` | `https://api.x.com` | for tests |
 | `RUST_LOG` | `info` | log level |
-| `PINMAKER_API_URL` (the site) | `http://127.0.0.1:8080` | where the site proxies `/api` |
+| `REDART_API_URL` (the site) | `http://127.0.0.1:8080` | where the site proxies `/api` |
 
 ### Security
 
@@ -209,24 +207,24 @@ export PINMAKER_ALLOW_SEND=testnet      # must equal POPDEX_NETWORK
   that wallet, checks the signature is that wallet's, and reads PopDEX afterwards to see what
   took effect. It never signs or sends for a user's wallet.
 - **Agents can trade, never withdraw.** Each is approved for one account only
-  (`isGlobal = false`), named `PINMAKER` (one of the account's 10 agent slots), with an
+  (`isGlobal = false`), named `REDART` (one of the account's 10 agent slots), with an
   expiry, and rotated with `replaceAgent` rather than approved twice. The signer refuses any
   call for another account, and any call outside orders and leverage.
 - **Agent keys are sealed:** a fresh key per approval, sealed at once with AES-256-GCM under
-  a per-key data key, itself sealed with `MVP_MASTER_KEY`, bound to the wallet and the
+  a per-key data key, itself sealed with `REDART_MASTER_KEY`, bound to the wallet and the
   agent's address. The key is opened once, when the user becomes ready, and dropped from the
   store when the agent is revoked.
 - **Linking X needs both sides:** a post with the one-time code proves the X account, and the
   signed-in wallet confirms it. A guessed code can never attach someone else's X account to a
   wallet. Codes are single use and last 15 minutes; one X account trades one wallet.
 - **The site:** sessions in an HttpOnly, SameSite=Strict cookie (Secure on https); every
-  write needs the `x-pinmaker` header and the site's own Origin; a strict CSP (network calls
+  write needs the `x-redart` header and the site's own Origin; a strict CSP (network calls
   only to the site and PopDEX's RPC), no framing, no referrer; 16 KB bodies; rate limits on
   sign-in, codes and setup steps.
 - **What a compromise could do:** someone with the master key and the users file could trade
   (not withdraw) users' accounts until the agents are revoked; someone who takes over a
   user's X account could trade that user's account within the caps
-  (`MVP_MAX_TRADE_USD`, `MVP_MAX_LEVERAGE`). Users can revoke from the site or from PopDEX.
+  (`REDART_MAX_TRADE_USD`, `REDART_MAX_LEVERAGE`). Users can revoke from the site or from PopDEX.
 
 ### Costs
 
@@ -247,7 +245,7 @@ X bills a post once per 24-hour UTC window, so a post seen by both a stream and 
 or poll on the same day is billed once. Pay-per-use reads are capped at 3 million posts a
 month.
 
-Pinmaker's income is the Builder fee: 0.1% of each fill, so $0.015 on a $15 trade (the cost
+redart's income is the Builder fee: 0.1% of each fill, so $0.015 on a $15 trade (the cost
 of its command) and $0.10 on a $100 trade, at open and again at close. PopDEX credits it to
 the Builder account, from which the owner claims it.
 
@@ -266,7 +264,7 @@ And on PopDEX, from its Builder guide but not yet run end to end:
 - the onboarding transactions from a real wallet: `approveAgent` (or `replaceAgent`) and
   `authorizeBuilder` as EIP-712 transactions with the default gas limit, sent from the
   browser to PopDEX's RPC;
-- the agent list's `name` field reading back as `PINMAKER`, and the authorized Builders list
+- the agent list's `name` field reading back as `REDART`, and the authorized Builders list
   format;
 - a live order carrying the Builder fee, and the fee arriving at the Builder account.
 
@@ -275,11 +273,66 @@ And on PopDEX, from its Builder guide but not yet run end to end:
 ```bash
 pip install "gliner2[local]"
 python model/decide_server.py           # serves POST /decide on 127.0.0.1:8090
-export MVP_MODEL_URL=http://127.0.0.1:8090
+export REDART_MODEL_URL=http://127.0.0.1:8090
 ```
 
 Needs a live test: the model card shows labels but not confidence scores. If no confidence comes
 back, every model answer counts as unsure and incomplete posts are refused.
+
+## Deploy
+
+Everything runs on one Linux server with Docker: three containers from `docker-compose.yml`.
+
+| Container | What | Reachable from |
+|---|---|---|
+| `caddy` | HTTPS for the domain (Let's Encrypt, renewed on its own); sends `/api` to `server` and the rest to `web` | the internet, ports 80 and 443 |
+| `web` | the site (Next.js standalone) | `caddy` only |
+| `server` | the bot and the site's API (`/health` stays internal) | `caddy` only |
+
+1. Point the domain (for example `redart.bot`) at the server: an A record, and AAAA for
+   IPv6.
+2. Open ports 80 and 443. Caddy needs 80 for the certificate challenge.
+3. Install Docker with its Compose plugin.
+4. Get the code and the settings:
+
+   ```bash
+   git clone <this repository> redart && cd redart
+   cp .env.example .env
+   chmod 600 .env                                 # then fill it in
+   ```
+
+5. Start it:
+
+   ```bash
+   docker compose up -d --build
+   ```
+
+6. Check it:
+
+   ```bash
+   docker compose ps
+   docker compose logs -f server
+   docker compose exec server curl -s localhost:8080/health
+   ```
+
+   Then open `https://<your domain>`.
+
+To update, run `git pull`, then `docker compose up -d --build` again. The server stops
+cleanly on SIGTERM. Its streams reconnect on start, the catch-up search covers the
+restart, and the claim log keeps every post from running twice.
+
+- **Data:** the `redart-data` volume holds the users file, the audit log and the claim log.
+  Back it up regularly. Keep `REDART_MASTER_KEY` backed up separately: the key opens the
+  sealed agents, so never keep the two together.
+- **One server at a time:** X's Filtered Stream allows one connection per app. A second
+  copy would push the first one off.
+- **Speed:** run it in a region close to X and PopDEX, then compare the
+  `pushed N ms after it was posted` log lines. Docker adds no measurable time to the
+  trade path.
+- **The locks:** in `.env`, as everywhere: `REDART_EXEC_MODE=live` with
+  `REDART_ALLOW_SEND`, and `REDART_REPLY_MODE=post` with `REDART_X_ALLOW_POST`.
+- **The images:** both run as a non-root user and include a health check. The server image
+  builds from Rust stable (`rust:1-bookworm`), and the site image from Node 22.
 
 ## Test
 
@@ -287,7 +340,7 @@ back, every model answer counts as unsure and incomplete posts are refused.
 cargo test --workspace
 ```
 
-`crates/mvp/tests/flow.rs` runs the whole flow against a stand-in for the X API and the
+`crates/redart/tests/flow.rs` runs the whole flow against a stand-in for the X API and the
 model. The stand-in re-checks every OAuth signature and Bearer token, streams events in
 chunks, and matches recent search roughly the way X's rules do. Covered:
 - the three examples above;
@@ -325,10 +378,10 @@ chunks, and matches recent search roughly the way X's rules do. Covered:
   delivered). A linked user whose setup is not complete gets the reason when they try to
   trade.
 - **No links in replies:** a reply with a URL costs X's $0.200 instead of $0.010, so replies
-  name "the Pinmaker site" instead.
+  name "the redart site" instead.
 - **Only trades are answered.** Everything else is left unanswered (for now), and is not
   claimed, so a full-text copy of the same post from another source can still be handled.
-- **At most once per post:** its id is written and synced to `MVP_STATE_FILE` before anything
+- **At most once per post:** its id is written and synced to `REDART_STATE_FILE` before anything
   is executed.
 - **Missed posts:** after a drop the stream reconnects with X's recommended backoff.
   - The Filtered Stream has no backfill on pay-per-use (Enterprise only). Recent search
@@ -340,7 +393,7 @@ chunks, and matches recent search roughly the way X's rules do. Covered:
 - **Silent stream:** X sends a keep-alive at least every 20 s; after 30 s of silence the
   connection is treated as dead and reopened.
 - **Age from the post id:** a post's age comes from its id (X ids carry their creation time),
-  so the `MVP_MAX_AGE_SECS` rule never depends on a date field's format.
+  so the `REDART_MAX_AGE_SECS` rule never depends on a date field's format.
 - **A refused token stops the stream** (401 or 403), and the catch-up search (or the
   mentions poll) keeps running.
 - **Authors must match:** if a post read by id names a different author than the delivered
@@ -361,9 +414,9 @@ Everything below exists in full on the `m6-x` branch.
 | The earlier `apps/web` (landing, fees, safety, cabinet, animations) | Replaced by a minimal onboarding site (`apps/web`, Next.js and Tailwind): link X and the wallet, approve, authorize the fee, leave |
 | `crates/core` (maker strategy, quoting, risk model, Python parity tests) | Volume quoting is out of scope |
 | `crates/engine` (session actor, scheduler, paper queue model, kill switch, watchdog, estimates, stats) | Replaced by direct PopDEX execution, which is a shorter path for single trades |
-| `crates/store` (Postgres and in-memory store, audit chain, X tables) | No database in scope: a JSON user store and an audit log cover this MVP. Its key sealing lives on in `crates/mvp/src/crypto.rs` |
-| `crates/api` (sessions, account, engine routes, simulator, CLI) | Only onboarding is in scope. Its wallet sign-in and setup-call flow live on in `crates/mvp/src/siwe.rs`, `onboarding.rs` and `web.rs` |
-| `crates/x` (volume and stats commands, image cards, DM reports, linking, spend cap, dry run) | Out of scope. Its OAuth signer and mentions polling live on in `crates/mvp/src/oauth1.rs` and `crates/mvp/src/xapi.rs` |
+| `crates/store` (Postgres and in-memory store, audit chain, X tables) | No database in scope: a JSON user store and an audit log cover this MVP. Its key sealing lives on in `crates/redart/src/crypto.rs` |
+| `crates/api` (sessions, account, engine routes, simulator, CLI) | Only onboarding is in scope. Its wallet sign-in and setup-call flow live on in `crates/redart/src/siwe.rs`, `onboarding.rs` and `web.rs` |
+| `crates/x` (volume and stats commands, image cards, DM reports, linking, spend cap, dry run) | Out of scope. Its OAuth signer and mentions polling live on in `crates/redart/src/oauth1.rs` and `crates/redart/src/xapi.rs` |
 | twitterapi.io (mention stream and poll) and FxTwitter (post reads), used by the first MVP build | Replaced by the official X API only: X's own licensed route, with real-time push |
 | `services/tv-feed` (TradingView reference sidecar) | Only the engine used it |
 | `config/fees.toml`, `config/estimate.toml`, `config/risk.toml` | Engine-only settings |
@@ -376,6 +429,6 @@ Everything below exists in full on the `m6-x` branch.
 
 | Kept on purpose | Why |
 |---|---|
-| `PINMAKER_ALLOW_SEND` and `PINMAKER_X_ALLOW_POST` locks, paper and log defaults | The owner's rule: nothing trades or posts publicly without an explicit go |
-| `MVP_ALLOWED_AUTHORS`, `MVP_MAX_TRADE_USD`, `MVP_MAX_LEVERAGE` | A closed beta by default, and caps on every command |
+| `REDART_ALLOW_SEND` and `REDART_X_ALLOW_POST` locks, paper and log defaults | The owner's rule: nothing trades or posts publicly without an explicit go |
+| `REDART_ALLOWED_AUTHORS`, `REDART_MAX_TRADE_USD`, `REDART_MAX_LEVERAGE` | A closed beta by default, and caps on every command |
 | `tools/xcheck` | Checks PopDEX calldata byte for byte against viem (`crates/popdex/tests/xcheck.rs`) |

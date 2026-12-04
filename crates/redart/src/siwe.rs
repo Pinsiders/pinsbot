@@ -108,7 +108,7 @@ pub(crate) mod tests {
 
     pub fn message(domain: &str, address: &str, nonce: &str, issued: &str) -> String {
         format!(
-            "{domain} wants you to sign in with your Ethereum account:\n{address}\n\nSign in to Pinmaker.\n\nURI: http://{domain}\nVersion: 1\nChain ID: 1\nNonce: {nonce}\nIssued At: {issued}"
+            "{domain} wants you to sign in with your Ethereum account:\n{address}\n\nSign in to redart.\n\nURI: http://{domain}\nVersion: 1\nChain ID: 1\nNonce: {nonce}\nIssued At: {issued}"
         )
     }
 

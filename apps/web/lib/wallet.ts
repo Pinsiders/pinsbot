@@ -1,6 +1,6 @@
 // The user's own wallet, through the injected EIP-1193 provider. It signs the sign-in
 // message and each PopDEX setup action; this page sends the signed setup transactions to
-// PopDEX's RPC itself. Pinmaker's server never signs or sends for the user's wallet.
+// PopDEX's RPC itself. redart's server never signs or sends for the user's wallet.
 
 import { api, type Call, type Me } from './api';
 
@@ -55,7 +55,7 @@ export async function signIn(eth: Eip1193): Promise<Me> {
     `${n.domain} wants you to sign in with your Ethereum account:`,
     n.address,
     '',
-    'Sign in to Pinmaker to link your X account and your PopDEX wallet.',
+    'Sign in to redart to link your X account and your PopDEX wallet.',
     '',
     `URI: ${n.uri}`,
     'Version: 1',
@@ -69,8 +69,8 @@ export async function signIn(eth: Eip1193): Promise<Me> {
 
 /**
  * One PopDEX setup action as an EIP-712 "UserAction" transaction: the wallet's nonce from
- * PopDEX's RPC, the typed data from Pinmaker (only for a call it prepared for this wallet),
- * the wallet's signature, the 0x7f transaction from Pinmaker, then PopDEX's RPC. The wallet
+ * PopDEX's RPC, the typed data from redart (only for a call it prepared for this wallet),
+ * the wallet's signature, the 0x7f transaction from redart, then PopDEX's RPC. The wallet
  * signs on whatever network it is on; it is never asked to add or switch one.
  */
 export async function sendSetupCall(eth: Eip1193, rpcUrl: string, wallet: string, call: Call, onPhase: (p: string) => void): Promise<void> {
@@ -95,7 +95,7 @@ export async function sendSetupCall(eth: Eip1193, rpcUrl: string, wallet: string
   throw new Error('PopDEX has not confirmed it yet. Check again in a minute.');
 }
 
-/** Asks Pinmaker to read PopDEX until `done` holds (PopDEX's REST can lag a moment). */
+/** Asks redart to read PopDEX until `done` holds (PopDEX's REST can lag a moment). */
 export async function confirmUntil(done: (m: Me) => boolean): Promise<{ me: Me; ok: boolean }> {
   let me = await api<Me>('/confirm', {});
   for (let i = 0; i < 9 && !done(me); i += 1) {

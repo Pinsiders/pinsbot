@@ -1,11 +1,11 @@
-//! PopDEX client for Pinmaker.
+//! PopDEX client for redart.
 //!
 //! - Reads: REST under the shared per-IP weight budget, JSON-RPC (`eth_call`, receipts).
 //! - Feeds: WebSocket market data (book with books5 cross-check resync, trades, ticker)
 //!   and account channels (orders, fills, positions).
 //! - Writes: calldata for the Order and UserConfig precompiles, signed by an agent key
 //!   whose signer refuses anything but trading calls for its own account. Sending is
-//!   locked unless `PINMAKER_ALLOW_SEND` names the network (see [`rpc::SendGate`]).
+//!   locked unless `REDART_ALLOW_SEND` names the network (see [`rpc::SendGate`]).
 
 pub mod abi;
 pub mod book;

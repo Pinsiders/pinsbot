@@ -125,7 +125,7 @@ impl RestClient {
 
     /// Against another host (a stand-in for tests).
     pub fn with_base(base: &str, budget: SharedBudget) -> Result<Self> {
-        let http = reqwest::Client::builder().user_agent("pinmaker/0.1").timeout(Duration::from_secs(15)).build()?;
+        let http = reqwest::Client::builder().user_agent("redart/0.1").timeout(Duration::from_secs(15)).build()?;
         Ok(Self { http, base: base.trim_end_matches('/').to_string(), budget })
     }
 

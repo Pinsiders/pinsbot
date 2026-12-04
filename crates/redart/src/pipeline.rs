@@ -3,7 +3,7 @@
 //! poll of the mentions timeline) -> trade or not -> claim -> parse -> resolve -> execute
 //! (the author's own PopDEX account) -> reply (X API). X is the only source and the only
 //! destination. Anything that is not a trade gets no reply. A post carrying a link code
-//! (`#pinlink`) is handed to onboarding and never answered.
+//! (`#redartlink`) is handed to onboarding and never answered.
 //!
 //! Built for speed:
 //! - Every ready user's venue is already warm (`accounts.rs`): reaching it is one lookup.
@@ -102,7 +102,7 @@ fn filled(f: &Fill, venue: &str, what: &str) -> String {
 
 impl App {
     fn now_secs() -> i64 {
-        pinmaker_popdex::ws::now_ms() / 1000
+        redart_popdex::ws::now_ms() / 1000
     }
 
     /// Queues `m` on its author's queue and returns at once. The receiver yields the reply
@@ -112,7 +112,7 @@ impl App {
         let (done, rx) = oneshot::channel();
         if Onboarding::code_in(&m.text).is_some() {
             if !m.repost && m.author_id != self.bot_user_id {
-                let now = pinmaker_popdex::ws::now_ms();
+                let now = redart_popdex::ws::now_ms();
                 if let Some(w) = self.onboarding.offer_link(&m.text, &m.author_id, &m.author_handle, m.created_secs.map(|s| s * 1000), now) {
                     tracing::info!("@{} posted the link code of {w}; waiting for the wallet to confirm", m.author_handle);
                 }
@@ -150,7 +150,7 @@ impl App {
     /// One backstop poll: read the mentions newer than the cursor, dispatch each, wait for
     /// all of them. Returns how many were handled (claimed).
     pub async fn poll_once(self: &Arc<Self>) -> usize {
-        let now = pinmaker_popdex::ws::now_ms();
+        let now = redart_popdex::ws::now_ms();
         if now < *self.resume_at_ms.lock().expect("resume lock") {
             return 0;
         }
@@ -189,7 +189,7 @@ impl App {
     /// `since_secs`, every post dispatched, all awaited. Only posts the rules match are read
     /// and billed. Returns how many were handled (claimed).
     pub async fn catch_up(self: &Arc<Self>, queries: &[String], since_secs: i64) -> Result<usize, XError> {
-        let now = pinmaker_popdex::ws::now_ms();
+        let now = redart_popdex::ws::now_ms();
         let mut batch = Vec::new();
         for q in queries {
             match self.x.search_recent(q, since_secs, MAX_PAGES).await {
@@ -233,7 +233,7 @@ impl App {
         // Only linked X accounts trade, each on its own PopDEX account.
         let venue = self.accounts.venue(&m.author_id);
         let blocked = if venue.is_none() {
-            match self.accounts.blocked(&m.author_id, pinmaker_popdex::ws::now_ms()) {
+            match self.accounts.blocked(&m.author_id, redart_popdex::ws::now_ms()) {
                 Some(why) => Some(why),
                 None => return None,
             }

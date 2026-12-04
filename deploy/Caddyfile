@@ -1,0 +1,24 @@
+# The one way in: HTTPS for the site, with certificates from Let's Encrypt (Caddy gets and
+# renews them on its own; ports 80 and 443 must be open and the domain must point here).
+#
+# /api goes straight to the server, everything else to the site. /health is not exposed.
+
+{$REDART_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+
+	handle /api/* {
+		reverse_proxy server:8080 {
+			# the real client address, for the server's rate limits (overwrites any sent value)
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle {
+		reverse_proxy web:3100
+	}
+}

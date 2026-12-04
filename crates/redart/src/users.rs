@@ -81,13 +81,13 @@ impl User {
         }
         match &self.agent {
             Some(a) if a.status == AgentStatus::Active && a.sealed.is_some() && a.expires_at_ms - now_ms > AGENT_MIN_LEFT_MS => {}
-            Some(a) if a.status == AgentStatus::Active => return Some("your PopDEX access has expired; renew it on the Pinmaker site"),
-            _ => return Some("PopDEX access is not approved; approve it on the Pinmaker site"),
+            Some(a) if a.status == AgentStatus::Active => return Some("your PopDEX access has expired; renew it on the redart site"),
+            _ => return Some("PopDEX access is not approved; approve it on the redart site"),
         }
         if let Some(rate) = fee_rate {
             let cap = self.builder_cap.as_deref().and_then(|c| c.parse::<f64>().ok()).unwrap_or(0.0);
             if cap + 1e-12 < rate {
-                return Some("the Pinmaker fee is not authorized; authorize it on the Pinmaker site");
+                return Some("the redart fee is not authorized; authorize it on the redart site");
             }
         }
         None
@@ -205,7 +205,7 @@ mod tests {
 
     fn temp(name: &str) -> (PathBuf, PathBuf) {
         let d = std::env::temp_dir();
-        let p = (d.join(format!("pmx-users-{name}-{}.json", std::process::id())), d.join(format!("pmx-audit-{name}-{}.log", std::process::id())));
+        let p = (d.join(format!("redart-users-{name}-{}.json", std::process::id())), d.join(format!("redart-audit-{name}-{}.log", std::process::id())));
         let _ = std::fs::remove_file(&p.0);
         let _ = std::fs::remove_file(&p.1);
         p

@@ -186,12 +186,12 @@ export function Onboarding() {
 
   const leave = () =>
     run(async () => {
-      if (!window.confirm("Remove Pinmaker's trading access and fee authorization, and unlink your X account?")) return;
+      if (!window.confirm("Remove redart's trading access and fee authorization, and unlink your X account?")) return;
       const { calls } = await api<{ calls: Step[] }>('/leave/prepare', {});
       for (const c of calls) await setup(c, c.kind === 'revoke_agent' ? 'Removing trading access' : 'Removing the fee');
       await confirmUntil((m) => m.agent?.status !== 'active');
       setMe(await api<Me>('/link/remove', {}));
-      setNotice({ text: "Pinmaker's access is removed.", kind: 'info' });
+      setNotice({ text: "redart's access is removed.", kind: 'info' });
     });
 
   const stepState = (done: boolean, open: boolean): StepState => (done ? 'done' : open ? 'current' : 'locked');
@@ -201,7 +201,7 @@ export function Onboarding() {
       <header className="mx-auto flex max-w-3xl items-center justify-between px-5 pt-5">
         <div className="flex items-center gap-2.5 font-bold tracking-wide">
           <span className="size-[22px] rounded-[7px] bg-gradient-to-br from-accent to-accent-soft shadow-[0_0_18px_rgba(123,114,255,0.5)]" aria-hidden />
-          Pinmaker
+          redart
         </div>
         <div className="flex items-center gap-2">
           {cfg && (
@@ -236,10 +236,10 @@ export function Onboarding() {
         <section>
           <h1 className="mb-2.5 mt-4 text-[26px] font-bold leading-tight tracking-tight sm:text-3xl">Trade on PopDEX by posting on X</h1>
           <p className="mb-3.5 text-slate-400">
-            Link your X account and your PopDEX wallet once. Then post <Code>{`@${bot} long btc ${min}$ 10x`}</Code> and Pinmaker places the order on your own account.
+            Link your X account and your PopDEX wallet once. Then post <Code>{`@${bot} long btc ${min}$ 10x`}</Code> and redart places the order on your own account.
           </p>
           <ul className="mb-6 grid gap-1.5 text-slate-400">
-            <li>Your funds stay in your PopDEX account. Pinmaker&apos;s access can trade, never withdraw.</li>
+            <li>Your funds stay in your PopDEX account. redart&apos;s access can trade, never withdraw.</li>
             {cfg?.fee && (
               <li>
                 One fee: <strong className="text-slate-100">{percent(rate)}</strong> of each trade&apos;s size, charged by PopDEX at the fill.
@@ -296,7 +296,7 @@ export function Onboarding() {
             )}
             {!linked && !me?.x_pending && !code && (
               <>
-                <p>Post a one-time code from your X account. The post proves the account is yours; nothing on X is shared with Pinmaker.</p>
+                <p>Post a one-time code from your X account. The post proves the account is yours; nothing on X is shared with redart.</p>
                 <Button disabled={busy} onClick={() => run(async () => setCode(await api<LinkCode>('/link/code', {})))}>
                   Get my code
                 </Button>
@@ -324,7 +324,7 @@ export function Onboarding() {
             )}
           </Card>
 
-          <Card n={3} title="Give Pinmaker trading access" state={stepState(agentOk, linked)}>
+          <Card n={3} title="Give redart trading access" state={stepState(agentOk, linked)}>
             {!agentOk && (
               <>
                 <p>
@@ -346,11 +346,11 @@ export function Onboarding() {
           </Card>
 
           {cfg?.fee && (
-            <Card n={4} title="Authorize the Pinmaker fee" state={stepState(agentOk && feeOk, agentOk)}>
+            <Card n={4} title="Authorize the redart fee" state={stepState(agentOk && feeOk, agentOk)}>
               {!feeOk && (
                 <>
                   <p>
-                    PopDEX charges Pinmaker&apos;s fee on each fill: <strong>{percent(rate)}</strong> of the trade&apos;s size, on futures only (spot is set to 0). On a ${min}{' '}
+                    PopDEX charges redart&apos;s fee on each fill: <strong>{percent(rate)}</strong> of the trade&apos;s size, on futures only (spot is set to 0). On a ${min}{' '}
                     trade that is ${(Number.parseFloat(rate) * min).toFixed(3)}.
                   </p>
                   <Button onClick={authorize} disabled={busy || !eth}>
@@ -377,14 +377,14 @@ export function Onboarding() {
               Smallest trade ${min}, largest ${cfg?.max_trade_usd ?? 100}, leverage up to {cfg?.max_leverage ?? 20}x. Posts that are not trades get no reply.
             </Muted>
             <Button variant="danger" onClick={leave} disabled={busy || !eth}>
-              Remove Pinmaker&apos;s access
+              Remove redart&apos;s access
             </Button>
           </Card>
         </ol>
       </main>
 
       <footer className="mx-auto max-w-3xl px-5 pb-8 text-[13px] text-slate-400">
-        <p>Pinmaker uses only the official X API. Your agent key is stored encrypted and can only trade your own account.</p>
+        <p>redart uses only the official X API. Your agent key is stored encrypted and can only trade your own account.</p>
       </footer>
     </>
   );

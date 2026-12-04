@@ -9,11 +9,11 @@
 //!   `typed_data` and `encode` accept only calls prepared for that wallet, and `encode` checks
 //!   the signature is the wallet's.
 //! - **Linking X:** the wallet asks for a one-time code and posts it from X
-//!   (`@bot #pinlink CODE`). The post proves control of the X account. The wallet then
+//!   (`@bot #redartlink CODE`). The post proves control of the X account. The wallet then
 //!   confirms on the site, so a guessed code can never attach someone else's X account to a
 //!   wallet.
 //! - **The agent:** a fresh key per approval, sealed at once (`crypto.rs`). It is approved as
-//!   `PINMAKER` on the user's own account only (`isGlobal = false`), using one of the
+//!   `REDART` on the user's own account only (`isGlobal = false`), using one of the
 //!   account's 10 agent slots, and rotated with `replaceAgent`, never re-approved. PopDEX
 //!   agents can trade and cancel but cannot withdraw or transfer.
 //! - **The fee:** `authorizeBuilder(ours, spot 0, futures = our rate)`, exactly our rate and
@@ -24,10 +24,10 @@ use std::sync::{Arc, Mutex};
 
 use alloy_primitives::{Address, Bytes, Signature, U256};
 use alloy_signer_local::PrivateKeySigner;
-use pinmaker_popdex::Network;
-use pinmaker_popdex::calls::{self, Call};
-use pinmaker_popdex::eip712::{self, UserAction};
-use pinmaker_popdex::rest::RestClient;
+use redart_popdex::Network;
+use redart_popdex::calls::{self, Call};
+use redart_popdex::eip712::{self, UserAction};
+use redart_popdex::rest::RestClient;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use zeroize::Zeroize;
@@ -36,9 +36,9 @@ use crate::crypto::{MasterKey, agent_aad, random_bytes};
 use crate::siwe;
 use crate::users::{Agent, AgentStatus, User, Users, XLink};
 
-/// The one agent name Pinmaker uses on every account.
-pub const AGENT_NAME: &str = "PINMAKER";
-pub const LINK_TAG: &str = "#pinlink";
+/// The one agent name redart uses on every account.
+pub const AGENT_NAME: &str = "REDART";
+pub const LINK_TAG: &str = "#redartlink";
 pub const ROLE: &str = "trading";
 const CODE_TTL_MS: i64 = 15 * 60_000;
 /// PopDEX accepts an initial nonce up to an hour old; a pending agent is replaced before that.
@@ -67,7 +67,7 @@ impl Linkers {
     }
 }
 
-/// Pinmaker's Builder fee.
+/// redart's Builder fee.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fee {
     pub builder: Address,
@@ -243,7 +243,7 @@ impl Onboarding {
     pub fn offer_link(&self, text: &str, x_user_id: &str, handle: &str, posted_ms: Option<i64>, now_ms: i64) -> Option<String> {
         let code = Self::code_in(text)?;
         if !self.linkers.allows(x_user_id) {
-            tracing::info!("link post from {x_user_id} ignored: not on MVP_ALLOWED_AUTHORS");
+            tracing::info!("link post from {x_user_id} ignored: not on REDART_ALLOWED_AUTHORS");
             return None;
         }
         let (wallet, created) = {
@@ -377,7 +377,7 @@ impl Onboarding {
         let sealed = sealed.map_err(Fail::internal)?;
         let new = addr(&agent)?;
         let call = match &ours_on_popdex {
-            // PopDEX names are unique per account: an old PINMAKER agent is rotated, never approved twice
+            // PopDEX names are unique per account: an old REDART agent is rotated, never approved twice
             Some(old) => calls::replace_agent(addr(old)?, new, expires as u64, now_ms as u64),
             None => calls::approve_agent(new, owner, AGENT_NAME, expires as u64, now_ms as u64).map_err(|e| Fail::internal(e.to_string()))?,
         };
@@ -477,7 +477,7 @@ impl Onboarding {
         Ok(self.status(wallet, now_ms))
     }
 
-    /// The calls that end Pinmaker's access for this wallet: revoke the agent and the fee.
+    /// The calls that end redart's access for this wallet: revoke the agent and the fee.
     /// A pending agent PopDEX never saw is dropped here at once.
     pub async fn prepare_leave(&self, wallet: &str, now_ms: i64) -> Res<Value> {
         let listed = self.rest.agents(addr(wallet)?).await.map_err(|e| Fail::upstream(format!("PopDEX: {e}")))?;
@@ -557,11 +557,11 @@ mod tests {
 
     #[test]
     fn link_codes_are_read_only_from_link_posts() {
-        assert_eq!(Onboarding::code_in("@PinBot #pinlink ABCDEFGH23").as_deref(), Some("ABCDEFGH23"));
-        assert_eq!(Onboarding::code_in("@PinBot #PinLink abcdefgh23.").as_deref(), Some("ABCDEFGH23"), "case and punctuation");
-        assert_eq!(Onboarding::code_in("@PinBot pinlink ABCDEFGH23"), None, "the hashtag is required");
-        assert_eq!(Onboarding::code_in("@PinBot #pinlink ABCDEFGH2"), None, "too short");
-        assert_eq!(Onboarding::code_in("@PinBot #pinlink ABCDEFGH20"), None, "0 is not in the alphabet");
+        assert_eq!(Onboarding::code_in("@PinBot #redartlink ABCDEFGH23").as_deref(), Some("ABCDEFGH23"));
+        assert_eq!(Onboarding::code_in("@PinBot #RedartLink abcdefgh23.").as_deref(), Some("ABCDEFGH23"), "case and punctuation");
+        assert_eq!(Onboarding::code_in("@PinBot redartlink ABCDEFGH23"), None, "the hashtag is required");
+        assert_eq!(Onboarding::code_in("@PinBot #redartlink ABCDEFGH2"), None, "too short");
+        assert_eq!(Onboarding::code_in("@PinBot #redartlink ABCDEFGH20"), None, "0 is not in the alphabet");
         assert_eq!(Onboarding::code_in("@PinBot long btc 20$"), None);
     }
 }

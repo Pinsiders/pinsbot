@@ -6,15 +6,15 @@ use std::str::FromStr;
 use alloy_primitives::{Address, B256, Bytes, address};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolEvent;
-use pinmaker_popdex::abi::IOrder;
-use pinmaker_popdex::calls::{self, Call, MarketRef, NewQuote, client_order_id};
-use pinmaker_popdex::config::precompile;
-use pinmaker_popdex::feeds::{AccountEvent, MarketEvent, MarketState, parse_account};
-use pinmaker_popdex::receipts::{OrderEvent, RawLog, decode};
-use pinmaker_popdex::rest::shared_budget;
-use pinmaker_popdex::rpc::{RpcClient, SendGate};
-use pinmaker_popdex::signer::{AgentSigner, GasParams, NonceClock};
-use pinmaker_popdex::{Error, Network};
+use redart_popdex::abi::IOrder;
+use redart_popdex::calls::{self, Call, MarketRef, NewQuote, client_order_id};
+use redart_popdex::config::precompile;
+use redart_popdex::feeds::{AccountEvent, MarketEvent, MarketState, parse_account};
+use redart_popdex::receipts::{OrderEvent, RawLog, decode};
+use redart_popdex::rest::shared_budget;
+use redart_popdex::rpc::{RpcClient, SendGate};
+use redart_popdex::signer::{AgentSigner, GasParams, NonceClock};
+use redart_popdex::{Error, Network};
 use serde_json::Value;
 
 const KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"; // public test key
@@ -39,7 +39,7 @@ fn signer_signs_only_trading_calls_for_its_own_user() {
     let err = s.sign(&calls::cancel_all(STRANGER, 0), 4, GAS).unwrap_err();
     assert!(matches!(err, Error::SignerRefused(m) if m.contains("different account")));
     // wallet-only setup calls are never agent-signed
-    let approve = calls::approve_agent(s.agent(), USER, "PINMAKER", 0, 1).unwrap();
+    let approve = calls::approve_agent(s.agent(), USER, "REDART", 0, 1).unwrap();
     assert!(matches!(s.sign(&approve, 5, GAS), Err(Error::SignerRefused(_))));
     // any other contract (Vault, Token transfers, the bridge) is refused
     for to in [precompile::VAULT, precompile::TOKEN, precompile::TOKEN_BRIDGE, precompile::BUILDER] {
@@ -58,7 +58,7 @@ fn signer_signs_only_trading_calls_for_its_own_user() {
 
 #[test]
 fn a_cancel_only_signer_signs_cancels_and_nothing_else() {
-    let s = signer().with_scope(pinmaker_popdex::signer::AgentScope::CancelOnly);
+    let s = signer().with_scope(redart_popdex::signer::AgentScope::CancelOnly);
     let btc = MarketRef { symbol_id: 20000, price_decimals: 0, qty_decimals: 4 };
     let id = client_order_id("pm-1-1").unwrap();
     assert!(s.sign(&calls::cancel_all(USER, 0), 1, GAS).is_ok());
@@ -74,8 +74,8 @@ fn a_cancel_only_signer_signs_cancels_and_nothing_else() {
     }
     // still bound to its own account, and a scope can only narrow
     assert!(matches!(s.sign(&calls::cancel_all(STRANGER, 0), 4, GAS), Err(Error::SignerRefused(_))));
-    let back = s.with_scope(pinmaker_popdex::signer::AgentScope::Trading);
-    assert_eq!(back.scope(), pinmaker_popdex::signer::AgentScope::CancelOnly);
+    let back = s.with_scope(redart_popdex::signer::AgentScope::Trading);
+    assert_eq!(back.scope(), redart_popdex::signer::AgentScope::CancelOnly);
 }
 
 #[test]

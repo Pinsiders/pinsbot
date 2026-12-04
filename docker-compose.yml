@@ -1,0 +1,68 @@
+# redart on one server: the bot and its API, the site, and Caddy for HTTPS.
+#
+#   cp .env.example .env    # then fill it in
+#   docker compose up -d --build
+#
+# See "Deploy" in README.md.
+
+name: redart
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  server:
+    build:
+      context: .
+      dockerfile: deploy/server.Dockerfile
+    env_file: .env
+    environment:
+      # inside the compose network only; never published on the host
+      REDART_BIND: 0.0.0.0:8080
+      REDART_TRUST_PROXY: "on"
+      REDART_USERS_FILE: /data/users.json
+      REDART_AUDIT_FILE: /data/audit.log
+      REDART_STATE_FILE: /data/state.log
+      REDART_PUBLIC_URL: https://${REDART_DOMAIN:?set REDART_DOMAIN in .env}
+    volumes:
+      - redart-data:/data
+    restart: unless-stopped
+    stop_grace_period: 20s
+    logging: *logging
+
+  web:
+    build:
+      context: .
+      dockerfile: deploy/web.Dockerfile
+      args:
+        REDART_API_URL: http://server:8080
+    depends_on:
+      - server
+    restart: unless-stopped
+    logging: *logging
+
+  caddy:
+    image: caddy:2
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      REDART_DOMAIN: ${REDART_DOMAIN:?set REDART_DOMAIN in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - web
+      - server
+    restart: unless-stopped
+    logging: *logging
+
+volumes:
+  redart-data:
+  caddy-data:
+  caddy-config:

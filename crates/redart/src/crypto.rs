@@ -2,7 +2,7 @@
 //! earlier codebase's store.
 //!
 //! - Each secret gets its own random 256-bit data key (DEK). The secret is sealed with the
-//!   DEK, and the DEK is sealed with the master key (KEK) from `MVP_MASTER_KEY`.
+//!   DEK, and the DEK is sealed with the master key (KEK) from `REDART_MASTER_KEY`.
 //! - Both seals bind associated data (wallet, agent address, role), so a sealed key copied
 //!   onto another user fails to open.
 //! - Nothing here ever logs or formats key material; buffers holding it are zeroized.
@@ -104,8 +104,8 @@ impl MasterKey {
     pub fn seal(&self, secret: &[u8], aad: &[u8]) -> Result<Sealed, String> {
         let mut dek = Zeroizing::new([0u8; 32]);
         self.rng.fill(dek.as_mut()).map_err(|_| "rng failed".to_string())?;
-        let ciphertext = seal_with(&aead_key(dek.as_ref())?, &self.rng, secret, &[b"pinmaker/key/v1|", aad].concat())?;
-        let wrapped_dek = seal_with(&self.key, &self.rng, dek.as_ref(), &[b"pinmaker/dek/v1|", aad].concat())?;
+        let ciphertext = seal_with(&aead_key(dek.as_ref())?, &self.rng, secret, &[b"redart/key/v1|", aad].concat())?;
+        let wrapped_dek = seal_with(&self.key, &self.rng, dek.as_ref(), &[b"redart/dek/v1|", aad].concat())?;
         dek.zeroize();
         Ok(Sealed { kek_id: self.id.clone(), wrapped_dek, ciphertext })
     }
@@ -114,8 +114,8 @@ impl MasterKey {
         if s.kek_id != self.id {
             return Err(format!("sealed with {}, this master key is {}", s.kek_id, self.id));
         }
-        let dek = open_with(&self.key, &s.wrapped_dek, &[b"pinmaker/dek/v1|", aad].concat())?;
-        open_with(&aead_key(&dek)?, &s.ciphertext, &[b"pinmaker/key/v1|", aad].concat())
+        let dek = open_with(&self.key, &s.wrapped_dek, &[b"redart/dek/v1|", aad].concat())?;
+        open_with(&aead_key(&dek)?, &s.ciphertext, &[b"redart/key/v1|", aad].concat())
     }
 }
 

@@ -1,0 +1,15 @@
+# Only what the images need: Cargo.toml, Cargo.lock, crates/, config/, apps/web/, the pnpm
+# workspace files and tools/xcheck/package.json.
+.git
+.claude
+target
+**/node_modules
+apps/web/.next
+apps/web/tsconfig.tsbuildinfo
+docs
+model
+.env
+.env.*
+!.env.example
+*.log
+redart-*.json

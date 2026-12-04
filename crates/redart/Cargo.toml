@@ -1,5 +1,5 @@
 [package]
-name = "pinmaker-mvp"
+name = "redart"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,11 +9,11 @@ publish.workspace = true
 workspace = true
 
 [[bin]]
-name = "pinmaker-mvp"
+name = "redart"
 path = "src/main.rs"
 
 [dependencies]
-pinmaker-popdex.workspace = true
+redart-popdex.workspace = true
 alloy-primitives = { workspace = true, features = ["k256"] }
 alloy-signer-local.workspace = true
 async-trait.workspace = true

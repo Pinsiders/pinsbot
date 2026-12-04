@@ -1,13 +1,13 @@
 //! Configuration, from environment variables only. Secrets are read here and never logged.
 //!
 //! Safe by default: execution is `paper` and replies are `log` until the operator sets
-//! otherwise. Live execution also needs `PINMAKER_ALLOW_SEND=<network>` (the PopDEX client's
-//! send gate) and public replies need `PINMAKER_X_ALLOW_POST=<bot handle>`. Both locks are
+//! otherwise. Live execution also needs `REDART_ALLOW_SEND=<network>` (the PopDEX client's
+//! send gate) and public replies need `REDART_X_ALLOW_POST=<bot handle>`. Both locks are
 //! kept from the earlier codebase on purpose: they are the owner's standing rule that
 //! nothing trades or posts publicly without an explicit go.
 //!
 //! Each user trades their own PopDEX account through their own agent, set up on the site
-//! (`onboarding.rs`); the agent keys are sealed with `MVP_MASTER_KEY`.
+//! (`onboarding.rs`); the agent keys are sealed with `REDART_MASTER_KEY`.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -15,8 +15,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use alloy_primitives::Address;
-use pinmaker_popdex::Network;
-use pinmaker_popdex::fixed::dec_to_u256;
+use redart_popdex::Network;
+use redart_popdex::fixed::dec_to_u256;
 
 use crate::oauth1::Credentials;
 use crate::onboarding::{Fee, Linkers};
@@ -59,7 +59,7 @@ pub enum Source {
 pub enum ReplyMode {
     /// Replies are written to the log only.
     Log,
-    /// Replies are posted with the official X API (also needs PINMAKER_X_ALLOW_POST).
+    /// Replies are posted with the official X API (also needs REDART_X_ALLOW_POST).
     Post,
 }
 
@@ -71,7 +71,7 @@ pub struct Config {
     pub bot_handle: String,
     /// The bot's numeric X id. Read from the keys (`GET /2/users/me`) when not set.
     pub bot_user_id: Option<String>,
-    /// Who may link an X account (`MVP_ALLOWED_AUTHORS`: numeric X user ids, or `*` for
+    /// Who may link an X account (`REDART_ALLOWED_AUTHORS`: numeric X user ids, or `*` for
     /// anyone). Each linked account trades only its own wallet.
     pub linkers: Linkers,
     pub source: Source,
@@ -95,13 +95,16 @@ pub struct Config {
     pub exec_mode: ExecMode,
     /// Seals the agent keys this server holds (64 hex characters).
     pub master_key: Secret,
-    /// Pinmaker's Builder fee on every fill; None when no fee is charged.
+    /// redart's Builder fee on every fill; None when no fee is charged.
     pub fee: Option<Fee>,
-    /// The site's own address, as users open it (`MVP_PUBLIC_URL`, the Next.js app in
+    /// The site's own address, as users open it (`REDART_PUBLIC_URL`, the Next.js app in
     /// `apps/web`): the wallet sign-in names it, and requests must come from it.
     pub public_url: String,
     /// Signs session cookies; random on each start when not set.
     pub session_secret: Option<Secret>,
+    /// Take client addresses from the reverse proxy's headers (only where nothing but the
+    /// proxy can reach this server, as in the Docker setup).
+    pub trust_proxy: bool,
     pub agent_days: i64,
     pub users_file: PathBuf,
     pub audit_file: PathBuf,
@@ -137,13 +140,13 @@ impl Config {
     /// Reads every setting through `get`, so tests can supply their own values.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let need = |k: &str| get(k).ok_or_else(|| format!("{k} is not set"));
-        let bot_handle = need("MVP_BOT_HANDLE")?.trim_start_matches('@').to_string();
-        let linkers = match need("MVP_ALLOWED_AUTHORS")?.trim() {
+        let bot_handle = need("REDART_BOT_HANDLE")?.trim_start_matches('@').to_string();
+        let linkers = match need("REDART_ALLOWED_AUTHORS")?.trim() {
             "*" => Linkers::Anyone,
             list => {
                 let ids: HashSet<String> = list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
                 if ids.is_empty() || ids.iter().any(|i| !i.bytes().all(|b| b.is_ascii_digit())) {
-                    return Err("MVP_ALLOWED_AUTHORS: numeric X user ids, comma separated, or * for anyone".into());
+                    return Err("REDART_ALLOWED_AUTHORS: numeric X user ids, comma separated, or * for anyone".into());
                 }
                 Linkers::Only(ids)
             }
@@ -153,15 +156,15 @@ impl Config {
             "mainnet" => Network::Mainnet,
             other => return Err(format!("POPDEX_NETWORK: {other} (use testnet or mainnet)")),
         };
-        let exec_mode = match get("MVP_EXEC_MODE").as_deref().unwrap_or("paper") {
+        let exec_mode = match get("REDART_EXEC_MODE").as_deref().unwrap_or("paper") {
             "paper" => ExecMode::Paper,
             "live" => ExecMode::Live,
-            other => return Err(format!("MVP_EXEC_MODE: {other} (use paper or live)")),
+            other => return Err(format!("REDART_EXEC_MODE: {other} (use paper or live)")),
         };
-        let reply_mode = match get("MVP_REPLY_MODE").as_deref().unwrap_or("log") {
+        let reply_mode = match get("REDART_REPLY_MODE").as_deref().unwrap_or("log") {
             "log" => ReplyMode::Log,
             "post" => ReplyMode::Post,
-            other => return Err(format!("MVP_REPLY_MODE: {other} (use log or post)")),
+            other => return Err(format!("REDART_REPLY_MODE: {other} (use log or post)")),
         };
         let x_credentials = Credentials {
             consumer_key: need("X_API_KEY")?,
@@ -169,63 +172,64 @@ impl Config {
             token: need("X_ACCESS_TOKEN")?,
             token_secret: need("X_ACCESS_SECRET")?,
         };
-        if reply_mode == ReplyMode::Post && !get("PINMAKER_X_ALLOW_POST").is_some_and(|v| v.eq_ignore_ascii_case(&bot_handle)) {
-            return Err(format!("MVP_REPLY_MODE=post replies publicly; it needs PINMAKER_X_ALLOW_POST={bot_handle}, set only after the owner's go"));
+        if reply_mode == ReplyMode::Post && !get("REDART_X_ALLOW_POST").is_some_and(|v| v.eq_ignore_ascii_case(&bot_handle)) {
+            return Err(format!("REDART_REPLY_MODE=post replies publicly; it needs REDART_X_ALLOW_POST={bot_handle}, set only after the owner's go"));
         }
-        let master_key = Secret(need("MVP_MASTER_KEY").map_err(|e| format!("{e} (64 hex characters: openssl rand -hex 32)"))?);
-        crate::crypto::MasterKey::from_hex(&master_key.0).map_err(|e| format!("MVP_MASTER_KEY: {e}"))?;
-        let fee_rate = get("MVP_BUILDER_FEE").unwrap_or_else(|| "0.001".into()).trim().to_string();
-        let rate: f64 = fee_rate.parse().map_err(|_| format!("MVP_BUILDER_FEE: cannot read {fee_rate:?}"))?;
+        let master_key = Secret(need("REDART_MASTER_KEY").map_err(|e| format!("{e} (64 hex characters: openssl rand -hex 32)"))?);
+        crate::crypto::MasterKey::from_hex(&master_key.0).map_err(|e| format!("REDART_MASTER_KEY: {e}"))?;
+        let fee_rate = get("REDART_BUILDER_FEE").unwrap_or_else(|| "0.001".into()).trim().to_string();
+        let rate: f64 = fee_rate.parse().map_err(|_| format!("REDART_BUILDER_FEE: cannot read {fee_rate:?}"))?;
         if !(0.0..=MAX_BUILDER_FEE).contains(&rate) {
-            return Err(format!("MVP_BUILDER_FEE must be 0 to {MAX_BUILDER_FEE} (PopDEX's futures maximum, 0.1%)"));
+            return Err(format!("REDART_BUILDER_FEE must be 0 to {MAX_BUILDER_FEE} (PopDEX's futures maximum, 0.1%)"));
         }
         let fee = if rate > 0.0 {
-            let builder: Address = need("MVP_BUILDER_ADDRESS")
+            let builder: Address = need("REDART_BUILDER_ADDRESS")
                 .map_err(|e| format!("{e}: the Builder fee needs the Builder account's address (its key never goes on this server)"))?
                 .trim()
                 .parse()
-                .map_err(|_| "MVP_BUILDER_ADDRESS is not an address".to_string())?;
-            let rate_fixed = dec_to_u256(&fee_rate).map_err(|e| format!("MVP_BUILDER_FEE: {e}"))?;
+                .map_err(|_| "REDART_BUILDER_ADDRESS is not an address".to_string())?;
+            let rate_fixed = dec_to_u256(&fee_rate).map_err(|e| format!("REDART_BUILDER_FEE: {e}"))?;
             Some(Fee { builder, rate: fee_rate, rate_fixed })
         } else {
             None
         };
-        let bind: SocketAddr = parse("MVP_BIND", get("MVP_BIND"), SocketAddr::from(([127, 0, 0, 1], 8080)))?;
+        let bind: SocketAddr = parse("REDART_BIND", get("REDART_BIND"), SocketAddr::from(([127, 0, 0, 1], 8080)))?;
         // the Next.js site (apps/web) on its default port, proxying /api here
-        let public_url = get("MVP_PUBLIC_URL").unwrap_or_else(|| "http://localhost:3100".into()).trim_end_matches('/').to_string();
+        let public_url = get("REDART_PUBLIC_URL").unwrap_or_else(|| "http://localhost:3100".into()).trim_end_matches('/').to_string();
         if !(public_url.starts_with("https://") || public_url.starts_with("http://127.0.0.1") || public_url.starts_with("http://localhost")) {
-            return Err("MVP_PUBLIC_URL must be https:// (plain http only on localhost)".into());
+            return Err("REDART_PUBLIC_URL must be https:// (plain http only on localhost)".into());
         }
-        let session_secret = get("MVP_SESSION_SECRET").map(Secret);
+        let session_secret = get("REDART_SESSION_SECRET").map(Secret);
         if session_secret.as_ref().is_some_and(|s| hex::decode(s.0.trim()).map_or(true, |b| b.len() < 32)) {
-            return Err("MVP_SESSION_SECRET: at least 32 bytes of hex (openssl rand -hex 32)".into());
+            return Err("REDART_SESSION_SECRET: at least 32 bytes of hex (openssl rand -hex 32)".into());
         }
-        let switch = |k: &str| match get(k).as_deref().unwrap_or("on") {
-            "on" | "1" | "true" => Ok(true),
-            "off" | "0" | "false" => Ok(false),
-            other => Err(format!("{k}: {other} (use on or off)")),
+        let switch = |k: &str, default: bool| match get(k).as_deref() {
+            None => Ok(default),
+            Some("on" | "1" | "true") => Ok(true),
+            Some("off" | "0" | "false") => Ok(false),
+            Some(other) => Err(format!("{k}: {other} (use on or off)")),
         };
-        let source = match get("MVP_MENTIONS").as_deref().unwrap_or("filtered") {
+        let source = match get("REDART_MENTIONS").as_deref().unwrap_or("filtered") {
             "filtered" => Source::Filtered,
             "activity" => Source::Activity,
             "poll" => Source::Poll,
-            other => return Err(format!("MVP_MENTIONS: {other} (use filtered, activity or poll)")),
+            other => return Err(format!("REDART_MENTIONS: {other} (use filtered, activity or poll)")),
         };
         let x_bearer = get("X_BEARER_TOKEN").map(Secret);
         if source != Source::Poll && x_bearer.is_none() {
-            return Err("MVP_MENTIONS=filtered and activity need X_BEARER_TOKEN (the app's Bearer token); or set MVP_MENTIONS=poll".into());
+            return Err("REDART_MENTIONS=filtered and activity need X_BEARER_TOKEN (the app's Bearer token); or set REDART_MENTIONS=poll".into());
         }
         let cfg = Self {
             bind,
             bot_handle,
-            bot_user_id: get("MVP_BOT_USER_ID"),
+            bot_user_id: get("REDART_BOT_USER_ID"),
             linkers,
             source,
-            stream_replies: switch("MVP_STREAM_REPLIES")?,
+            stream_replies: switch("REDART_STREAM_REPLIES", true)?,
             // with a stream the poll only catches what it misses; alone, it polls as fast as X
             // allows
-            poll: Duration::from_millis(parse("MVP_POLL_MS", get("MVP_POLL_MS"), if source == Source::Poll { MIN_POLL_MS } else { 30_000 })?),
-            max_age_secs: parse("MVP_MAX_AGE_SECS", get("MVP_MAX_AGE_SECS"), 600)?,
+            poll: Duration::from_millis(parse("REDART_POLL_MS", get("REDART_POLL_MS"), if source == Source::Poll { MIN_POLL_MS } else { 30_000 })?),
+            max_age_secs: parse("REDART_MAX_AGE_SECS", get("REDART_MAX_AGE_SECS"), 600)?,
             reply_mode,
             x_base: get("X_API_BASE").unwrap_or_else(|| crate::xapi::API_BASE.into()),
             x_credentials,
@@ -236,29 +240,30 @@ impl Config {
             fee,
             public_url,
             session_secret,
-            agent_days: parse("MVP_AGENT_EXPIRY_DAYS", get("MVP_AGENT_EXPIRY_DAYS"), 30)?,
-            users_file: PathBuf::from(get("MVP_USERS_FILE").unwrap_or_else(|| "mvp-users.json".into())),
-            audit_file: PathBuf::from(get("MVP_AUDIT_FILE").unwrap_or_else(|| "mvp-audit.log".into())),
-            paper_balance_usd: parse("MVP_PAPER_BALANCE", get("MVP_PAPER_BALANCE"), 1_000.0)?,
-            min_trade_usd: parse("MVP_MIN_TRADE_USD", get("MVP_MIN_TRADE_USD"), 15.0)?,
-            max_trade_usd: parse("MVP_MAX_TRADE_USD", get("MVP_MAX_TRADE_USD"), 100.0)?,
-            max_leverage: parse("MVP_MAX_LEVERAGE", get("MVP_MAX_LEVERAGE"), 20)?,
-            model_url: get("MVP_MODEL_URL"),
-            model_min_confidence: parse("MVP_MODEL_MIN_CONFIDENCE", get("MVP_MODEL_MIN_CONFIDENCE"), 0.85)?,
-            state_file: PathBuf::from(get("MVP_STATE_FILE").unwrap_or_else(|| "mvp-state.log".into())),
-            markets_file: PathBuf::from(get("MVP_MARKETS_FILE").unwrap_or_else(|| "config/markets.toml".into())),
+            trust_proxy: switch("REDART_TRUST_PROXY", false)?,
+            agent_days: parse("REDART_AGENT_EXPIRY_DAYS", get("REDART_AGENT_EXPIRY_DAYS"), 30)?,
+            users_file: PathBuf::from(get("REDART_USERS_FILE").unwrap_or_else(|| "redart-users.json".into())),
+            audit_file: PathBuf::from(get("REDART_AUDIT_FILE").unwrap_or_else(|| "redart-audit.log".into())),
+            paper_balance_usd: parse("REDART_PAPER_BALANCE", get("REDART_PAPER_BALANCE"), 1_000.0)?,
+            min_trade_usd: parse("REDART_MIN_TRADE_USD", get("REDART_MIN_TRADE_USD"), 15.0)?,
+            max_trade_usd: parse("REDART_MAX_TRADE_USD", get("REDART_MAX_TRADE_USD"), 100.0)?,
+            max_leverage: parse("REDART_MAX_LEVERAGE", get("REDART_MAX_LEVERAGE"), 20)?,
+            model_url: get("REDART_MODEL_URL"),
+            model_min_confidence: parse("REDART_MODEL_MIN_CONFIDENCE", get("REDART_MODEL_MIN_CONFIDENCE"), 0.85)?,
+            state_file: PathBuf::from(get("REDART_STATE_FILE").unwrap_or_else(|| "redart-state.log".into())),
+            markets_file: PathBuf::from(get("REDART_MARKETS_FILE").unwrap_or_else(|| "config/markets.toml".into())),
         };
         if cfg.poll < Duration::from_millis(MIN_POLL_MS) {
-            return Err(format!("MVP_POLL_MS must be at least {MIN_POLL_MS} (X allows 300 mentions reads per 15 minutes per user)"));
+            return Err(format!("REDART_POLL_MS must be at least {MIN_POLL_MS} (X allows 300 mentions reads per 15 minutes per user)"));
         }
         if !(cfg.max_trade_usd > 0.0 && cfg.paper_balance_usd >= 0.0 && cfg.max_leverage >= 1 && cfg.max_age_secs > 0) {
-            return Err("MVP_MAX_TRADE_USD, MVP_MAX_LEVERAGE and MVP_MAX_AGE_SECS must be positive".into());
+            return Err("REDART_MAX_TRADE_USD, REDART_MAX_LEVERAGE and REDART_MAX_AGE_SECS must be positive".into());
         }
         if !(cfg.min_trade_usd >= 0.0 && cfg.min_trade_usd <= cfg.max_trade_usd) {
-            return Err("MVP_MIN_TRADE_USD must be 0 to MVP_MAX_TRADE_USD".into());
+            return Err("REDART_MIN_TRADE_USD must be 0 to REDART_MAX_TRADE_USD".into());
         }
         if !(1..=365).contains(&cfg.agent_days) {
-            return Err("MVP_AGENT_EXPIRY_DAYS must be 1 to 365".into());
+            return Err("REDART_AGENT_EXPIRY_DAYS must be 1 to 365".into());
         }
         Ok(cfg)
     }
@@ -277,10 +282,10 @@ mod tests {
     const MASTER: &str = "0101010101010101010101010101010101010101010101010101010101010101";
 
     const BASE: [(&str, &str); 9] = [
-        ("MVP_BOT_HANDLE", "@pinbot"),
-        ("MVP_ALLOWED_AUTHORS", "111, 222"),
-        ("MVP_MASTER_KEY", MASTER),
-        ("MVP_BUILDER_ADDRESS", "0x1234567890abcdef1234567890abcdef12345678"),
+        ("REDART_BOT_HANDLE", "@pinbot"),
+        ("REDART_ALLOWED_AUTHORS", "111, 222"),
+        ("REDART_MASTER_KEY", MASTER),
+        ("REDART_BUILDER_ADDRESS", "0x1234567890abcdef1234567890abcdef12345678"),
         ("X_API_KEY", "a"),
         ("X_API_SECRET", "b"),
         ("X_ACCESS_TOKEN", "c"),
@@ -295,56 +300,56 @@ mod tests {
         assert_eq!(c.bot_handle, "pinbot");
         assert!(matches!(&c.linkers, Linkers::Only(ids) if ids.len() == 2));
         assert_eq!(c.fee.as_ref().map(|f| f.rate.as_str()), Some("0.001"), "0.1% by default");
-        assert_eq!((c.min_trade_usd, c.agent_days), (15.0, 30));
+        assert_eq!((c.min_trade_usd, c.agent_days, c.trust_proxy), (15.0, 30, false), "proxy headers are not trusted unless asked");
         assert!(!format!("{c:?}").contains(MASTER), "secrets never show in Debug");
         assert_eq!(c.source, Source::Filtered, "only trade-like posts are read by default");
         assert_eq!(c.poll, Duration::from_secs(30), "with a stream, the poll is a backstop");
         let mut v = BASE.to_vec();
-        v.push(("MVP_MENTIONS", "activity"));
+        v.push(("REDART_MENTIONS", "activity"));
         assert_eq!(Config::from_lookup(env(&v)).unwrap().source, Source::Activity);
         let mut v = BASE.to_vec();
-        v.push(("MVP_MENTIONS", "poll"));
+        v.push(("REDART_MENTIONS", "poll"));
         assert_eq!(Config::from_lookup(env(&v)).unwrap().poll, Duration::from_secs(3), "alone, poll as fast as X allows");
-        v.push(("MVP_POLL_MS", "1000"));
+        v.push(("REDART_POLL_MS", "1000"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("at least 3000"));
     }
 
     #[test]
     fn posting_needs_its_lock_and_linking_its_list() {
         let mut v = BASE.to_vec();
-        v.push(("MVP_REPLY_MODE", "post"));
-        assert!(Config::from_lookup(env(&v)).unwrap_err().contains("PINMAKER_X_ALLOW_POST=pinbot"));
-        v.push(("PINMAKER_X_ALLOW_POST", "PinBot"));
+        v.push(("REDART_REPLY_MODE", "post"));
+        assert!(Config::from_lookup(env(&v)).unwrap_err().contains("REDART_X_ALLOW_POST=pinbot"));
+        v.push(("REDART_X_ALLOW_POST", "PinBot"));
         assert_eq!(Config::from_lookup(env(&v)).unwrap().reply_mode, ReplyMode::Post);
         let mut v = BASE.to_vec();
-        v[1] = ("MVP_ALLOWED_AUTHORS", " ");
+        v[1] = ("REDART_ALLOWED_AUTHORS", " ");
         assert!(Config::from_lookup(env(&v)).is_err());
-        v[1] = ("MVP_ALLOWED_AUTHORS", "ana");
+        v[1] = ("REDART_ALLOWED_AUTHORS", "ana");
         assert!(Config::from_lookup(env(&v)).is_err(), "ids, not handles");
-        v[1] = ("MVP_ALLOWED_AUTHORS", "*");
+        v[1] = ("REDART_ALLOWED_AUTHORS", "*");
         assert_eq!(Config::from_lookup(env(&v)).unwrap().linkers, Linkers::Anyone);
     }
 
     #[test]
     fn the_fee_master_key_and_site_address_are_checked() {
         let without = |k: &str| BASE.iter().copied().filter(|(n, _)| *n != k).collect::<Vec<_>>();
-        assert!(Config::from_lookup(env(&without("MVP_MASTER_KEY"))).unwrap_err().contains("MVP_MASTER_KEY"));
+        assert!(Config::from_lookup(env(&without("REDART_MASTER_KEY"))).unwrap_err().contains("REDART_MASTER_KEY"));
         let mut v = BASE.to_vec();
-        v[2] = ("MVP_MASTER_KEY", "abcd");
+        v[2] = ("REDART_MASTER_KEY", "abcd");
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("32 bytes"));
-        assert!(Config::from_lookup(env(&without("MVP_BUILDER_ADDRESS"))).unwrap_err().contains("MVP_BUILDER_ADDRESS"));
-        let mut v = without("MVP_BUILDER_ADDRESS");
-        v.push(("MVP_BUILDER_FEE", "0"));
+        assert!(Config::from_lookup(env(&without("REDART_BUILDER_ADDRESS"))).unwrap_err().contains("REDART_BUILDER_ADDRESS"));
+        let mut v = without("REDART_BUILDER_ADDRESS");
+        v.push(("REDART_BUILDER_FEE", "0"));
         assert!(Config::from_lookup(env(&v)).unwrap().fee.is_none(), "no fee, no Builder address needed");
         let mut v = BASE.to_vec();
-        v.push(("MVP_BUILDER_FEE", "0.002"));
+        v.push(("REDART_BUILDER_FEE", "0.002"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("0.1%"), "above PopDEX's maximum");
         let mut v = BASE.to_vec();
-        v.push(("MVP_PUBLIC_URL", "http://pin.example"));
+        v.push(("REDART_PUBLIC_URL", "http://pin.example"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("https"));
         let mut v = BASE.to_vec();
-        v.push(("MVP_MIN_TRADE_USD", "500"));
-        assert!(Config::from_lookup(env(&v)).unwrap_err().contains("MVP_MIN_TRADE_USD"));
+        v.push(("REDART_MIN_TRADE_USD", "500"));
+        assert!(Config::from_lookup(env(&v)).unwrap_err().contains("REDART_MIN_TRADE_USD"));
     }
 
     #[test]
@@ -353,7 +358,7 @@ mod tests {
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("X_ACCESS_SECRET"));
         let mut v: Vec<_> = BASE.iter().copied().filter(|(k, _)| *k != "X_BEARER_TOKEN").collect();
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("X_BEARER_TOKEN"));
-        v.push(("MVP_MENTIONS", "poll"));
+        v.push(("REDART_MENTIONS", "poll"));
         assert!(Config::from_lookup(env(&v)).is_ok(), "polling alone needs only the user keys");
     }
 }

@@ -1,19 +1,19 @@
-"""Optional local decision model for pinmaker-mvp's smart resolution.
+"""Optional local decision model for redart's smart resolution.
 
 Serves POST /decide on 127.0.0.1:8090 with GLiNER2.5-Decide (Fastino, Apache 2.0, runs on CPU).
 
   request:  {"text": "...", "fields": {"action": ["long", "short", "close", "none"], ...}}
   response: {"action": {"label": "long", "confidence": 0.93}, ...}
 
-The Rust side uses an answer only when its confidence is at least MVP_MODEL_MIN_CONFIDENCE, and
+The Rust side uses an answer only when its confidence is at least REDART_MODEL_MIN_CONFIDENCE, and
 only for a missing action or market; sizes and leverage never come from here.
 
 Setup:  pip install "gliner2[local]"   then   python model/decide_server.py
-Point pinmaker-mvp at it with MVP_MODEL_URL=http://127.0.0.1:8090
+Point redart at it with REDART_MODEL_URL=http://127.0.0.1:8090
 
 Needs a live test: the model card shows classify_text returning labels, not confidences. This
 server asks for confidences (include_confidence=True) and, if the installed gliner2 does not
-support that, returns "confidence": null, which pinmaker-mvp treats as not confident (it then
+support that, returns "confidence": null, which redart treats as not confident (it then
 refuses the incomplete post instead of guessing).
 """
 

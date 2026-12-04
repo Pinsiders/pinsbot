@@ -1,16 +1,17 @@
 //! The JSON API the site (`apps/web`, Next.js) uses for onboarding (`onboarding.rs`). The site
-//! proxies `/api` here, so to the browser it is one origin: `MVP_PUBLIC_URL`. Served by the
+//! proxies `/api` here, so to the browser it is one origin: `REDART_PUBLIC_URL`. Served by the
 //! same Axum server as `/health`.
 //!
 //! Security:
 //! - Session: an HMAC-signed token in an HttpOnly, SameSite=Strict cookie (Secure on https).
-//! - Writes (every POST) need the `x-pinmaker: 1` header and, when the browser sends one, an
-//!   Origin equal to `MVP_PUBLIC_URL`. A cross-site page can send neither without CORS, which
+//! - Writes (every POST) need the `x-redart: 1` header and, when the browser sends one, an
+//!   Origin equal to `REDART_PUBLIC_URL`. A cross-site page can send neither without CORS, which
 //!   is never enabled.
 //! - Responses are never cached or framed, and never sniffed as another type.
 //! - Bodies are capped at 16 KB; sign-in, link codes and setup steps are rate limited, per
-//!   client address (from `X-Forwarded-For` only when the request came through the local
-//!   site proxy).
+//!   client address. The address comes from the proxy's `X-Real-IP` / `X-Forwarded-For` only
+//!   when the request came from this machine or `REDART_TRUST_PROXY` is on (a deployment
+//!   where only the reverse proxy can reach this server).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -29,7 +30,7 @@ use serde_json::{Value, json};
 use crate::onboarding::{Fail, Onboarding};
 use crate::siwe::{TOKEN_TTL_MS, TokenKey};
 
-const COOKIE: &str = "pmx_session";
+const COOKIE: &str = "redart_session";
 
 /// (client or wallet, bucket) -> (window start ms, hits in the window)
 type Hits = HashMap<(String, &'static str), (i64, u32)>;
@@ -42,21 +43,39 @@ pub struct Site {
     /// `scheme://host[:port]`
     origin: String,
     secure: bool,
+    /// Take the client address from the reverse proxy's headers.
+    trust_proxy: bool,
     config: Value,
     hits: Mutex<Hits>,
 }
 
 fn now_ms() -> i64 {
-    pinmaker_popdex::ws::now_ms()
+    redart_popdex::ws::now_ms()
 }
 
 impl Site {
-    /// `public_url` is the site's own address (`MVP_PUBLIC_URL`); `config` is what the page
+    /// `public_url` is the site's own address (`REDART_PUBLIC_URL`); `config` is what the page
     /// shows (fee, limits, network, bot).
     pub fn new(ob: Arc<Onboarding>, session_secret: &[u8], public_url: &str, config: Value) -> Self {
         let origin = public_url.trim_end_matches('/').to_string();
         let domain = origin.split_once("://").map_or(origin.as_str(), |(_, d)| d).to_string();
-        Self { ob, tokens: TokenKey::new(session_secret), secure: origin.starts_with("https://"), domain, origin, config, hits: Mutex::default() }
+        Self {
+            ob,
+            tokens: TokenKey::new(session_secret),
+            secure: origin.starts_with("https://"),
+            trust_proxy: false,
+            domain,
+            origin,
+            config,
+            hits: Mutex::default(),
+        }
+    }
+
+    /// Trust the reverse proxy's client-address headers from any peer. Only for a deployment
+    /// where nothing but the proxy can reach this server.
+    pub fn trust_proxy(mut self, on: bool) -> Self {
+        self.trust_proxy = on;
+        self
     }
 
     /// At most `max` hits per `window_ms` for `key` in `bucket`.
@@ -112,26 +131,28 @@ impl FromRequestParts<Arc<Site>> for SameSite {
     type Rejection = Fail;
 
     async fn from_request_parts(parts: &mut Parts, site: &Arc<Site>) -> Result<Self, Self::Rejection> {
-        if parts.headers.get("x-pinmaker").and_then(|v| v.to_str().ok()) != Some("1") {
-            return Err(Fail { status: 403, msg: "missing x-pinmaker header".into() });
+        if parts.headers.get("x-redart").and_then(|v| v.to_str().ok()) != Some("1") {
+            return Err(Fail { status: 403, msg: "missing x-redart header".into() });
         }
         if let Some(o) = parts.headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
             && o != site.origin
         {
-            return Err(Fail { status: 403, msg: "this request did not come from the Pinmaker site".into() });
+            return Err(Fail { status: 403, msg: "this request did not come from the redart site".into() });
         }
         Ok(SameSite)
     }
 }
 
-/// The client's address: the connection's, or, when the connection is the site's own proxy on
-/// this machine, the first `X-Forwarded-For` entry.
-fn peer(ci: &ConnectInfo<SocketAddr>, headers: &HeaderMap) -> String {
+/// The client's address: the connection's, or, when the connection is a trusted proxy (this
+/// machine, or any peer with `REDART_TRUST_PROXY`), its `X-Real-IP` or first
+/// `X-Forwarded-For` entry.
+fn peer(site: &Site, ci: &ConnectInfo<SocketAddr>, headers: &HeaderMap) -> String {
     let ip = ci.0.ip();
-    if ip.is_loopback()
-        && let Some(f) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.split(',').next())
-    {
-        return f.trim().to_string();
+    if ip.is_loopback() || site.trust_proxy {
+        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.split(',').next()).map(|v| v.trim().to_string());
+        if let Some(real) = header("x-real-ip").or_else(|| header("x-forwarded-for")).filter(|v| !v.is_empty()) {
+            return real;
+        }
     }
     ip.to_string()
 }
@@ -143,7 +164,7 @@ async fn config(State(site): S) -> Json<Value> {
 /// A sign-in nonce, and the wallet's address in EIP-55 form for the message (wallets expect
 /// it checksummed, and the page has no keccak of its own).
 async fn nonce(State(site): S, ci: ConnectInfo<SocketAddr>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>, Fail> {
-    site.limit(&peer(&ci, &h), "nonce", 60, 60_000)?;
+    site.limit(&peer(&site, &ci, &h), "nonce", 60, 60_000)?;
     let address = q.get("address").map(|a| a.parse::<Address>().map(|a| a.to_checksum(None)).map_err(|_| Fail::bad("bad address"))).transpose()?;
     let n = site.ob.nonce(now_ms())?;
     Ok(Json(json!({"nonce": n, "domain": site.domain, "uri": site.origin, "address": address})))
@@ -156,7 +177,7 @@ struct SignIn {
 }
 
 async fn sign_in(State(site): S, _: SameSite, ci: ConnectInfo<SocketAddr>, h: HeaderMap, Json(b): Json<SignIn>) -> Result<Response, Fail> {
-    site.limit(&peer(&ci, &h), "sign_in", 30, 60_000)?;
+    site.limit(&peer(&site, &ci, &h), "sign_in", 30, 60_000)?;
     let now = now_ms();
     let wallet = site.ob.sign_in(&b.message, &b.signature, &site.domain, now)?;
     let token = site.tokens.issue(&wallet, now + TOKEN_TTL_MS);

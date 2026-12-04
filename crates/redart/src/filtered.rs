@@ -2,7 +2,7 @@
 //! before delivery, so the only posts ever delivered, and so ever billed, are:
 //! - trades: posts that mention the bot, contain a trade word (an action or a market the
 //!   parser reads) and come from a user who can trade (`from:<id>`), minus reposts and quotes;
-//! - link posts: `@bot #pinlink CODE`, from anyone.
+//! - link posts: `@bot #redartlink CODE`, from anyone.
 //!
 //! Chatter, questions, strangers and reposts are never read and cost nothing. The rules follow
 //! the users (`RuleBook`): someone who finishes setup is added, someone who leaves is removed,
@@ -31,9 +31,9 @@ use crate::push::{self, Feed, Link, Stop};
 use crate::xapi::{Includes, Post, XApi, XError};
 
 /// The tags on this bot's rules. Any rule whose tag starts with `TAG_PREFIX` is this bot's.
-pub const TAG_PREFIX: &str = "pinmaker-mvp";
-pub const TAG: &str = "pinmaker-mvp trades";
-pub const LINK_RULE_TAG: &str = "pinmaker-mvp link";
+pub const TAG_PREFIX: &str = "redart";
+pub const TAG: &str = "redart trades";
+pub const LINK_RULE_TAG: &str = "redart link";
 /// The longest rule, so it also works as a recent search query on self-serve.
 pub const MAX_RULE: usize = 512;
 
@@ -247,7 +247,7 @@ mod tests {
         assert!(first.contains("\"s&p\"") && first.contains("$btc") && first.contains("-is:retweet -is:quote"), "{first}");
         assert_eq!(rules("PinBot", &authors).unwrap(), r, "the same list gives the same rules, so a restart changes nothing");
         assert!(rules("PinBot", &[]).unwrap().is_empty(), "nobody ready, no trade rules");
-        assert_eq!(link_rule("PinBot"), "@PinBot #pinlink -is:retweet -is:quote");
+        assert_eq!(link_rule("PinBot"), "@PinBot #redartlink -is:retweet -is:quote");
     }
 
     #[test]
@@ -255,7 +255,7 @@ mod tests {
         let ours = RuleBook::new("PinBot");
         ours.set(vec![], ["r1".to_string()].into());
         let line = r#"{"data":{"id":"1900000000000000001","text":"@PinBot long btc 20$","author_id":"111","edit_history_tweet_ids":["1900000000000000001"]},
-            "includes":{"users":[{"id":"111","username":"ana"}]},"matching_rules":[{"id":"r1","tag":"pinmaker-mvp trades"}]}"#;
+            "includes":{"users":[{"id":"111","username":"ana"}]},"matching_rules":[{"id":"r1","tag":"redart trades"}]}"#;
         let m = mention_in(line, &ours).unwrap();
         assert_eq!((m.author_id.as_str(), m.author_handle.as_str(), m.full_text), ("111", "ana", true));
         assert!(mention_in(&line.replace(r#""id":"r1""#, r#""id":"other""#), &ours).is_none(), "another rule's match");

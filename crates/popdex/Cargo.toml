@@ -1,5 +1,5 @@
 [package]
-name = "pinmaker-popdex"
+name = "redart-popdex"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

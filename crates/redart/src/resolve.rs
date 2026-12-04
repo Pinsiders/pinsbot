@@ -5,8 +5,8 @@
 //!   only if it is within the venue's maximum and the operator's cap; above that the trade is
 //!   refused with the number that would be needed.
 //! - **The small structured model only fills a missing action or market.** It runs locally
-//!   (`MVP_MODEL_URL`, see `model/`), is asked to choose from fixed labels including "none",
-//!   and its answer is used only above `MVP_MODEL_MIN_CONFIDENCE`. It never supplies a size or
+//!   (`REDART_MODEL_URL`, see `model/`), is asked to choose from fixed labels including "none",
+//!   and its answer is used only above `REDART_MODEL_MIN_CONFIDENCE`. It never supplies a size or
 //!   leverage, and never settles a conflict the parser found. Without it, an incomplete post
 //!   is refused with a clear reply.
 

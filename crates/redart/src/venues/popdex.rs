@@ -1,5 +1,5 @@
 //! PopDEX execution: live (market orders signed by the user's own trading agent, with
-//! Pinmaker's Builder fee on each) or paper (simulated fills at the live touch, nothing
+//! redart's Builder fee on each) or paper (simulated fills at the live touch, nothing
 //! signed or sent).
 
 use std::collections::HashMap;
@@ -9,13 +9,13 @@ use std::time::Duration;
 use alloy_primitives::Address;
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
-use pinmaker_popdex::calls::{self, BuilderFee, Call};
-use pinmaker_popdex::feeds::{AccountEvent, PositionUpdate, spawn_account_feed};
-use pinmaker_popdex::rest::{RestClient, SharedBudget};
-use pinmaker_popdex::rpc::{RpcClient, SendGate};
-use pinmaker_popdex::signer::{AgentSigner, GasParams, NonceClock};
-use pinmaker_popdex::ws::now_ms;
-use pinmaker_popdex::{Error as PdError, Network};
+use redart_popdex::calls::{self, BuilderFee, Call};
+use redart_popdex::feeds::{AccountEvent, PositionUpdate, spawn_account_feed};
+use redart_popdex::rest::{RestClient, SharedBudget};
+use redart_popdex::rpc::{RpcClient, SendGate};
+use redart_popdex::signer::{AgentSigner, GasParams, NonceClock};
+use redart_popdex::ws::now_ms;
+use redart_popdex::{Error as PdError, Network};
 use serde_json::Value;
 
 use super::{Fill, Venue, size};
@@ -28,7 +28,7 @@ const GAS: GasParams = GasParams { gas_price: 0, gas_limit: 50_000_000 };
 const SLIPPAGE: &str = "0.01";
 
 /// The position after rounding down to the lot must reach the market's minimum (PopDEX's own,
-/// raised to `MVP_MIN_TRADE_USD`). The refusal names the smallest amount that works at this
+/// raised to `REDART_MIN_TRADE_USD`). The refusal names the smallest amount that works at this
 /// price.
 fn check_notional(notional: f64, m: &MarketInfo, px: f64) -> Result<(), String> {
     if notional + 1e-9 < m.min_notional {
@@ -75,7 +75,7 @@ pub struct PopdexLive {
 
 impl PopdexLive {
     /// One user's account, traded by their own agent `key` (approved for that account only).
-    /// Sending also needs `PINMAKER_ALLOW_SEND=<network>`; without it every order is refused
+    /// Sending also needs `REDART_ALLOW_SEND=<network>`; without it every order is refused
     /// by the PopDEX client's send gate.
     /// `budget` is PopDEX's request budget for this IP, shared by every user's venue.
     pub fn new(
@@ -162,7 +162,7 @@ impl PopdexLive {
         let tx = self.signer.sign(&call, nonce, GAS).map_err(|e| e.to_string())?;
         match self.rpc.send_raw(&tx.raw).await {
             Ok(_) => {}
-            Err(PdError::SendLocked) => return Err("sending is locked on this server (PINMAKER_ALLOW_SEND)".into()),
+            Err(PdError::SendLocked) => return Err("sending is locked on this server (REDART_ALLOW_SEND)".into()),
             Err(e) => return Err(e.to_string()),
         }
         let hash = tx.hash;
@@ -185,7 +185,7 @@ impl PopdexLive {
     }
 
     fn client_id(&self) -> Result<alloy_primitives::B256, String> {
-        calls::client_order_id(&format!("pmx-{}", now_ms())).map_err(|e| e.to_string())
+        calls::client_order_id(&format!("redart-{}", now_ms())).map_err(|e| e.to_string())
     }
 }
 

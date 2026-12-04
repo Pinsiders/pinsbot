@@ -1,17 +1,17 @@
 //! Read-only live probe against PopDEX mainnet: REST, JSON-RPC, MegaPop, and 30 s of
 //! market and account WebSocket feeds. Uses no keys and signs nothing.
 //!
-//!     cargo run -p pinmaker-popdex --example probe
+//!     cargo run -p redart-popdex --example probe
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, U256};
-use pinmaker_popdex::calls;
-use pinmaker_popdex::feeds::{AccountEvent, MarketEvent, spawn_account_feed, spawn_market_feeds};
-use pinmaker_popdex::rest::{RestClient, shared_budget};
-use pinmaker_popdex::rpc::{RpcClient, SendGate};
-use pinmaker_popdex::{Network, ws};
+use redart_popdex::calls;
+use redart_popdex::feeds::{AccountEvent, MarketEvent, spawn_account_feed, spawn_market_feeds};
+use redart_popdex::rest::{RestClient, shared_budget};
+use redart_popdex::rpc::{RpcClient, SendGate};
+use redart_popdex::{Network, ws};
 
 const MARKETS: [&str; 4] = ["BTCUSDT", "ETHUSDT", "US500USDT", "TECH100USDT"];
 

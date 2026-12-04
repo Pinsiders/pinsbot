@@ -1,4 +1,4 @@
-// The Pinmaker API, through this site's /api proxy. Every write carries the x-pinmaker
+// The redart API, through this site's /api proxy. Every write carries the x-redart
 // header the server requires (a cross-site page cannot send it without CORS).
 
 export interface Call {
@@ -52,10 +52,10 @@ export class ApiError extends Error {
 }
 
 export async function api<T>(path: string, body?: unknown): Promise<T> {
-  const init: RequestInit = { credentials: 'same-origin', headers: { 'x-pinmaker': '1' } };
+  const init: RequestInit = { credentials: 'same-origin', headers: { 'x-redart': '1' } };
   if (body !== undefined) {
     init.method = 'POST';
-    init.headers = { 'x-pinmaker': '1', 'content-type': 'application/json' };
+    init.headers = { 'x-redart': '1', 'content-type': 'application/json' };
     init.body = JSON.stringify(body);
   }
   const res = await fetch(`/api${path}`, init);

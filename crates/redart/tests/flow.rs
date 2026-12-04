@@ -19,31 +19,31 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use pinmaker_mvp::accounts::Accounts;
-use pinmaker_mvp::activity;
-use pinmaker_mvp::config::{ExecMode, ReplyMode};
-use pinmaker_mvp::crypto::{MasterKey, agent_aad};
-use pinmaker_mvp::filtered::{self, RuleBook};
-use pinmaker_mvp::markets::{MarketInfo, Markets};
-use pinmaker_mvp::mentions::{MentionRef, SNOWFLAKE_EPOCH_MS, format_time, parse_time, snowflake_secs};
-use pinmaker_mvp::oauth1::{self, Credentials};
-use pinmaker_mvp::onboarding::{Fee, Linkers, Onboarding};
-use pinmaker_mvp::pipeline::{App, Health};
-use pinmaker_mvp::prices::PriceBook;
-use pinmaker_mvp::push::{Link, Stop};
-use pinmaker_mvp::reply::Replier;
-use pinmaker_mvp::resolve::{ModelClient, Resolver};
-use pinmaker_mvp::state::ClaimLog;
-use pinmaker_mvp::users::{Agent, AgentStatus, Users, XLink};
-use pinmaker_mvp::venues::popdex::PopdexPaper;
-use pinmaker_mvp::venues::{Fill, Venue};
-use pinmaker_mvp::web::{self, Site};
-use pinmaker_mvp::xapi::{Since, XApi};
-use pinmaker_popdex::Network;
-use pinmaker_popdex::calls::BuilderFee;
-use pinmaker_popdex::eip712::{self, UserAction};
-use pinmaker_popdex::fixed::dec_to_u256;
-use pinmaker_popdex::rest::{RestClient, shared_budget};
+use redart::accounts::Accounts;
+use redart::activity;
+use redart::config::{ExecMode, ReplyMode};
+use redart::crypto::{MasterKey, agent_aad};
+use redart::filtered::{self, RuleBook};
+use redart::markets::{MarketInfo, Markets};
+use redart::mentions::{MentionRef, SNOWFLAKE_EPOCH_MS, format_time, parse_time, snowflake_secs};
+use redart::oauth1::{self, Credentials};
+use redart::onboarding::{Fee, Linkers, Onboarding};
+use redart::pipeline::{App, Health};
+use redart::prices::PriceBook;
+use redart::push::{Link, Stop};
+use redart::reply::Replier;
+use redart::resolve::{ModelClient, Resolver};
+use redart::state::ClaimLog;
+use redart::users::{Agent, AgentStatus, Users, XLink};
+use redart::venues::popdex::PopdexPaper;
+use redart::venues::{Fill, Venue};
+use redart::web::{self, Site};
+use redart::xapi::{Since, XApi};
+use redart_popdex::Network;
+use redart_popdex::calls::BuilderFee;
+use redart_popdex::eip712::{self, UserAction};
+use redart_popdex::fixed::dec_to_u256;
+use redart_popdex::rest::{RestClient, shared_budget};
 use serde_json::{Value, json};
 
 const BOT: &str = "7";
@@ -67,7 +67,7 @@ fn creds() -> Credentials {
 }
 
 fn now_secs() -> i64 {
-    pinmaker_popdex::ws::now_ms() / 1000
+    redart_popdex::ws::now_ms() / 1000
 }
 
 #[derive(Default)]
@@ -325,7 +325,7 @@ async fn rig(balance: f64, claims: &Path) -> (Arc<App>, S) {
 
 fn prices() -> PriceBook {
     let prices = PriceBook::default();
-    let now = pinmaker_popdex::ws::now_ms();
+    let now = redart_popdex::ws::now_ms();
     prices.set("BTCUSDT", 60_000.0, 60_010.0, now);
     prices.set("ETHUSDT", 3_000.0, 3_001.0, now);
     prices
@@ -356,7 +356,7 @@ async fn serve() -> (String, S) {
 /// Writes a user who finished onboarding: X linked, an active agent with a real sealed key,
 /// and the fee authorized at our rate.
 fn make_ready(users: &Users, master: &MasterKey, x_user_id: &str, handle: &str) {
-    let now = pinmaker_popdex::ws::now_ms();
+    let now = redart_popdex::ws::now_ms();
     let wallet = wallet_of(x_user_id);
     let key = PrivateKeySigner::random();
     let agent = format!("{:#x}", key.address());
@@ -410,7 +410,7 @@ async fn rig_with(venue: Option<Arc<dyn Venue>>, balance: f64, authors: &[&str],
         balance,
         shared_budget(700),
     ));
-    assert_eq!(accounts.sync(pinmaker_popdex::ws::now_ms()), authors.len(), "every onboarded user is warm");
+    assert_eq!(accounts.sync(redart_popdex::ws::now_ms()), authors.len(), "every onboarded user is warm");
     if let Some(v) = venue {
         for a in authors {
             accounts.set_venue(a, &wallet_of(a), v.clone());
@@ -438,7 +438,7 @@ async fn rig_with(venue: Option<Arc<dyn Venue>>, balance: f64, authors: &[&str],
 
 /// A snowflake id for a post `age_secs` old (X ids carry their creation time).
 fn snowflake(seq: u64, age_secs: i64) -> String {
-    let created_ms = pinmaker_popdex::ws::now_ms() - age_secs * 1000;
+    let created_ms = redart_popdex::ws::now_ms() - age_secs * 1000;
     (((created_ms - SNOWFLAKE_EPOCH_MS) as u64) << 22 | seq).to_string()
 }
 
@@ -467,7 +467,7 @@ fn replies(s: &S) -> Vec<(String, String)> {
 }
 
 fn temp(name: &str) -> std::path::PathBuf {
-    let p = std::env::temp_dir().join(format!("pmx-flow-{name}-{}", std::process::id()));
+    let p = std::env::temp_dir().join(format!("redart-flow-{name}-{}", std::process::id()));
     let _ = std::fs::remove_file(&p);
     p
 }
@@ -857,11 +857,11 @@ async fn link_codes_are_single_use_and_need_the_wallet_to_confirm() {
     let claims = temp("link");
     let (app, _s) = rig_with(None, 1_000.0, &[], &claims).await;
     let ob = app.onboarding.clone();
-    let now = pinmaker_popdex::ws::now_ms();
+    let now = redart_popdex::ws::now_ms();
     let (alice, bob) = (wallet_of("a11ce"), wallet_of("b0b"));
     let code = ob.link_code(&alice, now).unwrap()["code"].as_str().unwrap().to_string();
-    let post = format!("@pinbot #pinlink {code}");
-    assert_eq!(ob.offer_link("@pinbot #pinlink ABCDEFGHJK", "555", "carol", Some(now), now), None, "a guessed code does nothing");
+    let post = format!("@pinbot #redartlink {code}");
+    assert_eq!(ob.offer_link("@pinbot #redartlink ABCDEFGHJK", "555", "carol", Some(now), now), None, "a guessed code does nothing");
     assert_eq!(ob.offer_link(&post, "555", "carol", Some(now), now).as_deref(), Some(alice.as_str()));
     assert_eq!(ob.offer_link(&post, "666", "mallory", Some(now), now), None, "a code works once");
     let me = ob.status(&alice, now);
@@ -870,12 +870,12 @@ async fn link_codes_are_single_use_and_need_the_wallet_to_confirm() {
     assert!(ob.confirm_link(&alice, now).is_err(), "nothing left to confirm");
     // the same X account proving itself for another wallet moves there
     let code = ob.link_code(&bob, now).unwrap()["code"].as_str().unwrap().to_string();
-    ob.offer_link(&format!("@pinbot #pinlink {code}"), "555", "carol", Some(now), now).unwrap();
+    ob.offer_link(&format!("@pinbot #redartlink {code}"), "555", "carol", Some(now), now).unwrap();
     ob.confirm_link(&bob, now).unwrap();
     assert_eq!((ob.status(&alice, now)["x"].clone(), ob.status(&bob, now)["x"]["handle"].clone()), (Value::Null, json!("carol")), "one X account, one wallet");
     // a code from before the post was written, or for an account not on the list, does nothing
     let late = ob.link_code(&alice, now).unwrap()["code"].as_str().unwrap().to_string();
-    assert_eq!(ob.offer_link(&format!("@pinbot #pinlink {late}"), "555", "carol", Some(now - 120_000), now), None, "the post is older than the code");
+    assert_eq!(ob.offer_link(&format!("@pinbot #redartlink {late}"), "555", "carol", Some(now - 120_000), now), None, "the post is older than the code");
     let only = Onboarding::new(
         app.accounts.users.clone(),
         Arc::new(MasterKey::from_bytes(&MASTER).unwrap()),
@@ -887,9 +887,9 @@ async fn link_codes_are_single_use_and_need_the_wallet_to_confirm() {
         Linkers::Only(HashSet::from(["777".to_string()])),
     );
     let c = only.link_code(&alice, now).unwrap()["code"].as_str().unwrap().to_string();
-    assert_eq!(only.offer_link(&format!("@pinbot #pinlink {c}"), "555", "carol", Some(now), now), None, "not on MVP_ALLOWED_AUTHORS");
+    assert_eq!(only.offer_link(&format!("@pinbot #redartlink {c}"), "555", "carol", Some(now), now), None, "not on REDART_ALLOWED_AUTHORS");
     // a link post is never a trade and never answered
-    assert_eq!(app.dispatch(pushed(&snowflake(1, 1), "555", "@pinbot #pinlink ABCDEFGHJK long btc 20$")).await.unwrap(), None);
+    assert_eq!(app.dispatch(pushed(&snowflake(1, 1), "555", "@pinbot #redartlink ABCDEFGHJK long btc 20$")).await.unwrap(), None);
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -912,7 +912,7 @@ impl Http {
     async fn post_with(&self, path: &str, body: Value, header: bool, origin: &str) -> (u16, Value, Option<String>) {
         let mut rb = self.http.post(format!("{}/api{path}", self.base)).header("origin", origin).json(&body);
         if header {
-            rb = rb.header("x-pinmaker", "1");
+            rb = rb.header("x-redart", "1");
         }
         if let Some(c) = &self.cookie {
             rb = rb.header("cookie", c);
@@ -956,7 +956,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     let (_, n) = web.get(&format!("/auth/nonce?address={wallet}")).await;
     assert_eq!(n["address"].as_str().unwrap(), user.address().to_checksum(None), "the message gets the checksummed address");
     let message = format!(
-        "{} wants you to sign in with your Ethereum account:\n{}\n\nSign in to Pinmaker.\n\nURI: {site_url}\nVersion: 1\nChain ID: 1\nNonce: {}\nIssued At: {}",
+        "{} wants you to sign in with your Ethereum account:\n{}\n\nSign in to redart.\n\nURI: {site_url}\nVersion: 1\nChain ID: 1\nNonce: {}\nIssued At: {}",
         n["domain"].as_str().unwrap(),
         n["address"].as_str().unwrap(),
         n["nonce"].as_str().unwrap(),
@@ -964,7 +964,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     );
     let signature = format!("0x{}", hex::encode(user.sign_message_sync(message.as_bytes()).unwrap().as_bytes()));
     let body = json!({"message": message, "signature": signature});
-    assert_eq!(web.post_with("/auth/sign-in", body.clone(), false, &site_url).await.0, 403, "writes need the x-pinmaker header");
+    assert_eq!(web.post_with("/auth/sign-in", body.clone(), false, &site_url).await.0, 403, "writes need the x-redart header");
     assert_eq!(web.post_with("/auth/sign-in", body.clone(), true, "https://evil.example").await.0, 403, "and this site's origin");
     let (status, me, cookie) = web.post_with("/auth/sign-in", body.clone(), true, &site_url).await;
     assert_eq!((status, me["wallet"].as_str()), (200, Some(wallet.as_str())));
@@ -978,7 +978,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     // 2. link X: the post proves the account, the wallet confirms it
     let (_, code) = web.post("/link/code", json!({})).await;
     let text = code["text"].as_str().unwrap().to_string();
-    assert!(text.starts_with("@pinbot #pinlink "), "{text}");
+    assert!(text.starts_with("@pinbot #redartlink "), "{text}");
     let link_post = MentionRef { author_handle: "carol".into(), ..pushed(&snowflake(1, 1), "555", &text) };
     assert_eq!(app.dispatch(link_post).await.unwrap(), None, "a link post is never answered");
     assert_eq!(web.get("/me").await.1["x_pending"]["handle"], "carol");
@@ -986,7 +986,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     let trade = || pushed(&snowflake(9, 0), "555", "@pinbot long eth 30$");
     assert_eq!(
         app.dispatch(trade()).await.unwrap().unwrap(),
-        "Not executed: PopDEX access is not approved; approve it on the Pinmaker site.",
+        "Not executed: PopDEX access is not approved; approve it on the redart site.",
         "linked, not set up yet: a try at a trade gets the reason"
     );
 
@@ -1009,7 +1009,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     assert!(st == 200 && enc["raw"].as_str().unwrap().starts_with("0x7f"), "{enc}");
     // the page sent it; PopDEX now lists the agent
     let agent = step["agent"].as_str().unwrap().to_string();
-    let listed = json!({"agent": agent, "expiresAt": (pinmaker_popdex::ws::now_ms() + 30 * 86_400_000).to_string(), "name": "PINMAKER", "isExpired": false, "agentType": "0"});
+    let listed = json!({"agent": agent, "expiresAt": (redart_popdex::ws::now_ms() + 30 * 86_400_000).to_string(), "name": "REDART", "isExpired": false, "agentType": "0"});
     s.lock().unwrap().pd_agents.insert(wallet.clone(), vec![listed]);
     let (_, me) = web.post("/confirm", json!({})).await;
     assert_eq!((me["agent"]["status"].as_str(), me["ready"].as_bool()), (Some("active"), Some(false)), "the fee is not authorized yet");
@@ -1023,7 +1023,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     assert_eq!((me["fee"]["authorized"].as_bool(), me["ready"].as_bool()), (Some(true), Some(true)));
 
     // 5. her venue is warm and her trade runs on her own account
-    assert_eq!(app.accounts.sync(pinmaker_popdex::ws::now_ms()), 2, "Ana and Carol");
+    assert_eq!(app.accounts.sync(redart_popdex::ws::now_ms()), 2, "Ana and Carol");
     assert_eq!(app.dispatch(trade()).await.unwrap().unwrap(), "Long ETH $30.00 at 1x on PopDEX paper: bought 0.009 at ~3,001.");
     // the agent key is on disk only sealed
     let u = app.accounts.users.get(&wallet).unwrap();
@@ -1046,7 +1046,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     let (_, me) = web.post("/confirm", json!({})).await;
     assert_eq!((me["agent"]["status"].as_str(), me["fee"]["authorized"].as_bool(), me["ready"].as_bool()), (Some("revoked"), Some(false), Some(false)));
     assert!(app.accounts.users.get(&wallet).unwrap().agent.unwrap().sealed.is_none(), "the revoked key is gone from the store");
-    assert_eq!(app.accounts.sync(pinmaker_popdex::ws::now_ms()), 1);
+    assert_eq!(app.accounts.sync(redart_popdex::ws::now_ms()), 1);
     let again = pushed(&snowflake(10, 0), "555", "@pinbot long eth 30$");
     assert!(app.dispatch(again).await.unwrap().unwrap().starts_with("Not executed: PopDEX access is not approved"));
     let _ = std::fs::remove_file(&claims);

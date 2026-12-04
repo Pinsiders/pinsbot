@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use pinmaker_popdex::Network;
-use pinmaker_popdex::feeds::{MarketEvent, spawn_market_feeds};
+use redart_popdex::Network;
+use redart_popdex::feeds::{MarketEvent, spawn_market_feeds};
 
 /// A quote older than this is not used: an order is refused rather than sized on a stale price.
 pub const MAX_QUOTE_AGE_MS: i64 = 15_000;

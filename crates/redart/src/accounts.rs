@@ -9,9 +9,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use alloy_primitives::Address;
-use pinmaker_popdex::Network;
-use pinmaker_popdex::calls::BuilderFee;
-use pinmaker_popdex::rest::SharedBudget;
+use redart_popdex::Network;
+use redart_popdex::calls::BuilderFee;
+use redart_popdex::rest::SharedBudget;
 
 use crate::config::ExecMode;
 use crate::crypto::MasterKey;
@@ -77,7 +77,7 @@ impl Accounts {
 
     /// Why a linked X account cannot trade, for the reply; None for accounts nobody linked.
     pub fn blocked(&self, x_user_id: &str, now_ms: i64) -> Option<&'static str> {
-        self.users.by_x(x_user_id).map(|u| u.blocked(now_ms, self.fee_rate).unwrap_or("Pinmaker is still getting your account ready; try again in a moment"))
+        self.users.by_x(x_user_id).map(|u| u.blocked(now_ms, self.fee_rate).unwrap_or("redart is still getting your account ready; try again in a moment"))
     }
 
     /// Brings the venues in line with the users: builds one for each user who became able to

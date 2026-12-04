@@ -1,6 +1,6 @@
-//! `pinmaker-mvp`: users link their X account and PopDEX wallet on the site, and each trade
+//! `redart`: users link their X account and PopDEX wallet on the site, and each trade
 //! posted on X runs on the poster's own PopDEX account through their own agent, with
-//! Pinmaker's Builder fee. Mentions come from the official X API only: by default the
+//! redart's Builder fee. Mentions come from the official X API only: by default the
 //! Filtered Stream, which delivers only trade-like posts from ready users (chatter is never
 //! read or billed), with a catch-up search after drops. Axum serves the site, its API and
 //! `GET /health`.
@@ -12,25 +12,25 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
-use pinmaker_mvp::accounts::Accounts;
-use pinmaker_mvp::activity;
-use pinmaker_mvp::config::{Config, ExecMode, ReplyMode, Source};
-use pinmaker_mvp::crypto::{MasterKey, random_bytes};
-use pinmaker_mvp::filtered::{self, Coverage, RuleBook};
-use pinmaker_mvp::markets::{Market, Markets};
-use pinmaker_mvp::mentions::MentionRef;
-use pinmaker_mvp::onboarding::Onboarding;
-use pinmaker_mvp::pipeline::{App, Health};
-use pinmaker_mvp::prices::PriceBook;
-use pinmaker_mvp::push::Link;
-use pinmaker_mvp::reply::Replier;
-use pinmaker_mvp::resolve::{ModelClient, Resolver};
-use pinmaker_mvp::state::ClaimLog;
-use pinmaker_mvp::users::Users;
-use pinmaker_mvp::web::{self, Site};
-use pinmaker_mvp::xapi::{Since, XApi};
-use pinmaker_popdex::calls::BuilderFee;
-use pinmaker_popdex::rest::{RestClient, shared_budget};
+use redart::accounts::Accounts;
+use redart::activity;
+use redart::config::{Config, ExecMode, ReplyMode, Source};
+use redart::crypto::{MasterKey, random_bytes};
+use redart::filtered::{self, Coverage, RuleBook};
+use redart::markets::{Market, Markets};
+use redart::mentions::MentionRef;
+use redart::onboarding::Onboarding;
+use redart::pipeline::{App, Health};
+use redart::prices::PriceBook;
+use redart::push::Link;
+use redart::reply::Replier;
+use redart::resolve::{ModelClient, Resolver};
+use redart::state::ClaimLog;
+use redart::users::Users;
+use redart::web::{self, Site};
+use redart::xapi::{Since, XApi};
+use redart_popdex::calls::BuilderFee;
+use redart_popdex::rest::{RestClient, shared_budget};
 use serde_json::{Value, json};
 
 struct Shared {
@@ -51,17 +51,17 @@ async fn health(State(s): State<Arc<Shared>>) -> Json<Value> {
 }
 
 /// The bot's user id, from the keys themselves. Refuses to start when the keys belong to
-/// another account than MVP_BOT_HANDLE (replies would come from the wrong account).
+/// another account than REDART_BOT_HANDLE (replies would come from the wrong account).
 async fn bot_account(x: &XApi, cfg: &Config) -> Result<String, String> {
     let mut last = String::new();
     for attempt in 1..=3 {
         match x.me().await {
             Ok((id, username)) => {
                 if !username.eq_ignore_ascii_case(&cfg.bot_handle) {
-                    return Err(format!("the X keys belong to @{username}, not @{} (MVP_BOT_HANDLE)", cfg.bot_handle));
+                    return Err(format!("the X keys belong to @{username}, not @{} (REDART_BOT_HANDLE)", cfg.bot_handle));
                 }
                 if cfg.bot_user_id.as_deref().is_some_and(|set| set != id) {
-                    return Err(format!("MVP_BOT_USER_ID is not @{username}'s id ({id})"));
+                    return Err(format!("REDART_BOT_USER_ID is not @{username}'s id ({id})"));
                 }
                 return Ok(id);
             }
@@ -74,15 +74,15 @@ async fn bot_account(x: &XApi, cfg: &Config) -> Result<String, String> {
     }
     match &cfg.bot_user_id {
         Some(id) => {
-            tracing::warn!("could not check the X keys ({last}); using MVP_BOT_USER_ID {id}");
+            tracing::warn!("could not check the X keys ({last}); using REDART_BOT_USER_ID {id}");
             Ok(id.clone())
         }
-        None => Err(format!("could not read the bot account from the X keys ({last}); set MVP_BOT_USER_ID or check the keys")),
+        None => Err(format!("could not read the bot account from the X keys ({last}); set REDART_BOT_USER_ID or check the keys")),
     }
 }
 
 fn now_ms() -> i64 {
-    pinmaker_popdex::ws::now_ms()
+    redart_popdex::ws::now_ms()
 }
 
 fn now_secs() -> i64 {
@@ -204,7 +204,9 @@ fn spawn_poll(app: Arc<App>, every: Duration) {
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
-    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
+    // plain text when the output is a file or `docker logs`, colors on a terminal
+    let colors = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    tracing_subscriber::fmt().with_ansi(colors).with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
     let cfg = Config::from_env()?;
     let mut markets = Markets::load(&cfg.markets_file)?;
     markets.raise_min(cfg.min_trade_usd);
@@ -239,7 +241,7 @@ async fn main() -> Result<(), String> {
         replier: Replier::new(cfg.reply_mode, x.clone()),
         claims: Mutex::new(claims),
         health: Mutex::new(Health::default()),
-        // on start only the last MVP_MAX_AGE_SECS are read: nothing older is executed anyway
+        // on start only the last REDART_MAX_AGE_SECS are read: nothing older is executed anyway
         since: Mutex::new(Since::Time(now_secs() - cfg.max_age_secs)),
         resume_at_ms: Mutex::new(0),
         queues: Mutex::new(Default::default()),
@@ -251,7 +253,7 @@ async fn main() -> Result<(), String> {
         network: cfg.network.name(),
     });
     tracing::info!(
-        "pinmaker-mvp: @{} ({bot_user_id}) | mentions {} | exec {} on {} | replies {} | fee {} | min ${} | {} user(s), {ready} ready | site {}",
+        "redart: @{} ({bot_user_id}) | mentions {} | exec {} on {} | replies {} | fee {} | min ${} | {} user(s), {ready} ready | site {}",
         cfg.bot_handle,
         match cfg.source {
             Source::Filtered => "Filtered Stream + catch-up search".to_string(),
@@ -295,7 +297,7 @@ async fn main() -> Result<(), String> {
     }
 
     let secret = match &cfg.session_secret {
-        Some(s) => hex::decode(s.0.trim()).map_err(|_| "MVP_SESSION_SECRET is not hex".to_string())?,
+        Some(s) => hex::decode(s.0.trim()).map_err(|_| "REDART_SESSION_SECRET is not hex".to_string())?,
         None => random_bytes::<32>()?.to_vec(),
     };
     let site_config = json!({
@@ -310,16 +312,33 @@ async fn main() -> Result<(), String> {
         "agent_days": cfg.agent_days,
         "exec": shared.exec,
     });
-    let site = Arc::new(Site::new(onboarding, &secret, &cfg.public_url, site_config));
+    let site = Arc::new(Site::new(onboarding, &secret, &cfg.public_url, site_config).trust_proxy(cfg.trust_proxy));
     let router = Router::new().route("/health", get(health)).with_state(shared).merge(web::router(site));
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.map_err(|e| e.to_string())?;
     tracing::info!("site on {} (listening on {})", cfg.public_url, cfg.bind);
     // Nothing to switch off on the way out: both streams bill what they deliver, and with no
     // stream open nothing is delivered. Rules and subscriptions are reused on the next start.
-    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .map_err(|e| e.to_string())
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown()).await.map_err(|e| e.to_string())
+}
+
+/// Ctrl-C, or SIGTERM (what `docker stop` and systemd send).
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("cannot listen for SIGTERM ({e}); Ctrl-C only");
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("shutting down");
 }

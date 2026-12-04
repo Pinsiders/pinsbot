@@ -37,7 +37,7 @@ session = "us_index"
 reference = "tradingview:NASDAQ:NDX"
 
 # US index futures-style hours, New York time. While closed, PopDEX prices these from
-# its own book within +/-5%, so Pinmaker pauses them.
+# its own book within +/-5%, so redart pauses them.
 [sessions.us_index]
 tz = "America/New_York"
 buffer_minutes = 5

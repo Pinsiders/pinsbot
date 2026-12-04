@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use pinmaker_popdex::calls::MarketRef;
+use redart_popdex::calls::MarketRef;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -119,7 +119,7 @@ impl Markets {
         Ok(Self(out))
     }
 
-    /// Raises every market's minimum position to at least `usd` (`MVP_MIN_TRADE_USD`).
+    /// Raises every market's minimum position to at least `usd` (`REDART_MIN_TRADE_USD`).
     pub fn raise_min(&mut self, usd: f64) {
         for m in self.0.values_mut() {
             m.min_notional = m.min_notional.max(usd);

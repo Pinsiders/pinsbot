@@ -183,7 +183,7 @@ pub struct XApi {
 
 impl XApi {
     pub fn new(base: &str, creds: Credentials, bearer: Option<String>) -> Result<Self, String> {
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).user_agent("pinmaker-mvp").build().map_err(|e| e.to_string())?;
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).user_agent("redart").build().map_err(|e| e.to_string())?;
         Ok(Self { http, base: base.trim_end_matches('/').to_string(), creds, bearer, post_names: AtomicBool::new(false) })
     }
 
@@ -200,7 +200,7 @@ impl XApi {
         let header = match (auth, self.bearer.as_deref()) {
             (Auth::App, Some(token)) => format!("Bearer {token}"),
             (Auth::App, None) => return Err(XError::Unauthorized("no X_BEARER_TOKEN set".into())),
-            (Auth::User, _) => oauth1::authorization(&self.creds, method.as_str(), &url, query, &oauth1::nonce(), pinmaker_popdex::ws::now_ms() / 1000),
+            (Auth::User, _) => oauth1::authorization(&self.creds, method.as_str(), &url, query, &oauth1::nonce(), redart_popdex::ws::now_ms() / 1000),
         };
         // the query string is built with the same encoding the signature used
         let full = if query.is_empty() {
