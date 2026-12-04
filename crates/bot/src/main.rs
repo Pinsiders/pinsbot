@@ -1,5 +1,5 @@
-//! `redart`: users link their X account and wallet on the site, and each trade posted on X
-//! `pd`, `popdex` or `*`) through their own agent, with redart's Builder fee. Mentions come from the official X API only: by default the
+//! `bot` (makrtakr): users link their X account and wallet on the site, and each trade posted on X
+//! `pd`, `popdex` or `*`) through their own agent, with makrtakr's Builder fee. Mentions come from the official X API only: by default the
 //! Filtered Stream, which delivers only trade-like posts from ready users (chatter is never
 //! read or billed), with a catch-up search after drops. Axum serves the site, its API and
 //! `GET /health`.
@@ -11,25 +11,25 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
-use redart::activity;
-use redart::config::{Config, ExecMode, ReplyMode, Source};
-use redart::crypto::{MasterKey, random_bytes};
-use redart::filtered::{self, Coverage, RuleBook};
-use redart::markets::{Market, Markets};
-use redart::mentions::MentionRef;
-use redart::onboarding::Onboarding;
-use redart::pipeline::{App, Health};
-use redart::prices::PriceBook;
-use redart::push::Link;
-use redart::reply::Replier;
-use redart::resolve::{ModelClient, Resolver};
-use redart::state::ClaimLog;
-use redart::users::Users;
-use redart::web::{self, Site};
-use redart::xapi::{Since, XApi};
-use redart::xlogin::{self, XLogin};
-use redart_popdex::calls::BuilderFee;
-use redart_popdex::rest::{RestClient, shared_budget};
+use bot::activity;
+use bot::config::{Config, ExecMode, ReplyMode, Source};
+use bot::crypto::{MasterKey, random_bytes};
+use bot::filtered::{self, Coverage, RuleBook};
+use bot::markets::{Market, Markets};
+use bot::mentions::MentionRef;
+use bot::onboarding::Onboarding;
+use bot::pipeline::{App, Health};
+use bot::prices::PriceBook;
+use bot::push::Link;
+use bot::reply::Replier;
+use bot::resolve::{ModelClient, Resolver};
+use bot::state::ClaimLog;
+use bot::users::Users;
+use bot::web::{self, Site};
+use bot::xapi::{Since, XApi};
+use bot::xlogin::{self, XLogin};
+use bot_popdex::calls::BuilderFee;
+use bot_popdex::rest::{RestClient, shared_budget};
 use serde_json::{Value, json};
 
 struct Shared {
@@ -80,7 +80,7 @@ async fn bot_account(x: &XApi, cfg: &Config) -> Result<String, String> {
 }
 
 fn now_ms() -> i64 {
-    redart_popdex::ws::now_ms()
+    bot_popdex::ws::now_ms()
 }
 
 fn now_secs() -> i64 {
@@ -230,7 +230,7 @@ const CATALOG_RETRY: Duration = Duration::from_secs(10);
 }
 
 /// The same for PopDEX: every futures market it lists (symbols and leverage tiers).
-fn spawn_popdex_markets(rest: RestClient, network: redart_popdex::Network, markets: Arc<Markets>, prices: PriceBook) {
+fn spawn_popdex_markets(rest: RestClient, network: bot_popdex::Network, markets: Arc<Markets>, prices: PriceBook) {
     tokio::spawn(async move {
         let mut following = false;
         loop {

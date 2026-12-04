@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# The redart site (apps/web, Next.js), as a standalone Node server.
+# The makrtakr site (apps/web, Next.js), as a standalone Node server.
 
 FROM node:22-bookworm-slim AS build
 ENV NEXT_TELEMETRY_DISABLED=1
@@ -8,7 +8,7 @@ WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/web/package.json apps/web/
 COPY tools/xcheck/package.json tools/xcheck/
-RUN pnpm install --frozen-lockfile --filter @redart/web...
+RUN pnpm install --frozen-lockfile --filter @bot/web...
 COPY apps/web apps/web
 # /api goes to the server through the reverse proxy; this is only the site's own fallback
 ARG BOT_API_URL=http://server:8080
@@ -16,7 +16,7 @@ ENV BOT_API_URL=$BOT_API_URL
 # the site's own address, for the absolute links in its social card
 ARG BOT_SITE_URL=https://mt.pinsider.org
 ENV BOT_SITE_URL=$BOT_SITE_URL
-RUN pnpm --filter @redart/web build
+RUN pnpm --filter @bot/web build
 
 FROM node:22-bookworm-slim
 ENV NODE_ENV=production \

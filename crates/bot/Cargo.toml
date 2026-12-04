@@ -1,5 +1,5 @@
 [package]
-name = "redart"
+name = "bot"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,11 +9,11 @@ publish.workspace = true
 workspace = true
 
 [[bin]]
-name = "redart"
+name = "bot"
 path = "src/main.rs"
 
 [dependencies]
-redart-popdex.workspace = true
+bot-popdex.workspace = true
 alloy-primitives = { workspace = true, features = ["k256"] }
 alloy-signer-local.workspace = true
 async-trait.workspace = true

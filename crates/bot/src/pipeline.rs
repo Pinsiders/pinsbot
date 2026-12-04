@@ -100,7 +100,7 @@ fn filled(f: &Fill, venue: &str, what: &str) -> String {
 
 impl App {
     fn now_secs() -> i64 {
-        redart_popdex::ws::now_ms() / 1000
+        bot_popdex::ws::now_ms() / 1000
     }
 
     /// Queues `m` on its author's queue and returns at once. The receiver yields the reply
@@ -138,7 +138,7 @@ impl App {
     /// One backstop poll: read the mentions newer than the cursor, dispatch each, wait for
     /// all of them. Returns how many were handled (claimed).
     pub async fn poll_once(self: &Arc<Self>) -> usize {
-        let now = redart_popdex::ws::now_ms();
+        let now = bot_popdex::ws::now_ms();
         if now < *self.resume_at_ms.lock().expect("resume lock") {
             return 0;
         }
@@ -177,7 +177,7 @@ impl App {
     /// `since_secs`, every post dispatched, all awaited. Only posts the rules match are read
     /// and billed. Returns how many were handled (claimed).
     pub async fn catch_up(self: &Arc<Self>, queries: &[String], since_secs: i64) -> Result<usize, XError> {
-        let now = redart_popdex::ws::now_ms();
+        let now = bot_popdex::ws::now_ms();
         let mut batch = Vec::new();
         for q in queries {
             match self.x.search_recent(q, since_secs, MAX_PAGES).await {
@@ -305,7 +305,7 @@ impl App {
         if !intent.from_model.is_empty() {
             tracing::info!("model supplied {:?} for {text:?}", intent.from_model);
         }
-        let venue = match self.accounts.pick(author_id, intent.exchange, redart_popdex::ws::now_ms()) {
+        let venue = match self.accounts.pick(author_id, intent.exchange, bot_popdex::ws::now_ms()) {
             Ok(v) => v,
             Err(why) => return format!("Not executed: {why}."),
         };

@@ -59,7 +59,7 @@ impl RpcClient {
         if gate.network() != network {
             return Err(Error::Invalid("send gate is for a different network".into()));
         }
-        let http = reqwest::Client::builder().user_agent("redart/0.1").timeout(Duration::from_secs(15)).build()?;
+        let http = reqwest::Client::builder().user_agent("bot/0.1").timeout(Duration::from_secs(15)).build()?;
         Ok(Self { http, url: network.rpc_url().to_string(), budget, gate })
     }
 

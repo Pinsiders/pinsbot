@@ -1,5 +1,5 @@
 /** @type {import('tailwindcss').Config} */
-// redart's look, in step with @redartbot on X: X's black ("Lights out"), the logo's red, an
+// makrtakr's look, in step with @makrtakrbot on X: X's black ("Lights out"), the logo's red, an
 // off-white like the mark, and X's own grays for secondary text and lines.
 export default {
   content: ['./app/**/*.{ts,tsx}', './components/**/*.{ts,tsx}'],

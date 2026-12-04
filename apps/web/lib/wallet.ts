@@ -1,5 +1,5 @@
 // The user's own wallet, through the injected EIP-1193 provider. It signs the sign-in
-// PopDEX's RPC. redart's server never signs or sends for the user's wallet.
+// PopDEX's RPC. makrtakr's server never signs or sends for the user's wallet.
 
 
 export interface Eip1193 {
@@ -53,7 +53,7 @@ export async function signIn(eth: Eip1193): Promise<Me> {
     `${n.domain} wants you to sign in with your Ethereum account:`,
     n.address,
     '',
-    'Sign in to redart to link your X account and your wallet.',
+    'Sign in to makrtakr to link your X account and your wallet.',
     '',
     `URI: ${n.uri}`,
     'Version: 1',
@@ -67,8 +67,8 @@ export async function signIn(eth: Eip1193): Promise<Me> {
 
 /**
  * One PopDEX setup action as an EIP-712 "UserAction" transaction: the wallet's nonce from
- * PopDEX's RPC, the typed data from redart (only for a call it prepared for this wallet),
- * the wallet's signature, the 0x7f transaction from redart, then PopDEX's RPC. The wallet
+ * PopDEX's RPC, the typed data from makrtakr (only for a call it prepared for this wallet),
+ * the wallet's signature, the 0x7f transaction from makrtakr, then PopDEX's RPC. The wallet
  * signs on whatever network it is on; it is never asked to add or switch one.
  */
 export async function sendSetupCall(eth: Eip1193, rpcUrl: string, wallet: string, call: Call, onPhase: (p: string) => void): Promise<void> {
@@ -93,7 +93,7 @@ export async function sendSetupCall(eth: Eip1193, rpcUrl: string, wallet: string
   throw new Error('PopDEX has not confirmed it yet. Check again in a minute.');
 }
 
-/** Asks redart to read the venue until `done` holds (a venue's API can lag a moment).
+/** Asks makrtakr to read the venue until `done` holds (a venue's API can lag a moment).
 export async function confirmUntil(done: (m: Me) => boolean, path = '/confirm'): Promise<{ me: Me; ok: boolean }> {
   let me = await api<Me>(path, {});
   for (let i = 0; i < 9 && !done(me); i += 1) {

@@ -2,7 +2,7 @@
 resolver = "2"
 # API). The earlier strategy core, engine, store, API server and X crate were removed (see
 # README.md).
-members = ["crates/popdex", "crates/redart"]
+members = ["crates/popdex", "crates/bot"]
 
 [workspace.package]
 version = "0.1.0"
@@ -34,7 +34,7 @@ hex = "0.4"
 toml = "1.2"
 axum = "0.8"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-redart-popdex = { path = "crates/popdex" }
+bot-popdex = { path = "crates/popdex" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

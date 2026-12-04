@@ -1,5 +1,5 @@
 {
-  "name": "redart",
+  "name": "bot",
   "private": true,
   "packageManager": "pnpm@10.23.0",
   "scripts": {

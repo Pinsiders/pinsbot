@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use redart_popdex::calls::MarketRef;
-use redart_popdex::rest::{FuturesTier, SymbolConfig};
+use bot_popdex::calls::MarketRef;
+use bot_popdex::rest::{FuturesTier, SymbolConfig};
 
 use crate::venues::{self, Specs};
 
@@ -21,7 +21,7 @@ use crate::venues::{self, Specs};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Market(Arc<str>);
 
-/// Exchange names that differ from redart's canonical ticker for the same market.
+/// Exchange names that differ from makrtakr's canonical ticker for the same market.
 const RENAMES: [(&str, &str); 1] = [("TECH100", "US100")];
 
 impl Market {
@@ -191,7 +191,7 @@ impl Specs for Markets {
 pub(crate) mod tests {
     use super::*;
 
-    /// PopDEX's answers, trimmed to the fields redart reads (testnet, 2026-11-28).
+    /// PopDEX's answers, trimmed to the fields makrtakr reads (testnet, 2026-11-28).
     pub(crate) const SYMBOLS: &str = r#"[
         {"symbolId": "20000", "symbol": "BTCUSDT", "baseToken": "BTC", "status": "Trading", "tickSize": "1", "lotSize": "0.0001", "minQty": "0.0001", "minNotional": "10", "defaultLeverage": "20", "fundingInterval": "1", "assetClass": "Crypto"},
         {"symbolId": "20001", "symbol": "ETHUSDT", "baseToken": "ETH", "status": "Trading", "tickSize": "0.1", "lotSize": "0.001", "minQty": "0.001", "minNotional": "10", "defaultLeverage": "20", "fundingInterval": "1", "assetClass": "Crypto"},
@@ -225,7 +225,7 @@ pub(crate) mod tests {
         assert_eq!((btc.symbol.as_str(), btc.symbol_id, btc.max_leverage), ("BTCUSDT", 20000, 100), "the first tier's leverage is the maximum");
         assert_eq!(btc.market_ref(), MarketRef { symbol_id: 20000, price_decimals: 0, qty_decimals: 4 });
         let us100 = m.get(&Market::new("US100")).unwrap();
-        assert_eq!((us100.symbol.as_str(), us100.max_leverage), ("TECH100USDT", 20), "PopDEX's TECH100 is redart's US100");
+        assert_eq!((us100.symbol.as_str(), us100.max_leverage), ("TECH100USDT", 20), "PopDEX's TECH100 is makrtakr's US100");
         let pepe = m.get(&Market::new("KPEPE")).unwrap();
         assert_eq!((pepe.min_qty, pepe.max_leverage), (1000.0, 20), "no tiers listed: PopDEX's default leverage");
         assert_eq!(m.get(&Market::new("TSLA")).unwrap().lot, 0.01);

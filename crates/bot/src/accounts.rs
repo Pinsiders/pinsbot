@@ -9,9 +9,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use alloy_primitives::Address;
-use redart_popdex::Network;
-use redart_popdex::calls::BuilderFee;
-use redart_popdex::rest::SharedBudget;
+use bot_popdex::Network;
+use bot_popdex::calls::BuilderFee;
+use bot_popdex::rest::SharedBudget;
 
 use crate::command::Exchange;
 use crate::config::ExecMode;
@@ -122,7 +122,7 @@ impl Accounts {
             .users
             .by_x(x_user_id)
             .and_then(|u| u.blocked_on(e, now_ms, &self.terms))
-            .unwrap_or("redart is still getting your account ready; try again in a moment");
+            .unwrap_or("makrtakr is still getting your account ready; try again in a moment");
         Err(match (named, e, other_ready) {
             _ => why.to_string(),
         })

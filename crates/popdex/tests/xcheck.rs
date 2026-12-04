@@ -5,10 +5,10 @@ use std::str::FromStr;
 
 use alloy_primitives::{Address, Bytes, hex};
 use alloy_signer_local::PrivateKeySigner;
-use redart_popdex::Network;
-use redart_popdex::calls::{self, MarketRef, NewQuote, client_order_id};
-use redart_popdex::eip712::{self, UserAction};
-use redart_popdex::signer::{AgentSigner, GasParams};
+use bot_popdex::Network;
+use bot_popdex::calls::{self, MarketRef, NewQuote, client_order_id};
+use bot_popdex::eip712::{self, UserAction};
+use bot_popdex::signer::{AgentSigner, GasParams};
 use serde_json::Value;
 
 fn vectors() -> Value {

@@ -1,4 +1,4 @@
-//! PopDEX execution, live: market orders signed by the user's own trading agent, with redart's
+//! PopDEX execution, live: market orders signed by the user's own trading agent, with makrtakr's
 //! Builder fee on each. Paper trading is `paper.rs`.
 
 use std::collections::HashMap;
@@ -8,13 +8,13 @@ use std::time::Duration;
 use alloy_primitives::Address;
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
-use redart_popdex::calls::{self, BuilderFee, Call};
-use redart_popdex::feeds::{AccountEvent, PositionUpdate, spawn_account_feed};
-use redart_popdex::rest::{RestClient, SharedBudget};
-use redart_popdex::rpc::{RpcClient, SendGate};
-use redart_popdex::signer::{AgentSigner, GasParams, NonceClock};
-use redart_popdex::ws::now_ms;
-use redart_popdex::{Error as PdError, Network};
+use bot_popdex::calls::{self, BuilderFee, Call};
+use bot_popdex::feeds::{AccountEvent, PositionUpdate, spawn_account_feed};
+use bot_popdex::rest::{RestClient, SharedBudget};
+use bot_popdex::rpc::{RpcClient, SendGate};
+use bot_popdex::signer::{AgentSigner, GasParams, NonceClock};
+use bot_popdex::ws::now_ms;
+use bot_popdex::{Error as PdError, Network};
 use serde_json::Value;
 
 use super::{Fill, Spec, Specs, Venue, check_notional, size};
@@ -169,7 +169,7 @@ impl PopdexLive {
     }
 
     fn client_id(&self) -> Result<alloy_primitives::B256, String> {
-        calls::client_order_id(&format!("redart-{}", now_ms())).map_err(|e| e.to_string())
+        calls::client_order_id(&format!("bot-{}", now_ms())).map_err(|e| e.to_string())
     }
 }
 

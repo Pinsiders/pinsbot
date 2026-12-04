@@ -1,7 +1,7 @@
 'use client';
 
 // Why replying wins: the usual way takes five steps across apps while the moment passes;
-// with redart the reply under the post is the trade. The bars fill when the section comes
+// with makrtakr the reply under the post is the trade. The bars fill when the section comes
 // into view: slowly for the usual way, at once for the reply.
 
 import type { CSSProperties } from 'react';
@@ -15,7 +15,7 @@ export function Speed({ bot, home }: { bot: string; home: string }) {
   return (
     <section id="why" className="scroll-mt-24">
       <SectionTitle eyebrow="Why reply" title="The hype moves in seconds.">
-        When a big account posts, the price reacts before most people have opened an app. With redart there is nothing to open: the reply under the post is the trade.
+        When a big account posts, the price reacts before most people have opened an app. With makrtakr there is nothing to open: the reply under the post is the trade.
       </SectionTitle>
       <div ref={ref} data-in={seen || undefined} className="rh-speed grid gap-4 md:grid-cols-2">
         <article className="flex flex-col rounded-3xl border border-line bg-surface p-6">
@@ -39,7 +39,7 @@ export function Speed({ bot, home }: { bot: string; home: string }) {
 
         <article className="relative flex flex-col overflow-hidden rounded-3xl border border-brand/50 bg-gradient-to-b from-brand/[0.12] to-surface p-6 shadow-glow">
           <div className="mb-5 flex items-center justify-between gap-3">
-            <h3 className="text-[17px] font-bold text-white">With redart</h3>
+            <h3 className="text-[17px] font-bold text-white">With makrtakr</h3>
             <Pill tone="brand">1 reply</Pill>
           </div>
           <div className="mb-6 rounded-2xl border border-line bg-ink/70 p-4">

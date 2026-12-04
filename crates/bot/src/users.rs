@@ -69,7 +69,7 @@ impl Terms {
     /// A new agent handed out for approval (a first one, or a renewal). The current one keeps
     #[serde(default)]
     pub next: Option<Agent>,
-    /// The Builder fee the wallet approved for redart, in tenths of a basis point.
+    /// The Builder fee the wallet approved for makrtakr, in tenths of a basis point.
     pub fee_cap: Option<u64>,
 }
 
@@ -110,15 +110,15 @@ impl User {
                 if let Some(why) = agent_blocked(
                     &self.agent,
                     now_ms,
-                    "your PopDEX access has expired; renew it on the redart site",
-                    "PopDEX access is not approved; approve it on the redart site",
+                    "your PopDEX access has expired; renew it on the makrtakr site",
+                    "PopDEX access is not approved; approve it on the makrtakr site",
                 ) {
                     return Some(why);
                 }
                 if let Some(rate) = t.popdex_fee {
                     let cap = self.builder_cap.as_deref().and_then(|c| c.parse::<f64>().ok()).unwrap_or(0.0);
                     if cap + 1e-12 < rate {
-                        return Some("the redart fee on PopDEX is not authorized; authorize it on the redart site");
+                        return Some("the makrtakr fee on PopDEX is not authorized; authorize it on the makrtakr site");
                     }
                 }
                 None
@@ -264,7 +264,7 @@ mod tests {
 
     fn temp(name: &str) -> (PathBuf, PathBuf) {
         let d = std::env::temp_dir();
-        let p = (d.join(format!("redart-users-{name}-{}.json", std::process::id())), d.join(format!("redart-audit-{name}-{}.log", std::process::id())));
+        let p = (d.join(format!("bot-users-{name}-{}.json", std::process::id())), d.join(format!("bot-audit-{name}-{}.log", std::process::id())));
         let _ = std::fs::remove_file(&p.0);
         let _ = std::fs::remove_file(&p.1);
         p

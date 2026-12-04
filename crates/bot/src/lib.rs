@@ -1,4 +1,4 @@
-//! redart: mention -> read -> parse -> resolve -> execute -> reply, for each user on their own
+//! makrtakr (`bot`): mention -> read -> parse -> resolve -> execute -> reply, for each user on their own
 //!
 //! - X: the official X API v2 only (`xapi`, `oauth1`). By default trades arrive over X's
 //!   Filtered Stream (`filtered`), whose rules let through only trade-like posts from allowed
@@ -9,7 +9,7 @@
 //! - Users: each links an X account ("Connect X", `xlogin`) and a wallet on the site (`web`,
 //!   `onboarding`, `siwe`) and, per venue, approves a trading agent for their own account
 //!   user store (`users`).
-//! - Execution: each user's own account, through their agent, with redart's Builder fee
+//! - Execution: each user's own account, through their agent, with makrtakr's Builder fee
 //!
 //! Everything else the earlier codebase did (volume sessions, the strategy engine, the web
 //! app, the store, cards, linking, stats) was removed for this MVP; see README.md.

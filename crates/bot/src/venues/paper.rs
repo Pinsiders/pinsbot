@@ -38,7 +38,7 @@ impl Paper {
     }
 
     fn touch(&self, spec: &Spec, side: i8) -> Result<f64, String> {
-        Ok(self.prices.quote(&spec.quote_key, redart_popdex::ws::now_ms())?.touch(side))
+        Ok(self.prices.quote(&spec.quote_key, bot_popdex::ws::now_ms())?.touch(side))
     }
 }
 
@@ -117,7 +117,7 @@ impl Venue for Paper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use redart_popdex::ws::now_ms;
+    use bot_popdex::ws::now_ms;
 
     fn markets() -> Arc<dyn Specs> {
         // PopDEX's own $10 minimum

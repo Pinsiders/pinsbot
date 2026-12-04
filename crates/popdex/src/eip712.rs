@@ -1,5 +1,5 @@
 //! EIP-712 "UserAction" transactions (type 0x7f), used when the user's own wallet signs a
-//! setup call such as approving or revoking redart's agents. The wallet shows readable
+//! setup call such as approving or revoking makrtakr's agents. The wallet shows readable
 //! fields and does not need the PopDEX network added.
 //!
 //! Encoding: 0x7f || rlp([chainId, signatureChainId, nonce, gasLimit, to, input, yParity, r, s]),

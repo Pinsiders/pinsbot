@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use alloy_primitives::Address;
-use redart_popdex::Network;
-use redart_popdex::fixed::dec_to_u256;
+use bot_popdex::Network;
+use bot_popdex::fixed::dec_to_u256;
 
 use crate::oauth1::Credentials;
 use crate::onboarding::{Fee, Linkers};
@@ -32,7 +32,7 @@ impl std::fmt::Debug for Secret {
 pub const MAX_BUILDER_FEE: f64 = 0.001;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-    /// redart's Builder fee on every fill; None when no fee is charged.
+    /// makrtakr's Builder fee on every fill; None when no fee is charged.
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +101,7 @@ pub struct Config {
     pub exec_mode: ExecMode,
     /// Seals the agent keys this server holds (64 hex characters).
     pub master_key: Secret,
-    /// redart's Builder fee on every fill; None when no fee is charged.
+    /// makrtakr's Builder fee on every fill; None when no fee is charged.
     pub fee: Option<Fee>,
     /// The site's own address, as users open it (`BOT_PUBLIC_URL`, the Next.js app in
     /// `apps/web`): the wallet sign-in names it, and requests must come from it.
@@ -264,15 +264,15 @@ impl Config {
             session_secret,
             trust_proxy: switch("BOT_TRUST_PROXY", false)?,
             agent_days: parse("BOT_AGENT_EXPIRY_DAYS", get("BOT_AGENT_EXPIRY_DAYS"), 30)?,
-            users_file: PathBuf::from(get("BOT_USERS_FILE").unwrap_or_else(|| "redart-users.json".into())),
-            audit_file: PathBuf::from(get("BOT_AUDIT_FILE").unwrap_or_else(|| "redart-audit.log".into())),
+            users_file: PathBuf::from(get("BOT_USERS_FILE").unwrap_or_else(|| "bot-users.json".into())),
+            audit_file: PathBuf::from(get("BOT_AUDIT_FILE").unwrap_or_else(|| "bot-audit.log".into())),
             paper_balance_usd: parse("BOT_PAPER_BALANCE", get("BOT_PAPER_BALANCE"), 1_000.0)?,
             min_trade_usd: parse("BOT_MIN_TRADE_USD", get("BOT_MIN_TRADE_USD"), 15.0)?,
             max_trade_usd: parse("BOT_MAX_TRADE_USD", get("BOT_MAX_TRADE_USD"), 100.0)?,
             max_leverage: parse("BOT_MAX_LEVERAGE", get("BOT_MAX_LEVERAGE"), 20)?,
             model_url: get("BOT_MODEL_URL"),
             model_min_confidence: parse("BOT_MODEL_MIN_CONFIDENCE", get("BOT_MODEL_MIN_CONFIDENCE"), 0.85)?,
-            state_file: PathBuf::from(get("BOT_STATE_FILE").unwrap_or_else(|| "redart-state.log".into())),
+            state_file: PathBuf::from(get("BOT_STATE_FILE").unwrap_or_else(|| "bot-state.log".into())),
         };
         if cfg.poll < Duration::from_millis(MIN_POLL_MS) {
             return Err(format!("BOT_POLL_MS must be at least {MIN_POLL_MS} (X allows 300 mentions reads per 15 minutes per user)"));

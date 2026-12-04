@@ -33,8 +33,8 @@ use crate::push::{self, Feed, Link, Stop};
 use crate::xapi::{Includes, Post, XApi, XError};
 
 /// The tag on this bot's rules. Any rule whose tag starts with `TAG_PREFIX` is this bot's.
-pub const TAG_PREFIX: &str = "redart";
-pub const TAG: &str = "redart trades";
+pub const TAG_PREFIX: &str = "bot";
+pub const TAG: &str = "bot trades";
 /// The longest rule, so it also works as a recent search query on self-serve.
 pub const MAX_RULE: usize = 512;
 
@@ -267,7 +267,7 @@ mod tests {
         let ours = RuleBook::new("PinBot", Match::ActionAndMarket);
         ours.set(vec![], ["r1".to_string()].into());
         let line = r#"{"data":{"id":"1900000000000000001","text":"@PinBot long btc 20$","author_id":"111","edit_history_tweet_ids":["1900000000000000001"]},
-            "includes":{"users":[{"id":"111","username":"ana"}]},"matching_rules":[{"id":"r1","tag":"redart trades"}]}"#;
+            "includes":{"users":[{"id":"111","username":"ana"}]},"matching_rules":[{"id":"r1","tag":"bot trades"}]}"#;
         let m = mention_in(line, &ours).unwrap();
         assert_eq!((m.author_id.as_str(), m.author_handle.as_str(), m.full_text), ("111", "ana", true));
         assert!(mention_in(&line.replace(r#""id":"r1""#, r#""id":"other""#), &ours).is_none(), "another rule's match");

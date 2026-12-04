@@ -29,13 +29,13 @@ function Item({ q, children }: { q: string; children: ReactNode }) {
               no subscription, no referral.
             </p>
           ) : (
-            <p>redart charges no fee on this server.</p>
+            <p>makrtakr charges no fee on this server.</p>
           )}
         </Item>
-        <Item q="Can redart take my funds?">
+        <Item q="Can makrtakr take my funds?">
           <p>
             No. Your wallet approves an access key that can only place and cancel orders and set leverage on your own account. Withdrawals and transfers need your
-            wallet&apos;s own signature, which redart never has.
+            wallet&apos;s own signature, which makrtakr never has.
           </p>
           <p>The access expires on its own, and you can remove it here at any time.</p>
         </Item>

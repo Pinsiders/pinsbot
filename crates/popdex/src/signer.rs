@@ -1,6 +1,6 @@
 //! Agent-key signing with a hard allowlist.
 //!
-//! PopDEX agents can call Order, UserConfig, Vault and Earn. redart's signer is
+//! PopDEX agents can call Order, UserConfig, Vault and Earn. makrtakr's signer is
 //! stricter: it signs only Order and UserConfig calls, only the functions the engine
 //! uses, and only when the call's `account` argument is the user this key belongs to.
 //! Anything else is refused before a signature exists.

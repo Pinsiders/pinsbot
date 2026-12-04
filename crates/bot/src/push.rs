@@ -55,7 +55,7 @@ enum Drop {
 }
 
 fn now_ms() -> i64 {
-    redart_popdex::ws::now_ms()
+    bot_popdex::ws::now_ms()
 }
 
 async fn read(
@@ -100,7 +100,7 @@ async fn read(
 /// Holds `feed` open and forwards what `parse` reads from each line until a stop condition,
 /// reconnecting in between. `on_link` is told when the stream connects and drops.
 pub async fn hold(feed: Feed<'_>, parse: impl Fn(&str) -> Option<MentionRef>, tx: mpsc::Sender<MentionRef>, on_link: impl Fn(Link)) -> Stop {
-    let http = match reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).user_agent("redart").build() {
+    let http = match reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).user_agent("bot").build() {
         Ok(h) => h,
         Err(e) => return Stop::Refused(e.to_string()),
     };

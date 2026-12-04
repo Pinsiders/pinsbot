@@ -53,7 +53,7 @@ mod tests {
 
     #[test]
     fn a_claim_survives_a_restart() {
-        let dir = std::env::temp_dir().join(format!("redart-claims-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bot-claims-{}", std::process::id()));
         let _ = std::fs::remove_file(&dir);
         let mut log = ClaimLog::open(&dir).unwrap();
         assert!(log.claim("190").unwrap());

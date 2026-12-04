@@ -10,7 +10,7 @@
 //!   scopes, the token revoked right after reading the account's id and handle. No post and
 //!   no bot are involved.
 //! - **The agent:** a fresh key per approval, sealed at once (`crypto.rs`). It is approved as
-//!   `REDART` on the user's own account only (`isGlobal = false`), using one of the
+//!   `MAKRTAKR` on the user's own account only (`isGlobal = false`), using one of the
 //!   account's 10 agent slots, and rotated with `replaceAgent`, never re-approved. PopDEX
 //!   agents can trade and cancel but cannot withdraw or transfer.
 //! - **The fee:** `authorizeBuilder(ours, spot 0, futures = our rate)`, exactly our rate and
@@ -21,10 +21,10 @@ use std::sync::{Arc, Mutex};
 
 use alloy_primitives::{Address, Bytes, Signature, U256};
 use alloy_signer_local::PrivateKeySigner;
-use redart_popdex::Network;
-use redart_popdex::calls::{self, Call};
-use redart_popdex::eip712::{self, UserAction};
-use redart_popdex::rest::RestClient;
+use bot_popdex::Network;
+use bot_popdex::calls::{self, Call};
+use bot_popdex::eip712::{self, UserAction};
+use bot_popdex::rest::RestClient;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use zeroize::Zeroize;
@@ -34,8 +34,8 @@ use crate::crypto::{MasterKey, agent_aad, random_bytes};
 use crate::siwe;
 use crate::users::{Agent, AgentStatus, Terms, User, Users, XLink};
 
-/// The one agent name redart uses on every account.
-pub const AGENT_NAME: &str = "REDART";
+/// The one agent name makrtakr uses on every account.
+pub const AGENT_NAME: &str = "MAKRTAKR";
 pub const ROLE: &str = "trading";
 /// PopDEX accepts an initial nonce up to an hour old; a pending agent is replaced before that.
 const PENDING_AGENT_TTL_MS: i64 = 50 * 60_000;
@@ -61,7 +61,7 @@ impl Linkers {
     }
 }
 
-/// redart's Builder fee.
+/// makrtakr's Builder fee.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fee {
     pub builder: Address,
@@ -238,7 +238,7 @@ impl Onboarding {
     pub fn link_x(&self, wallet: &str, x_user_id: &str, handle: &str, now_ms: i64) -> Res<Value> {
         if !self.linkers.allows(x_user_id) {
             self.users.audit(now_ms, wallet, "x.refused", json!({"x_user_id": x_user_id, "handle": handle}));
-            return Err(Fail { status: 403, msg: "this X account is not on the list of accounts that may use redart yet".into() });
+            return Err(Fail { status: 403, msg: "this X account is not on the list of accounts that may use makrtakr yet".into() });
         }
         let link = XLink { user_id: x_user_id.to_string(), handle: handle.to_string(), at_ms: now_ms };
         self.users
@@ -328,7 +328,7 @@ impl Onboarding {
         let (agent, sealed) = fresh_sealed_key(&self.master, wallet, ROLE)?;
         let new = addr(&agent)?;
         let call = match &ours_on_popdex {
-            // PopDEX names are unique per account: an old REDART agent is rotated, never approved twice
+            // PopDEX names are unique per account: an old MAKRTAKR agent is rotated, never approved twice
             Some(old) => calls::replace_agent(addr(old)?, new, expires as u64, now_ms as u64),
             None => calls::approve_agent(new, owner, AGENT_NAME, expires as u64, now_ms as u64).map_err(|e| Fail::internal(e.to_string()))?,
         };
@@ -429,7 +429,7 @@ impl Onboarding {
         Ok(self.status(wallet, now_ms))
     }
 
-    /// The calls that end redart's access for this wallet: revoke the agent and the fee.
+    /// The calls that end makrtakr's access for this wallet: revoke the agent and the fee.
     /// A pending agent PopDEX never saw is dropped here at once.
     pub async fn prepare_leave(&self, wallet: &str, now_ms: i64) -> Res<Value> {
         let listed = self.rest.agents(addr(wallet)?).await.map_err(|e| Fail::upstream(format!("PopDEX: {e}")))?;

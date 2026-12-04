@@ -1,4 +1,4 @@
-//! PopDEX client for redart.
+//! PopDEX client for makrtakr.
 //!
 //! - Reads: REST under the shared per-IP weight budget, JSON-RPC (`eth_call`, receipts).
 //! - Feeds: WebSocket market data (book with books5 cross-check resync, trades, ticker)

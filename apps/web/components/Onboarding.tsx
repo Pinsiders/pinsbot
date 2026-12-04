@@ -5,7 +5,7 @@ import { type CSSProperties, type ReactNode, useCallback, useEffect, useRef, use
 
 import { Commands } from './Commands';
 import { Faq } from './Faq';
-import RedartHero from './hero/RedartHero';
+import MakrTakrHero from './hero/MakrTakrHero';
 import { Speed } from './Speed';
 import { Template } from './Template';
 import { Avatar, Button, Check, Code, Eyebrow, LinkButton, Pill, SectionTitle } from './ui';
@@ -40,7 +40,7 @@ type Notice = { text: string; kind: 'info' | 'error' | 'good' } | null;
 const X_OUTCOMES: Record<string, Notice> = {
   linked: { text: 'Your X account is connected.', kind: 'good' },
   denied: { text: 'X connection cancelled. Nothing was shared.', kind: 'info' },
-  not_allowed: { text: 'This X account is not on the list of accounts that may use redart yet.', kind: 'error' },
+  not_allowed: { text: 'This X account is not on the list of accounts that may use makrtakr yet.', kind: 'error' },
   failed: { text: 'The X connection did not go through. Try again.', kind: 'error' },
 };
 
@@ -222,7 +222,7 @@ export function Onboarding() {
   const pd = me?.popdex;
   const pdAgentOk = pd?.agent?.status === 'active';
   const pdFeeOk = Boolean(pd && (!pd.fee || pd.fee.authorized));
-  const bot = cfg?.bot ?? 'redartbot';
+  const bot = cfg?.bot ?? 'makrtakrbot';
   const min = cfg?.min_trade_usd ?? 15;
   // before the config arrives, the usual 0.1%, so the hero's text (and the demo under it) never reflows
   const say = (label: string) => (p: string) => setNotice({ text: `${label}: ${p}...`, kind: 'info' });
@@ -286,11 +286,11 @@ export function Onboarding() {
 
   const pdLeave = () =>
     run('pd-leave', async () => {
-      if (!window.confirm("Remove redart's PopDEX trading access and fee authorization?")) return;
+      if (!window.confirm("Remove makrtakr's PopDEX trading access and fee authorization?")) return;
       const { calls } = await api<{ calls: Step[] }>('/leave/prepare', {});
       for (const c of calls) await pdSetup(c, c.kind === 'revoke_agent' ? 'Removing PopDEX access' : 'Removing the PopDEX fee');
       setMe((await confirmUntil((m) => m.popdex.agent?.status !== 'active')).me);
-      setNotice({ text: "redart's PopDEX access is removed.", kind: 'info' });
+      setNotice({ text: "makrtakr's PopDEX access is removed.", kind: 'info' });
     });
 
   const stepState = (done: boolean, open: boolean): StepState => (done ? 'done' : open ? 'current' : 'locked');
@@ -320,7 +320,7 @@ export function Onboarding() {
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-3 px-5">
           <a href="#top" className="flex items-center gap-2.5">
             <Avatar size={32} />
-            <span className="text-[17px] font-extrabold tracking-tight text-white">redart</span>
+            <span className="text-[17px] font-extrabold tracking-tight text-white">makrtakr</span>
           </a>
           <nav className="hidden items-center gap-6 text-[14px] font-semibold text-muted md:flex" aria-label="Sections">
             <a href="#template" className="hover:text-fg">
@@ -373,7 +373,7 @@ export function Onboarding() {
             <span className="whitespace-nowrap font-mono text-[0.9em] text-bone">
               <span className="text-[#1d9bf0]">@{bot}</span> long btc 50$ 10x
             </span>
-            . redart places it on your own {home} account. No app, no site, no seconds lost.
+            . makrtakr places it on your own {home} account. No app, no site, no seconds lost.
           </p>
           <div className="rh-rise mt-9 flex flex-wrap justify-center gap-3" style={{ '--d': 3 } as CSSProperties}>
             {heroCta}
@@ -393,7 +393,7 @@ export function Onboarding() {
             </li>
           </ul>
           <div className="rh-fade mx-auto mt-12 max-w-[960px] text-left" style={{ '--d': 5, '--rh-ground': 'transparent' } as CSSProperties}>
-            <RedartHero bot={bot} />
+            <MakrTakrHero bot={bot} />
           </div>
         </section>
 
@@ -413,9 +413,9 @@ export function Onboarding() {
           <SectionTitle eyebrow="How it works" title="Set up once. Trade from your timeline." />
           <ol className="grid gap-4 sm:grid-cols-3">
             {[
-              { t: 'Connect', d: 'Sign in with your wallet and connect X on its own page. redart only learns which account is yours.' },
+              { t: 'Connect', d: 'Sign in with your wallet and connect X on its own page. makrtakr only learns which account is yours.' },
               { t: 'Approve', d: `Two signatures per exchange: a trading key for your account only, and the ${feeRate ? percent(feeRate) : ''} fee. Nothing can be withdrawn.` },
-              { t: 'Post', d: `Write @${bot} long btc ${min * 2}$ 10x. redart places it on your account and replies with the fill.` },
+              { t: 'Post', d: `Write @${bot} long btc ${min * 2}$ 10x. makrtakr places it on your account and replies with the fill.` },
             ].map((s, i) => (
               <li key={s.t} className="rounded-2xl border border-line bg-surface p-5">
                 <span className="mb-4 grid size-9 place-items-center rounded-full bg-brand/15 font-extrabold text-brand-bright">{i + 1}</span>
@@ -477,7 +477,7 @@ export function Onboarding() {
                 )
               }
             >
-              <p className="text-muted">X shows its own page to confirm the account. redart reads only its name; it cannot post, follow or read your messages, and keeps no access afterwards.</p>
+              <p className="text-muted">X shows its own page to confirm the account. makrtakr reads only its name; it cannot post, follow or read your messages, and keeps no access afterwards.</p>
               <Button
                 variant="light"
                 loading={active === 'xconnect'}
@@ -495,7 +495,7 @@ export function Onboarding() {
 
             <SetupStep
               n={3}
-              title="Give redart trading access"
+              title="Give makrtakr trading access"
               state={stepState(ready, linked)}
               action={
                 ready && (
@@ -548,7 +548,7 @@ export function Onboarding() {
                     </Button>
                   </Task>
                   {cfg?.fee && (
-                    <Task done={pdAgentOk && pdFeeOk} title="Authorize the redart fee">
+                    <Task done={pdAgentOk && pdFeeOk} title="Authorize the makrtakr fee">
                       {pdAgentOk ? (
                         <>
                           <p className="text-[13px] text-muted">
@@ -605,7 +605,7 @@ export function Onboarding() {
           <div className="flex items-center gap-3">
             <Avatar size={36} />
             <div>
-              <p className="text-[12px] font-semibold uppercase tracking-brand text-fg">redart</p>
+              <p className="text-[12px] font-semibold uppercase tracking-brand text-fg">makrtakr</p>
               <p className="text-[13px] text-muted">Traders bot. Official X API only; access keys stored encrypted, for your own accounts only.</p>
             </div>
           </div>

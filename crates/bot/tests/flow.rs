@@ -18,31 +18,31 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use redart::activity;
-use redart::command::Exchange;
-use redart::config::{ExecMode, ReplyMode};
-use redart::crypto::{MasterKey, agent_aad};
-use redart::filtered::{self, RuleBook};
-use redart::markets::{Market, MarketInfo, Markets};
-use redart::mentions::{MentionRef, SNOWFLAKE_EPOCH_MS, format_time, parse_time, snowflake_secs};
-use redart::oauth1::{self, Credentials};
-use redart::onboarding::{Fee, Linkers, Onboarding};
-use redart::pipeline::{App, Health};
-use redart::prices::PriceBook;
-use redart::push::{Link, Stop};
-use redart::reply::Replier;
-use redart::resolve::{ModelClient, Resolver};
-use redart::state::ClaimLog;
-use redart::users::{Agent, AgentStatus, Users, XLink};
-use redart::venues::paper::Paper;
-use redart::venues::{Fill, Spec, Venue};
-use redart::web::{self, Site};
-use redart::xapi::{Since, XApi};
-use redart_popdex::Network;
-use redart_popdex::calls::BuilderFee;
-use redart_popdex::eip712::{self, UserAction};
-use redart_popdex::fixed::dec_to_u256;
-use redart_popdex::rest::{RestClient, shared_budget};
+use bot::activity;
+use bot::command::Exchange;
+use bot::config::{ExecMode, ReplyMode};
+use bot::crypto::{MasterKey, agent_aad};
+use bot::filtered::{self, RuleBook};
+use bot::markets::{Market, MarketInfo, Markets};
+use bot::mentions::{MentionRef, SNOWFLAKE_EPOCH_MS, format_time, parse_time, snowflake_secs};
+use bot::oauth1::{self, Credentials};
+use bot::onboarding::{Fee, Linkers, Onboarding};
+use bot::pipeline::{App, Health};
+use bot::prices::PriceBook;
+use bot::push::{Link, Stop};
+use bot::reply::Replier;
+use bot::resolve::{ModelClient, Resolver};
+use bot::state::ClaimLog;
+use bot::users::{Agent, AgentStatus, Users, XLink};
+use bot::venues::paper::Paper;
+use bot::venues::{Fill, Spec, Venue};
+use bot::web::{self, Site};
+use bot::xapi::{Since, XApi};
+use bot_popdex::Network;
+use bot_popdex::calls::BuilderFee;
+use bot_popdex::eip712::{self, UserAction};
+use bot_popdex::fixed::dec_to_u256;
+use bot_popdex::rest::{RestClient, shared_budget};
 use serde_json::{Value, json};
 
 const BOT: &str = "7";
@@ -87,7 +87,7 @@ fn popdex_markets() -> Markets {
     Arc::new(m)
 }
 
-    let now = redart_popdex::ws::now_ms();
+    let now = bot_popdex::ws::now_ms();
     prices.set("BTC", 60_000.0, 60_010.0, now);
     prices.set("ETH", 3_000.0, 3_001.0, now);
     prices
@@ -103,7 +103,7 @@ fn creds() -> Credentials {
 }
 
 fn now_secs() -> i64 {
-    redart_popdex::ws::now_ms() / 1000
+    bot_popdex::ws::now_ms() / 1000
 }
 
 #[derive(Default)]
@@ -238,7 +238,7 @@ async fn oauth_token(State(s): State<S>, headers: HeaderMap, body: String) -> Re
     let ok = f.get("grant_type").map(String::as_str) == Some("authorization_code")
         && f.get("code").map(String::as_str) == Some("good-code")
         && f.get("redirect_uri") == Some(&redirect)
-        && f.get("code_verifier").is_some_and(|v| redart::xlogin::challenge(v) == challenge);
+        && f.get("code_verifier").is_some_and(|v| bot::xlogin::challenge(v) == challenge);
     if !ok {
         return (
             StatusCode::BAD_REQUEST,
@@ -522,7 +522,7 @@ async fn rig(balance: f64, claims: &Path) -> (Arc<App>, S) {
 
 fn prices() -> PriceBook {
     let prices = PriceBook::default();
-    let now = redart_popdex::ws::now_ms();
+    let now = bot_popdex::ws::now_ms();
     prices.set("BTCUSDT", 60_000.0, 60_010.0, now);
     prices.set("ETHUSDT", 3_000.0, 3_001.0, now);
     prices
@@ -554,7 +554,7 @@ async fn serve() -> (String, S) {
 
 /// An active agent with a real key, sealed to `role`.
 fn active_agent(master: &MasterKey, wallet: &str, role: &str) -> Agent {
-    let now = redart_popdex::ws::now_ms();
+    let now = bot_popdex::ws::now_ms();
     let key = PrivateKeySigner::random();
     let address = format!("{:#x}", key.address());
     let sealed = master.seal(key.to_bytes().as_slice(), &agent_aad(wallet, &address, role)).unwrap();
@@ -564,7 +564,7 @@ fn active_agent(master: &MasterKey, wallet: &str, role: &str) -> Agent {
 /// Writes a user who finished onboarding on both venues: X linked, an active agent with a
 /// real sealed key on each, and both fees authorized at our rate.
 fn make_ready(users: &Users, master: &MasterKey, x_user_id: &str, handle: &str) {
-    let now = redart_popdex::ws::now_ms();
+    let now = bot_popdex::ws::now_ms();
     let wallet = wallet_of(x_user_id);
     users
         .update(&wallet, now, |all, w| {
@@ -611,7 +611,7 @@ async fn rig_full(mode: ExecMode, venue: Option<Arc<dyn Venue>>, balance: f64, a
         fee: Some(BuilderFee { builder: f.builder, rate: f.rate_fixed }),
         budget: shared_budget(700),
     };
-    assert_eq!(accounts.sync(redart_popdex::ws::now_ms()), authors.len(), "every onboarded user is warm");
+    assert_eq!(accounts.sync(bot_popdex::ws::now_ms()), authors.len(), "every onboarded user is warm");
     if let Some(v) = venue {
         for a in authors {
             accounts.set_venue(a, &wallet_of(a), v.clone());
@@ -638,7 +638,7 @@ async fn rig_full(mode: ExecMode, venue: Option<Arc<dyn Venue>>, balance: f64, a
 
 /// A snowflake id for a post `age_secs` old (X ids carry their creation time).
 fn snowflake(seq: u64, age_secs: i64) -> String {
-    let created_ms = redart_popdex::ws::now_ms() - age_secs * 1000;
+    let created_ms = bot_popdex::ws::now_ms() - age_secs * 1000;
     (((created_ms - SNOWFLAKE_EPOCH_MS) as u64) << 22 | seq).to_string()
 }
 
@@ -667,7 +667,7 @@ fn replies(s: &S) -> Vec<(String, String)> {
 }
 
 fn temp(name: &str) -> std::path::PathBuf {
-    let p = std::env::temp_dir().join(format!("redart-flow-{name}-{}", std::process::id()));
+    let p = std::env::temp_dir().join(format!("bot-flow-{name}-{}", std::process::id()));
     let _ = std::fs::remove_file(&p);
     p
 }
@@ -1088,7 +1088,7 @@ async fn an_x_account_trades_one_wallet_and_only_if_allowed() {
     let claims = temp("link");
     let (app, _s) = rig_with(None, 1_000.0, &[], &claims).await;
     let ob = app.onboarding.clone();
-    let now = redart_popdex::ws::now_ms();
+    let now = bot_popdex::ws::now_ms();
     let (alice, bob) = (wallet_of("a11ce"), wallet_of("b0b"));
     assert_eq!(ob.link_x(&alice, "555", "carol", now).unwrap()["x"]["handle"], "carol");
     // the same X account connecting from another wallet moves there
@@ -1106,7 +1106,7 @@ async fn an_x_account_trades_one_wallet_and_only_if_allowed() {
     );
     assert_eq!(only.link_x(&alice, "555", "carol", now).unwrap_err().status, 403, "not on BOT_ALLOWED_AUTHORS");
     // a post that looks like the old link post is just chatter: never a trade, never answered
-    assert_eq!(app.dispatch(pushed(&snowflake(1, 1), "555", "@pinbot #redartlink ABCDEFGHJK")).await.unwrap(), None);
+    assert_eq!(app.dispatch(pushed(&snowflake(1, 1), "555", "@pinbot #makrtakrlink ABCDEFGHJK")).await.unwrap(), None);
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -1144,7 +1144,7 @@ impl Http {
     async fn post_with(&self, path: &str, body: Value, header: bool, origin: &str) -> (u16, Value, Option<String>) {
         let mut rb = self.http.post(format!("{}/api{path}", self.base)).header("origin", origin).json(&body);
         if header {
-            rb = rb.header("x-redart", "1");
+            rb = rb.header("x-bot", "1");
         }
         if let Some(c) = &self.cookie {
             rb = rb.header("cookie", c);
@@ -1179,7 +1179,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let site_url = format!("http://{}", listener.local_addr().unwrap());
     let base = s.lock().unwrap().base.clone();
-    let x_login = Arc::new(redart::xlogin::XLogin::new(&base, redart::xlogin::AUTHORIZE_URL, "cid", "csecret", &format!("{site_url}/api/x/callback")).unwrap());
+    let x_login = Arc::new(bot::xlogin::XLogin::new(&base, bot::xlogin::AUTHORIZE_URL, "cid", "csecret", &format!("{site_url}/api/x/callback")).unwrap());
     let site = Arc::new(Site::new(app.onboarding.clone(), x_login, &[9u8; 32], &site_url, json!({"bot": "pinbot"})));
     tokio::spawn(async move { axum::serve(listener, web::router(site).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
     let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
@@ -1191,7 +1191,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     let (_, n) = web.get(&format!("/auth/nonce?address={wallet}")).await;
     assert_eq!(n["address"].as_str().unwrap(), user.address().to_checksum(None), "the message gets the checksummed address");
     let message = format!(
-        "{} wants you to sign in with your Ethereum account:\n{}\n\nSign in to redart.\n\nURI: {site_url}\nVersion: 1\nChain ID: 1\nNonce: {}\nIssued At: {}",
+        "{} wants you to sign in with your Ethereum account:\n{}\n\nSign in to makrtakr.\n\nURI: {site_url}\nVersion: 1\nChain ID: 1\nNonce: {}\nIssued At: {}",
         n["domain"].as_str().unwrap(),
         n["address"].as_str().unwrap(),
         n["nonce"].as_str().unwrap(),
@@ -1199,7 +1199,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     );
     let signature = format!("0x{}", hex::encode(user.sign_message_sync(message.as_bytes()).unwrap().as_bytes()));
     let body = json!({"message": message, "signature": signature});
-    assert_eq!(web.post_with("/auth/sign-in", body.clone(), false, &site_url).await.0, 403, "writes need the x-redart header");
+    assert_eq!(web.post_with("/auth/sign-in", body.clone(), false, &site_url).await.0, 403, "writes need the x-bot header");
     assert_eq!(web.post_with("/auth/sign-in", body.clone(), true, "https://evil.example").await.0, 403, "and this site's origin");
     let (status, me, cookie) = web.post_with("/auth/sign-in", body.clone(), true, &site_url).await;
     assert_eq!((status, me["wallet"].as_str()), (200, Some(wallet.as_str())));
@@ -1221,7 +1221,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     let flow_cookie = flow_cookie.unwrap();
     assert!(flow_cookie.contains("HttpOnly") && flow_cookie.contains("SameSite=Lax"), "{flow_cookie}");
     let flow = flow_cookie.split(';').next().unwrap().to_string();
-    assert_eq!(flow, format!("redart_xflow={}", q["state"]));
+    assert_eq!(flow, format!("bot_xflow={}", q["state"]));
     s.lock().unwrap().oauth = Some((q["code_challenge"].clone(), q["redirect_uri"].clone()));
     let back = |extra: &str| format!("{site_url}/api/x/callback?state={}&code=good-code{extra}", q["state"]);
     assert_eq!(x_return(&http, &back(""), None).await, (303, "/?x=failed".into()), "a return without this browser's flow cookie links nothing");
@@ -1234,7 +1234,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     let trade = || pushed(&snowflake(9, 0), "555", "@pinbot long eth 30$ p");
     assert_eq!(
         app.dispatch(trade()).await.unwrap().unwrap(),
-        "Not executed: PopDEX access is not approved; approve it on the redart site.",
+        "Not executed: PopDEX access is not approved; approve it on the makrtakr site.",
         "linked, not set up yet: a try at a trade gets the reason"
     );
 
@@ -1257,7 +1257,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     assert!(st == 200 && enc["raw"].as_str().unwrap().starts_with("0x7f"), "{enc}");
     // the page sent it; PopDEX now lists the agent
     let agent = step["agent"].as_str().unwrap().to_string();
-    let listed = json!({"agent": agent, "expiresAt": (redart_popdex::ws::now_ms() + 30 * 86_400_000).to_string(), "name": "REDART", "isExpired": false, "agentType": "0"});
+    let listed = json!({"agent": agent, "expiresAt": (bot_popdex::ws::now_ms() + 30 * 86_400_000).to_string(), "name": "MAKRTAKR", "isExpired": false, "agentType": "0"});
     s.lock().unwrap().pd_agents.insert(wallet.clone(), vec![listed]);
     let (_, me) = web.post("/confirm", json!({})).await;
     assert_eq!((me["popdex"]["agent"]["status"].as_str(), me["ready"].as_bool()), (Some("active"), Some(false)), "the fee is not authorized yet");
@@ -1271,7 +1271,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     assert_eq!((me["popdex"]["fee"]["authorized"].as_bool(), me["popdex"]["ready"].as_bool(), me["ready"].as_bool()), (Some(true), Some(true), Some(true)));
 
     // 5. her venue is warm and her trade runs on her own account
-    assert_eq!(app.accounts.sync(redart_popdex::ws::now_ms()), 2, "Ana and Carol");
+    assert_eq!(app.accounts.sync(bot_popdex::ws::now_ms()), 2, "Ana and Carol");
     assert_eq!(app.dispatch(trade()).await.unwrap().unwrap(), "Long ETH $30.00 at 1x on PopDEX paper: bought 0.009 at ~3,001.");
     let unnamed = pushed(&snowflake(11, 0), "555", "@pinbot long eth 30$");
     assert_eq!(
@@ -1301,7 +1301,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
         (Some("revoked"), Some(false), Some(false))
     );
     assert!(app.accounts.users.get(&wallet).unwrap().agent.unwrap().sealed.is_none(), "the revoked key is gone from the store");
-    assert_eq!(app.accounts.sync(redart_popdex::ws::now_ms()), 1);
+    assert_eq!(app.accounts.sync(bot_popdex::ws::now_ms()), 1);
     let again = pushed(&snowflake(10, 0), "555", "@pinbot long eth 30$ p");
     assert!(app.dispatch(again).await.unwrap().unwrap().starts_with("Not executed: PopDEX access is not approved"));
     let _ = std::fs::remove_file(&claims);
@@ -1365,7 +1365,7 @@ async fn site_with_carol(app: &Arc<App>, s: &S) -> (Http, reqwest::Client, Priva
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let site_url = format!("http://{}", listener.local_addr().unwrap());
     let base = s.lock().unwrap().base.clone();
-    let x_login = Arc::new(redart::xlogin::XLogin::new(&base, redart::xlogin::AUTHORIZE_URL, "cid", "csecret", &format!("{site_url}/api/x/callback")).unwrap());
+    let x_login = Arc::new(bot::xlogin::XLogin::new(&base, bot::xlogin::AUTHORIZE_URL, "cid", "csecret", &format!("{site_url}/api/x/callback")).unwrap());
     let site = Arc::new(Site::new(app.onboarding.clone(), x_login, &[9u8; 32], &site_url, json!({"bot": "pinbot"})));
     tokio::spawn(async move { axum::serve(listener, web::router(site).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
     let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
@@ -1373,7 +1373,7 @@ async fn site_with_carol(app: &Arc<App>, s: &S) -> (Http, reqwest::Client, Priva
     let user = PrivateKeySigner::random();
     let (_, n) = web.get(&format!("/auth/nonce?address={:#x}", user.address())).await;
     let message = format!(
-        "{} wants you to sign in with your Ethereum account:\n{}\n\nSign in to redart.\n\nURI: {site_url}\nVersion: 1\nChain ID: 1\nNonce: {}\nIssued At: {}",
+        "{} wants you to sign in with your Ethereum account:\n{}\n\nSign in to makrtakr.\n\nURI: {site_url}\nVersion: 1\nChain ID: 1\nNonce: {}\nIssued At: {}",
         n["domain"].as_str().unwrap(),
         n["address"].as_str().unwrap(),
         n["nonce"].as_str().unwrap(),
@@ -1417,12 +1417,12 @@ async fn site_with_carol(app: &Arc<App>, s: &S) -> (Http, reqwest::Client, Priva
     );
 
     // 3. live orders on her own account, signed by her agent, with the fee on each
-    assert_eq!(app.accounts.sync(redart_popdex::ws::now_ms()), 1);
+    assert_eq!(app.accounts.sync(bot_popdex::ws::now_ms()), 1);
     let (orders, leverage) = {
         let m = s.lock().unwrap();
     };
     assert_eq!(leverage, [(wallet.clone(), 3, 3)], "cross 3x on BTC (asset 3) first");
-    assert_eq!(orders[0]["builder"], json!({"b": BUILDER, "f": 100}), "redart's 0.1% on the fill");
+    assert_eq!(orders[0]["builder"], json!({"b": BUILDER, "f": 100}), "makrtakr's 0.1% on the fill");
     assert_eq!(
         orders[0]["orders"][0],
         json!({"a": 3, "b": true, "p": "60610", "s": "0.00033", "r": false, "t": {"limit": {"tif": "Ioc"}}}),
@@ -1441,16 +1441,16 @@ async fn site_with_carol(app: &Arc<App>, s: &S) -> (Http, reqwest::Client, Priva
     assert!(Onboarding::open_agent(&MasterKey::from_bytes(&MASTER).unwrap(), &u).is_err(), "no PopDEX agent");
     assert!(!std::fs::read_to_string(claims.with_extension("users.json")).unwrap().contains(&hex::encode(key.to_bytes())));
 
-    let soon = redart_popdex::ws::now_ms() + 3 * 86_400_000;
+    let soon = bot_popdex::ws::now_ms() + 3 * 86_400_000;
     app.accounts
         .users
-        .update(&wallet, redart_popdex::ws::now_ms(), |all, w| {
+        .update(&wallet, bot_popdex::ws::now_ms(), |all, w| {
             Ok(())
         })
         .unwrap();
     let step = renew["step"].clone();
     assert_eq!(sign_and_send(&http, &user, &step).await["status"], "ok");
-    app.accounts.sync(redart_popdex::ws::now_ms());
+    app.accounts.sync(bot_popdex::ws::now_ms());
 
     // 5. leaving: a throwaway agent replaces ours and the fee goes to 0%
     let calls = leave["calls"].as_array().unwrap().clone();
@@ -1461,7 +1461,7 @@ async fn site_with_carol(app: &Arc<App>, s: &S) -> (Http, reqwest::Client, Priva
     assert_eq!(
         (Some("revoked"), Some(false), Some(false))
     );
-    assert_eq!(app.accounts.sync(redart_popdex::ws::now_ms()), 0);
+    assert_eq!(app.accounts.sync(bot_popdex::ws::now_ms()), 0);
     let _ = std::fs::remove_file(&claims);
 }
 

@@ -9,7 +9,7 @@ readers or scrapers.
 0. **Onboarding (the site, `apps/web`):** everything happens on the site; see Security.
    - Sign in with the wallet (Sign-In with Ethereum).
    - Connect X: X's own consent page (OAuth 2.0 with PKCE, read-only scopes), back to the
-     site. redart reads the account's id and handle once and revokes the token at once. No
+     site. makrtakr reads the account's id and handle once and revokes the token at once. No
      post, and the bot plays no part.
    - Per venue, two approvals signed by the wallet, each venue on its own:
        builder fee (`approveBuilderFee`, exactly 0.1%). The wallet signs typed data and the
@@ -62,10 +62,10 @@ readers or scrapers.
    default).
    - `paper`: fills at the live touch from that venue's public price feed, a paper balance
      per user and venue.
-     market order), signed by the user's own API wallet, carrying redart's builder fee
+     market order), signed by the user's own API wallet, carrying makrtakr's builder fee
      (`f: 100`, 0.1%). Leverage is set (cross) only when it changes. `close` reads the
      and ETH; US500 and US100 trade on PopDEX only.
-   - `live` on PopDEX: a market order signed by the user's own agent, carrying redart's
+   - `live` on PopDEX: a market order signed by the user's own agent, carrying makrtakr's
      Builder fee; `close` is a reduce-only market order for the whole position (the fee
      applies there too).
    - The smallest trade is `BOT_MIN_TRADE_USD` ($15) of position size, checked after the
@@ -77,13 +77,13 @@ readers or scrapers.
    account's own keys).
 
 Code:
-- `crates/redart` (Axum, Tokio): the bot, the user store and the site's API.
+- `crates/bot` (Axum, Tokio): the bot, the user store and the site's API.
   byte against the official Python SDK's test vectors, typed data for the user's wallet, warm
   HTTP with a send lock and the per-IP weight budget, the `bbo` price feed).
 - `crates/popdex`: the PopDEX client (signing, calldata cross-checked against viem, RPC with
   a send lock, REST, book feed).
-- `apps/web` (Next.js, Tailwind): the site, in @redartbot's look (X's black, the logo's red):
-  what redart does, setup per exchange, how to write a trade (with "Post on X" links), and
+- `apps/web` (Next.js, Tailwind): the site, in @makrtakrbot's look (X's black, the logo's red):
+  what makrtakr does, setup per exchange, how to write a trade (with "Post on X" links), and
   a FAQ. It proxies `/api` to the Rust server. The logo and its derived icons and social
   card are in `apps/web/public/brand` and `apps/web/app`.
 
@@ -99,7 +99,7 @@ a "not loaded yet" reply.
 | PopDEX | `GET /api/v1/config/symbols` (tick, lot, minimum size and value) and `GET /api/v1/config/futures-tier` (the first tier's leverage is the maximum) | 99 on mainnet, 101 on testnet |
 
 - A market is a canonical ticker ("BTC", "TSLA"), the same on both lists; PopDEX's
-  `TECH100` is redart's `US100`.
+  `TECH100` is makrtakr's `US100`.
 - The price feeds follow the markets a post can name today (BTC, ETH, US500, US100).
 - The sizing checks each market's own minimum value and minimum size, raised to
   `BOT_MIN_TRADE_USD`, and its own leverage limit.
@@ -148,7 +148,7 @@ set to Read and write.
 ```bash
 cp .env.example .env                            # fill it in; it is never committed
 set -a; source .env; set +a
-cargo run --release -p redart                   # the bot and the API on 127.0.0.1:8080
+cargo run --release -p bot                      # the bot and the API on 127.0.0.1:8080
 ```
 
 ```bash
@@ -175,12 +175,12 @@ callback.
 - **Account check:** at start `GET /2/users/me` reads the account the keys belong to. The
   program refuses to start if it is not `THE_BOT_HANDLE`.
 - **Rules:** the program keeps the app's Filtered Stream rules in line with the users (tags
-  starting `redart`). It adds what is missing, deletes its own stale rules, and leaves
+  starting `bot`). It adds what is missing, deletes its own stale rules, and leaves
   other rules alone with a warning, since what they match is delivered and billed too.
   Nothing has to be switched off on exit: the stream bills what it delivers, and with no
   stream open nothing is delivered.
 - **Activity API (`BOT_MENTIONS=activity`):** the program subscribes the app to mentions
-  and replies for the bot (tag `redart`), or finds the subscriptions from an earlier
+  and replies for the bot (tag `bot`), or finds the subscriptions from an earlier
   run. To retire them, list them with `GET /2/activity/subscriptions` and delete each with
   `DELETE /2/activity/subscriptions/:id`.
 - **Health:** `curl http://127.0.0.1:8080/health` shows whether the stream is connected,
@@ -212,8 +212,8 @@ export BOT_ALLOW_SEND=testnet      # PopDEX: must equal POPDEX_NETWORK
 | `BOT_MIN_TRADE_USD` | `15` | the smallest position, after rounding to the lot |
 | `BOT_PUBLIC_URL` | `http://127.0.0.1:3100` | the site as users open it: the wallet sign-in names it, requests must come from it, and Connect X returns to `<it>/api/x/callback`. https, or plain http only on 127.0.0.1 or localhost |
 | `BOT_SESSION_SECRET` | random per start | signs the session cookies (64+ hex characters); set it so sign-ins survive a restart |
-| `BOT_USERS_FILE` | `redart-users.json` | the user store (owner-only file permissions) |
-| `BOT_AUDIT_FILE` | `redart-audit.log` | every sign-in, link and setup change, without secrets |
+| `BOT_USERS_FILE` | `bot-users.json` | the user store (owner-only file permissions) |
+| `BOT_AUDIT_FILE` | `bot-audit.log` | every sign-in, link and setup change, without secrets |
 | `THE_BOT_USER_ID` | read from the keys | the bot's own id; only needed if `GET /2/users/me` cannot be reached at start |
 | `BOT_MENTIONS` | `filtered` | `filtered`: the Filtered Stream, only trades from users who can trade are read. `activity`: the Activity API stream plus the mentions poll, every mention is read and billed. `poll`: the mentions poll alone |
 | `BOT_STREAM_REPLIES` | `on` | `activity` only: also subscribe to replies addressed to the bot (`post.reply.create`) |
@@ -229,7 +229,7 @@ export BOT_ALLOW_SEND=testnet      # PopDEX: must equal POPDEX_NETWORK
 | `BOT_X_ALLOW_POST` | unset (locked) | post only: must equal the bot handle |
 | `BOT_MODEL_URL` | none (model off) | e.g. `http://127.0.0.1:8090` |
 | `BOT_MODEL_MIN_CONFIDENCE` | `0.85` | below this a model answer is ignored |
-| `BOT_STATE_FILE` | `redart-state.log` | ids of handled mentions; a restart never re-executes them |
+| `BOT_STATE_FILE` | `bot-state.log` | ids of handled mentions; a restart never re-executes them |
 | `BOT_BIND` | `127.0.0.1:8080` | the API and the health endpoint (keep it on localhost) |
 | `X_API_BASE` | `https://api.x.com` | for tests |
 | `RUST_LOG` | `info` | log level |
@@ -247,7 +247,7 @@ export BOT_ALLOW_SEND=testnet      # PopDEX: must equal POPDEX_NETWORK
     (`valid_until`). A named one, so the user's own unnamed API wallet is left alone. A
     renewal approves a new agent under the same name, which replaces the old one; the old
     withdrawals and transfers need the user's own signature.
-  - PopDEX: approved for one account only (`isGlobal = false`), named `REDART` (one of the
+  - PopDEX: approved for one account only (`isGlobal = false`), named `MAKRTAKR` (one of the
     account's 10 agent slots), with an expiry, and rotated with `replaceAgent` rather than
     approved twice. The signer refuses any call for another account, and any call outside
     orders and leverage.
@@ -261,7 +261,7 @@ export BOT_ALLOW_SEND=testnet      # PopDEX: must equal POPDEX_NETWORK
   signed-in wallet started and to the same browser (a short-lived cookie); a flow works once.
   One X account trades one wallet.
 - **The site:** sessions in an HttpOnly, SameSite=Strict cookie (Secure on https); every
-  write needs the `x-redart` header and the site's own Origin; a strict CSP (network calls
+  write needs the `x-bot` header and the site's own Origin; a strict CSP (network calls
   bodies; rate limits on sign-in, X connections and setup steps.
 - **What a compromise could do:** someone with the master key and the users file could trade
   (not withdraw) users' accounts until the agents are revoked; someone who takes over a
@@ -287,7 +287,7 @@ X bills a post once per 24-hour UTC window, so a post seen by both a stream and 
 or poll on the same day is billed once. Pay-per-use reads are capped at 3 million posts a
 month.
 
-redart's income is the Builder fee on either venue: 0.1% of each fill, so $0.015 on a $15
+makrtakr's income is the Builder fee on either venue: 0.1% of each fill, so $0.015 on a $15
 trade (the cost of its command) and $0.10 on a $100 trade, at open and again at close.
 from which the owner claims it.
 
@@ -305,7 +305,7 @@ These follow X's documentation but have not been run against the real API yet:
 
 the SDK's test vectors), not yet run against the real API:
 - the two approvals from a real wallet (MetaMask or Rabby signing the typed data on the
-- an agent approved as `redart valid_until <ms>` replacing the previous `redart` one (the
+- an agent approved as `makrtakr valid_until <ms>` replacing the previous `makrtakr` one (the
   `extraAgents` name reading back without the suffix), and `0%` withdrawing the fee
   approval;
 - a live IOC order with the builder fee, and the fee arriving at the builder's account;
@@ -315,7 +315,7 @@ And on PopDEX, from its Builder guide but not yet run end to end:
 - the onboarding transactions from a real wallet: `approveAgent` (or `replaceAgent`) and
   `authorizeBuilder` as EIP-712 transactions with the default gas limit, sent from the
   browser to PopDEX's RPC;
-- the agent list's `name` field reading back as `REDART`, and the authorized Builders list
+- the agent list's `name` field reading back as `MAKRTAKR`, and the authorized Builders list
   format;
 - a live order carrying the Builder fee, and the fee arriving at the Builder account.
 
@@ -340,14 +340,14 @@ Everything runs on one Linux server with Docker: three containers from `docker-c
 | `web` | the site (Next.js standalone) | `caddy` only |
 | `server` | the bot and the site's API (`/health` stays internal) | `caddy` only |
 
-1. Point the domain (for example `redart.bot`) at the server: an A record, and AAAA for
+1. Point the domain (for example `makrtakr.bot`) at the server: an A record, and AAAA for
    IPv6.
 2. Open ports 80 and 443. Caddy needs 80 for the certificate challenge.
 3. Install Docker with its Compose plugin.
 4. Get the code and the settings:
 
    ```bash
-   git clone <this repository> redart && cd redart
+   git clone <this repository> makrtakr && cd makrtakr
    cp .env.example .env
    chmod 600 .env                                 # then fill it in
    ```
@@ -372,7 +372,7 @@ To update, run `git pull`, then `docker compose up -d --build` again. The server
 cleanly on SIGTERM. Its streams reconnect on start, the catch-up search covers the
 restart, and the claim log keeps every post from running twice.
 
-- **Data:** the `redart-data` volume holds the users file, the audit log and the claim log.
+- **Data:** the `bot-data` volume holds the users file, the audit log and the claim log.
   Back it up regularly. Keep `BOT_MASTER_KEY` backed up separately: the key opens the
   sealed agents, so never keep the two together.
 - **One server at a time:** X's Filtered Stream allows one connection per app. A second
@@ -393,7 +393,7 @@ cargo test --workspace
 Python SDK's test vectors (orders with and without a client id, a vault, L1 actions on
 mainnet and testnet, user-signed transfers).
 
-`crates/redart/tests/flow.rs` runs the whole flow against a stand-in for the X API,
+`crates/bot/tests/flow.rs` runs the whole flow against a stand-in for the X API,
 streams events in chunks, and matches recent search roughly the way X's rules do; the
   1% cap, leverage set once, a reduce-only close for the whole position, a renewal that
   keeps trading until the new agent takes over, leaving, and the key dropped from the store;
@@ -431,7 +431,7 @@ streams events in chunks, and matches recent search roughly the way X's rules do
   delivered). A linked user whose setup is not complete gets the reason when they try to
   trade.
 - **No links in replies:** a reply with a URL costs X's $0.200 instead of $0.010, so replies
-  name "the redart site" instead.
+  name "the makrtakr site" instead.
 - **Only trades are answered.** Everything else is left unanswered (for now), and is not
   claimed, so a full-text copy of the same post from another source can still be handled.
 - **At most once per post:** its id is written and synced to `BOT_STATE_FILE` before anything
@@ -466,9 +466,9 @@ Everything below exists in full on the `m6-x` branch.
 | The earlier `apps/web` (landing, fees, safety, cabinet, animations) | Replaced by a minimal onboarding site (`apps/web`, Next.js and Tailwind): connect X and the wallet, approve, authorize the fee, leave, per venue |
 | `crates/core` (maker strategy, quoting, risk model, Python parity tests) | Volume quoting is out of scope |
 | `crates/engine` (session actor, scheduler, paper queue model, kill switch, watchdog, estimates, stats) | Replaced by direct PopDEX execution, which is a shorter path for single trades |
-| `crates/store` (Postgres and in-memory store, audit chain, X tables) | No database in scope: a JSON user store and an audit log cover this MVP. Its key sealing lives on in `crates/redart/src/crypto.rs` |
-| `crates/api` (sessions, account, engine routes, simulator, CLI) | Only onboarding is in scope. Its wallet sign-in and setup-call flow live on in `crates/redart/src/siwe.rs`, `onboarding.rs` and `web.rs` |
-| `crates/x` (volume and stats commands, image cards, DM reports, linking, spend cap, dry run) | Out of scope. Its OAuth signer and mentions polling live on in `crates/redart/src/oauth1.rs` and `crates/redart/src/xapi.rs` |
+| `crates/store` (Postgres and in-memory store, audit chain, X tables) | No database in scope: a JSON user store and an audit log cover this MVP. Its key sealing lives on in `crates/bot/src/crypto.rs` |
+| `crates/api` (sessions, account, engine routes, simulator, CLI) | Only onboarding is in scope. Its wallet sign-in and setup-call flow live on in `crates/bot/src/siwe.rs`, `onboarding.rs` and `web.rs` |
+| `crates/x` (volume and stats commands, image cards, DM reports, linking, spend cap, dry run) | Out of scope. Its OAuth signer and mentions polling live on in `crates/bot/src/oauth1.rs` and `crates/bot/src/xapi.rs` |
 | twitterapi.io (mention stream and poll) and FxTwitter (post reads), used by the first MVP build | Replaced by the official X API only: X's own licensed route, with real-time push |
 | `services/tv-feed` (TradingView reference sidecar) | Only the engine used it |
 | `config/fees.toml`, `config/estimate.toml`, `config/risk.toml` | Engine-only settings |

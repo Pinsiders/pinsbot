@@ -1,5 +1,5 @@
 {
-  "name": "@redart/xcheck",
+  "name": "@bot/xcheck",
   "version": "0.1.0",
   "private": true,
   "type": "module",

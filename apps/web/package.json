@@ -1,5 +1,5 @@
 {
-  "name": "@redart/web",
+  "name": "@bot/web",
   "version": "0.1.0",
   "private": true,
   "type": "module",

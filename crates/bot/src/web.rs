@@ -4,7 +4,7 @@
 //!
 //! Security:
 //! - Session: an HMAC-signed token in an HttpOnly, SameSite=Strict cookie (Secure on https).
-//! - Writes (every POST) need the `x-redart: 1` header and, when the browser sends one, an
+//! - Writes (every POST) need the `x-bot: 1` header and, when the browser sends one, an
 //!   Origin equal to `BOT_PUBLIC_URL`. A cross-site page can send neither without CORS, which
 //!   is never enabled.
 //! - Responses are never cached or framed, and never sniffed as another type.
@@ -34,9 +34,9 @@ use crate::onboarding::{Fail, Onboarding};
 use crate::siwe::{TOKEN_TTL_MS, TokenKey};
 use crate::xlogin::XLogin;
 
-const COOKIE: &str = "redart_session";
+const COOKIE: &str = "bot_session";
 /// The X connection in progress on this browser (its OAuth `state`).
-const XFLOW_COOKIE: &str = "redart_xflow";
+const XFLOW_COOKIE: &str = "bot_xflow";
 
 /// (client or wallet, bucket) -> (window start ms, hits in the window)
 type Hits = HashMap<(String, &'static str), (i64, u32)>;
@@ -57,7 +57,7 @@ pub struct Site {
 }
 
 fn now_ms() -> i64 {
-    redart_popdex::ws::now_ms()
+    bot_popdex::ws::now_ms()
 }
 
 impl Site {
@@ -145,13 +145,13 @@ impl FromRequestParts<Arc<Site>> for SameSite {
     type Rejection = Fail;
 
     async fn from_request_parts(parts: &mut Parts, site: &Arc<Site>) -> Result<Self, Self::Rejection> {
-        if parts.headers.get("x-redart").and_then(|v| v.to_str().ok()) != Some("1") {
-            return Err(Fail { status: 403, msg: "missing x-redart header".into() });
+        if parts.headers.get("x-bot").and_then(|v| v.to_str().ok()) != Some("1") {
+            return Err(Fail { status: 403, msg: "missing x-bot header".into() });
         }
         if let Some(o) = parts.headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
             && o != site.origin
         {
-            return Err(Fail { status: 403, msg: "this request did not come from the redart site".into() });
+            return Err(Fail { status: 403, msg: "this request did not come from the makrtakr site".into() });
         }
         Ok(SameSite)
     }

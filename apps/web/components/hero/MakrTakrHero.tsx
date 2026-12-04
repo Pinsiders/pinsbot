@@ -10,9 +10,9 @@ import { Stage } from '../kit/stage'
 import { Bar } from '../kit/window'
 import './rh.css'
 
-// redart, the landing hero: trade the tweet. A big account posts market-moving
+// makrtakr, the landing hero: trade the tweet. A big account posts market-moving
 // news; a clock on the post counts the seconds since; you reply right under it,
-// "@redartbot long btc 50$ 10x", and redart answers with the fill at 0:03 while
+// "@makrtakrbot long btc 50$ 10x", and makrtakr answers with the fill at 0:03 while
 // the poster is that final frame.
 //
 // What makes it read:
@@ -22,10 +22,10 @@ import './rh.css'
 // - Time is the story, said once: the clock on the big post, and each fill
 //   stamped with the second it landed. The position card says the other half:
 //   it is your own account.
-// - One lit color per meaning: X blue for mentions, green for fills, redart red
-//   only for the live clock and redart's own avatar.
+// - One lit color per meaning: X blue for mentions, green for fills, brand red
+//   only for the live clock and makrtakr's own avatar.
 //
-// Real strings: the big post, your reply and redart's answer, the clock, the
+// Real strings: the big post, your reply and makrtakr's answer, the clock, the
 // position (BTC, long 10x, $50.00, entry, margin). The rest is placeholder.
 
 type S = { t: number; mine: boolean; fill: boolean; card: boolean }
@@ -131,8 +131,8 @@ function Reply({
   )
 }
 
-export default function RedartHero({ bot = 'redartbot', avatar = '/brand/avatar.png' }: { bot?: string; avatar?: string }) {
-  const botAvatar = <Avatar src={avatar} name="redart" size={40} className="rh-bot" />
+export default function MakrTakrHero({ bot = 'makrtakrbot', avatar = '/brand/avatar.png' }: { bot?: string; avatar?: string }) {
+  const botAvatar = <Avatar src={avatar} name="makrtakr" size={40} className="rh-bot" />
   return (
     <Stage<S>
       width={960}
@@ -186,7 +186,7 @@ export default function RedartHero({ bot = 'redartbot', avatar = '/brand/avatar.
                   </Collapse>
 
                   <Collapse open={s.fill} reveal="drop">
-                    <Reply avatar={botAvatar} name="redart bot" handle={bot} when="now" answers>
+                    <Reply avatar={botAvatar} name="makrtakr bot" handle={bot} when="now" answers>
                       <Badge tone="success" dot className="rh-filled">
                         Filled at 0:03
                       </Badge>

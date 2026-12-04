@@ -27,7 +27,7 @@ use crate::push::{self, Feed, Link, Stop};
 use crate::xapi::{Includes, Post, Subscription, XApi, XError};
 
 /// The tag on this bot's subscriptions.
-pub const TAG: &str = "redart";
+pub const TAG: &str = "bot";
 pub const MENTION: &str = "post.mention.create";
 pub const REPLY: &str = "post.reply.create";
 /// Makes sure the app is subscribed to `events` for `user_id`, creating what is missing.
@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn reads_mention_and_reply_events_and_ignores_the_rest() {
-        let ev = r#"{"data":{"event_uuid":"1","created_at":"2026-11-27T10:00:00.000Z","filter":{"user_id":"7"},"event_type":"post.mention.create","tag":"redart",
+        let ev = r#"{"data":{"event_uuid":"1","created_at":"2026-11-27T10:00:00.000Z","filter":{"user_id":"7"},"event_type":"post.mention.create","tag":"bot",
             "payload":{"id":"1900000000000000001","text":"@PinBot long btc 20$","author_id":"111","created_at":"2026-11-27T10:00:00.000Z","entities":{"mentions":[]}},
             "includes":{"users":[{"id":"111","username":"ana"}]}}}"#;
         let m = mention_in(ev, "7").unwrap();

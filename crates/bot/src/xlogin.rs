@@ -4,7 +4,7 @@
 //! - Scopes `tweet.read users.read`: the least that reads the account's id and handle
 //!   (`GET /2/users/me`). Nothing that can post, follow or read DMs.
 //! - The access token is used for that one read and revoked at once (`oauth2/revoke`).
-//!   redart keeps nothing from the user's X account but its id and handle.
+//!   makrtakr keeps nothing from the user's X account but its id and handle.
 //! - The flow is bound to the wallet that started it (server-side, by `state`) and to the
 //!   browser (a short-lived cookie holding the same `state`). The authorization code is valid
 //!   for 30 s, so it is exchanged inside the callback.
@@ -74,7 +74,7 @@ fn form(pairs: &[(&str, &str)]) -> String {
 impl XLogin {
     /// `redirect_uri` must be registered, exactly, as a callback URL in the X app's settings.
     pub fn new(api_base: &str, authorize_url: &str, client_id: &str, client_secret: &str, redirect_uri: &str) -> Result<Self, String> {
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).user_agent("redart").build().map_err(|e| e.to_string())?;
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).user_agent("bot").build().map_err(|e| e.to_string())?;
         Ok(Self {
             http,
             api_base: api_base.trim_end_matches('/').to_string(),

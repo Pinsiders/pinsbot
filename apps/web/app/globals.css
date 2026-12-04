@@ -17,7 +17,7 @@ body {
 }
 
 body {
-  /* X's black, and the red glow of the @redartbot banner, top right */
+  /* X's black, and the red glow of the @makrtakrbot banner, top right */
   background:
     radial-gradient(720px 480px at 100% -6%, rgba(255, 26, 31, 0.34), transparent 62%),
     radial-gradient(900px 620px at 92% -12%, rgba(120, 0, 10, 0.4), transparent 70%),

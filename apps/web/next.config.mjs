@@ -1,4 +1,4 @@
-// The redart site. It talks to the Rust server only through /api, proxied below, so the
+// The makrtakr site. It talks to the Rust server only through /api, proxied below, so the
 // session cookie, the same-origin check and the wallet sign-in all live on this site's own
 // address (BOT_PUBLIC_URL on the server). The wallet's setup actions go straight from the
 

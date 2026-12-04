@@ -1,11 +1,11 @@
-# redart on one server: the bot and its API, the site, and Caddy for HTTPS.
+# makrtakr on one server: the bot and its API, the site, and Caddy for HTTPS.
 #
 #   cp .env.example .env    # then fill it in
 #   docker compose up -d --build
 #
 # See "Deploy" in README.md.
 
-name: redart
+name: bot
 
 x-logging: &logging
   driver: json-file
@@ -28,7 +28,7 @@ services:
       BOT_STATE_FILE: /data/state.log
       BOT_PUBLIC_URL: https://${BOT_DOMAIN:?set BOT_DOMAIN in .env}
     volumes:
-      - redart-data:/data
+      - bot-data:/data
     restart: unless-stopped
     stop_grace_period: 20s
     logging: *logging
@@ -64,6 +64,6 @@ services:
     logging: *logging
 
 volumes:
-  redart-data:
+  bot-data:
   caddy-data:
   caddy-config:

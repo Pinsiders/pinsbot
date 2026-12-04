@@ -1,4 +1,4 @@
-// Small building blocks in redart's look: X's pill buttons and dark surfaces, the logo's red.
+// Small building blocks in makrtakr's look: X's pill buttons and dark surfaces, the logo's red.
 
 'use client';
 
@@ -87,8 +87,8 @@ export function Pill({ children, tone = 'muted' }: { children: ReactNode; tone?:
 }
 
 export function Avatar({ size = 40, className = '' }: { size?: number; className?: string }) {
-  // the logo, as on @redartbot
-  return <img src="/brand/avatar.png" alt="redart" width={size} height={size} className={`shrink-0 rounded-full ${className}`} />;
+  // the logo, as on @makrtakrbot
+  return <img src="/brand/avatar.png" alt="makrtakr" width={size} height={size} className={`shrink-0 rounded-full ${className}`} />;
 }
 
 export function Check({ done }: { done: boolean }) {

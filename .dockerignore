@@ -12,4 +12,4 @@ model
 .env.*
 !.env.example
 *.log
-redart-*.json
+bot-*.json
