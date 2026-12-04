@@ -35,23 +35,31 @@ pub enum ReplyMode {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: SocketAddr,
-    /// The bot's X screen name, without the @ (twitterapi.io looks mentions up by name).
+    /// The bot's X screen name, without the @. On start it is checked against the account the
+    /// keys belong to.
     pub bot_handle: String,
-    /// The bot's numeric X id: its own posts are never commands.
+    /// The bot's numeric X id. Read from the keys (`GET /2/users/me`) when not set.
     pub bot_user_id: Option<String>,
     /// Numeric X user ids allowed to trade. Everyone else is ignored: without this list,
     /// anyone who mentions the bot could trade the configured account.
     pub allowed_authors: HashSet<String>,
-    pub twitterapi_key: String,
-    pub twitterapi_base: String,
+    /// Real-time mentions over the X Activity API stream.
+    pub stream: bool,
+    /// Also subscribe to replies addressed to the bot (`post.reply.create`): a reply to one
+    /// of the bot's posts does not count as a mention for the Activity API.
+    pub stream_replies: bool,
+    /// The backstop poll of the mentions timeline (with the stream on) or the only source
+    /// (with it off).
     pub poll: Duration,
     /// Mentions older than this are never executed (a restart or an outage never acts on
     /// old commands).
     pub max_age_secs: i64,
-    pub fx_base: String,
     pub reply_mode: ReplyMode,
     pub x_base: String,
-    pub x_credentials: Option<Credentials>,
+    /// The bot account's OAuth 1.0a keys: mentions, post reads, subscriptions, replies.
+    pub x_credentials: Credentials,
+    /// The app's Bearer token: the Activity API stream accepts nothing else.
+    pub x_bearer: Option<String>,
     pub network: Network,
     pub exec_mode: ExecMode,
     pub popdex_account: Option<Address>,
@@ -66,6 +74,10 @@ pub struct Config {
     pub state_file: PathBuf,
     pub markets_file: PathBuf,
 }
+
+/// X's limit on `GET /2/users/:id/mentions` is 300 requests per 15 minutes per user: one
+/// every 3 s.
+pub const MIN_POLL_MS: u64 = 3_000;
 
 fn parse<T: std::str::FromStr>(name: &str, v: Option<String>, default: T) -> Result<T, String> {
     match v {
@@ -102,19 +114,14 @@ impl Config {
             "post" => ReplyMode::Post,
             other => return Err(format!("MVP_REPLY_MODE: {other} (use log or post)")),
         };
-        let x_credentials = match (get("X_API_KEY"), get("X_API_SECRET"), get("X_ACCESS_TOKEN"), get("X_ACCESS_SECRET")) {
-            (Some(consumer_key), Some(consumer_secret), Some(token), Some(token_secret)) => {
-                Some(Credentials { consumer_key, consumer_secret, token, token_secret })
-            }
-            _ => None,
+        let x_credentials = Credentials {
+            consumer_key: need("X_API_KEY")?,
+            consumer_secret: need("X_API_SECRET")?,
+            token: need("X_ACCESS_TOKEN")?,
+            token_secret: need("X_ACCESS_SECRET")?,
         };
-        if reply_mode == ReplyMode::Post {
-            if x_credentials.is_none() {
-                return Err("MVP_REPLY_MODE=post needs X_API_KEY, X_API_SECRET, X_ACCESS_TOKEN and X_ACCESS_SECRET".into());
-            }
-            if !get("PINMAKER_X_ALLOW_POST").is_some_and(|v| v.eq_ignore_ascii_case(&bot_handle)) {
-                return Err(format!("MVP_REPLY_MODE=post replies publicly; it needs PINMAKER_X_ALLOW_POST={bot_handle}, set only after the owner's go"));
-            }
+        if reply_mode == ReplyMode::Post && !get("PINMAKER_X_ALLOW_POST").is_some_and(|v| v.eq_ignore_ascii_case(&bot_handle)) {
+            return Err(format!("MVP_REPLY_MODE=post replies publicly; it needs PINMAKER_X_ALLOW_POST={bot_handle}, set only after the owner's go"));
         }
         let popdex_account =
             get("POPDEX_ACCOUNT").map(|s| s.trim().parse::<Address>().map_err(|_| "POPDEX_ACCOUNT is not an address".to_string())).transpose()?;
@@ -122,19 +129,31 @@ impl Config {
         if exec_mode == ExecMode::Live && (popdex_account.is_none() || popdex_agent_key.is_none()) {
             return Err("MVP_EXEC_MODE=live needs POPDEX_ACCOUNT and POPDEX_AGENT_KEY".into());
         }
+        let switch = |k: &str| match get(k).as_deref().unwrap_or("on") {
+            "on" | "1" | "true" => Ok(true),
+            "off" | "0" | "false" => Ok(false),
+            other => Err(format!("{k}: {other} (use on or off)")),
+        };
+        let stream = switch("MVP_STREAM")?;
+        let x_bearer = get("X_BEARER_TOKEN");
+        if stream && x_bearer.is_none() {
+            return Err("the Activity API stream needs X_BEARER_TOKEN (the app's Bearer token); or set MVP_STREAM=off to poll only".into());
+        }
         let cfg = Self {
             bind: parse("MVP_BIND", get("MVP_BIND"), SocketAddr::from(([127, 0, 0, 1], 8080)))?,
             bot_handle,
             bot_user_id: get("MVP_BOT_USER_ID"),
             allowed_authors,
-            twitterapi_key: need("TWITTERAPI_IO_KEY")?,
-            twitterapi_base: get("TWITTERAPI_IO_BASE").unwrap_or_else(|| "https://api.twitterapi.io".into()),
-            poll: Duration::from_millis(parse("MVP_POLL_MS", get("MVP_POLL_MS"), 5_000)?),
+            stream,
+            stream_replies: switch("MVP_STREAM_REPLIES")?,
+            // with the stream on the poll only catches what it misses; without it, poll as
+            // fast as X allows
+            poll: Duration::from_millis(parse("MVP_POLL_MS", get("MVP_POLL_MS"), if stream { 30_000 } else { MIN_POLL_MS })?),
             max_age_secs: parse("MVP_MAX_AGE_SECS", get("MVP_MAX_AGE_SECS"), 600)?,
-            fx_base: get("FXTWITTER_BASE").unwrap_or_else(|| "https://api.fxtwitter.com".into()),
             reply_mode,
-            x_base: get("X_API_BASE").unwrap_or_else(|| "https://api.x.com".into()),
+            x_base: get("X_API_BASE").unwrap_or_else(|| crate::xapi::API_BASE.into()),
             x_credentials,
+            x_bearer,
             network,
             exec_mode,
             popdex_account,
@@ -147,8 +166,8 @@ impl Config {
             state_file: PathBuf::from(get("MVP_STATE_FILE").unwrap_or_else(|| "mvp-state.log".into())),
             markets_file: PathBuf::from(get("MVP_MARKETS_FILE").unwrap_or_else(|| "config/markets.toml".into())),
         };
-        if cfg.poll < Duration::from_millis(1_000) {
-            return Err("MVP_POLL_MS must be at least 1000 (each twitterapi.io call is billed, even when empty)".into());
+        if cfg.poll < Duration::from_millis(MIN_POLL_MS) {
+            return Err(format!("MVP_POLL_MS must be at least {MIN_POLL_MS} (X allows 300 mentions reads per 15 minutes per user)"));
         }
         if !(cfg.max_trade_usd > 0.0 && cfg.paper_balance_usd >= 0.0 && cfg.max_leverage >= 1 && cfg.max_age_secs > 0) {
             return Err("MVP_MAX_TRADE_USD, MVP_MAX_LEVERAGE and MVP_MAX_AGE_SECS must be positive".into());
@@ -167,7 +186,15 @@ mod tests {
         move |k| m.get(k).cloned()
     }
 
-    const BASE: [(&str, &str); 3] = [("MVP_BOT_HANDLE", "@pinbot"), ("MVP_ALLOWED_AUTHORS", "111, 222"), ("TWITTERAPI_IO_KEY", "k")];
+    const BASE: [(&str, &str); 7] = [
+        ("MVP_BOT_HANDLE", "@pinbot"),
+        ("MVP_ALLOWED_AUTHORS", "111, 222"),
+        ("X_API_KEY", "a"),
+        ("X_API_SECRET", "b"),
+        ("X_ACCESS_TOKEN", "c"),
+        ("X_ACCESS_SECRET", "d"),
+        ("X_BEARER_TOKEN", "e"),
+    ];
 
     #[test]
     fn defaults_are_paper_and_log() {
@@ -175,6 +202,13 @@ mod tests {
         assert_eq!((c.exec_mode, c.reply_mode, c.network), (ExecMode::Paper, ReplyMode::Log, Network::Testnet));
         assert_eq!(c.bot_handle, "pinbot");
         assert_eq!(c.allowed_authors.len(), 2);
+        assert!(c.stream && c.stream_replies, "real time, mentions and replies, by default");
+        assert_eq!(c.poll, Duration::from_secs(30), "with the stream on, polling is a backstop");
+        let mut v = BASE.to_vec();
+        v.push(("MVP_STREAM", "off"));
+        assert_eq!(Config::from_lookup(env(&v)).unwrap().poll, Duration::from_secs(3), "without it, poll as fast as X allows");
+        v.push(("MVP_POLL_MS", "1000"));
+        assert!(Config::from_lookup(env(&v)).unwrap_err().contains("at least 3000"));
     }
 
     #[test]
@@ -183,10 +217,22 @@ mod tests {
         v.push(("MVP_EXEC_MODE", "live"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("POPDEX_ACCOUNT"));
         let mut v = BASE.to_vec();
-        v.extend([("MVP_REPLY_MODE", "post"), ("X_API_KEY", "a"), ("X_API_SECRET", "b"), ("X_ACCESS_TOKEN", "c"), ("X_ACCESS_SECRET", "d")]);
+        v.push(("MVP_REPLY_MODE", "post"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("PINMAKER_X_ALLOW_POST=pinbot"));
         v.push(("PINMAKER_X_ALLOW_POST", "PinBot"));
         assert_eq!(Config::from_lookup(env(&v)).unwrap().reply_mode, ReplyMode::Post);
-        assert!(Config::from_lookup(env(&[("MVP_BOT_HANDLE", "x"), ("MVP_ALLOWED_AUTHORS", " "), ("TWITTERAPI_IO_KEY", "k")])).is_err());
+        let mut v = BASE.to_vec();
+        v[1] = ("MVP_ALLOWED_AUTHORS", " ");
+        assert!(Config::from_lookup(env(&v)).is_err());
+    }
+
+    #[test]
+    fn x_keys_are_required_and_the_stream_needs_the_bearer_token() {
+        let v: Vec<_> = BASE.iter().copied().filter(|(k, _)| *k != "X_ACCESS_SECRET").collect();
+        assert!(Config::from_lookup(env(&v)).unwrap_err().contains("X_ACCESS_SECRET"));
+        let mut v: Vec<_> = BASE.iter().copied().filter(|(k, _)| *k != "X_BEARER_TOKEN").collect();
+        assert!(Config::from_lookup(env(&v)).unwrap_err().contains("X_BEARER_TOKEN"));
+        v.push(("MVP_STREAM", "off"));
+        assert!(Config::from_lookup(env(&v)).is_ok(), "polling alone needs only the user keys");
     }
 }

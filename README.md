@@ -2,10 +2,18 @@
 
 One flow, nothing else:
 
-1. **Mention monitoring:** twitterapi.io (`GET /twitter/user/mentions`) finds posts that
-   mention the bot.
-2. **Read the post:** FxTwitter v2 (`GET https://api.fxtwitter.com/2/status/{id}`). If
-   FxTwitter cannot be reached, the text the mention feed returned is used.
+Everything on X goes through the official X API v2 and nothing else: no third-party
+readers or scrapers.
+
+1. **Mention monitoring:** the X Activity API, in real time.
+   - Subscriptions to `post.mention.create` and `post.reply.create` for the bot's user id
+     (a reply to one of the bot's posts is not a mention for X, so it has its own event).
+   - X pushes each event over the persistent stream `GET /2/activity/stream`.
+   - `GET /2/users/:id/mentions` runs as a backstop poll.
+2. **Read the post:**
+   - The command is read straight from the post X delivered.
+   - `GET /2/tweets/:id` reads the post again only when the delivered text is not a complete
+     command and may have been cut short (a long post delivered without its note text).
 3. **Parse the command:** case-insensitive, any word order.
    - Actions: `long`, `short`, `close`.
      when none is named.
@@ -22,32 +30,78 @@ One flow, nothing else:
    - `paper`: fills at the live touch from PopDEX's public book feed.
    - `live`: a signed market order from the trading agent; `close` is a reduce-only market
      order for the whole position.
-6. **Reply:** to the original post through the official X API (`POST /2/tweets`, OAuth 1.0a,
-   the bot account's own keys).
+6. **Reply:** to the original post through the X API (`POST /2/tweets`, OAuth 1.0a, the bot
+   account's own keys).
 
 Code: `crates/mvp` (Axum, Tokio), on top of `crates/popdex` (PopDEX client: signing,
 calldata cross-checked against viem, RPC with a send lock, REST, book feed).
+
+## Speed
+
+Built for the lowest latency from a mention to the trade and the reply:
+
+| Step | How |
+|---|---|
+| Mention arrives | Pushed by X over the Activity API stream as the event happens; no polling wait |
+| Read | From the pushed post; no extra request unless the text is incomplete |
+| Price | Already in memory from PopDEX's public book feed |
+| Balance and positions (live) | Already in memory from PopDEX's account channel; REST only as a fallback |
+| Order | Signed locally, sent, receipt checked every 50 ms. Leverage is set only when it changes. |
+| Reply | Sent as soon as the order is confirmed |
+| Many mentions | Different authors run in parallel; one author's commands keep their order |
+
+Measured in-process (release build, local stand-ins, `processing_time_per_mention`):
+
+| Percentile | Time per mention |
+|---|---|
+| p50 | about 4 ms |
+| p95 | about 5.6 ms |
+
+That covers the claim written and synced to disk, parse, resolve, a paper fill and a signed
+reply. The rest is the network:
+- how fast X pushes the event (not published by X; each pushed mention logs
+  `pushed N ms after it was posted`, measured from the time in the post id);
+- PopDEX confirmation;
+- the reply call.
+
+Run it on a server near these services rather than a home connection, and always with
+`--release`.
 
 ## Run
 
 Requires Rust stable. On macOS with an unaccepted Xcode licence, export
 `DEVELOPER_DIR=/Library/Developer/CommandLineTools` first.
 
+From the X Developer Console (an app on pay-per-use, ideally created by the bot account
+itself; see Costs), with the app's permissions set to Read and write:
+
 ```bash
-export TWITTERAPI_IO_KEY=...            # twitterapi.io API key
-export MVP_BOT_HANDLE=yourbot           # the bot's X handle, without @
-export MVP_ALLOWED_AUTHORS=1234567890   # numeric X user ids allowed to trade, comma separated
+export X_API_KEY=... X_API_SECRET=...           # the app's consumer key and secret
+export X_ACCESS_TOKEN=... X_ACCESS_SECRET=...   # the bot account's access token and secret
+export X_BEARER_TOKEN=...                       # the app's Bearer token (the stream accepts nothing else)
+export MVP_BOT_HANDLE=yourbot                   # the bot's X handle, without @
+export MVP_ALLOWED_AUTHORS=1234567890           # numeric X user ids allowed to trade, comma separated
 cargo run --release -p pinmaker-mvp
 ```
 
-That runs in paper mode with replies written to the log. Health:
-`curl http://127.0.0.1:8080/health`.
+That runs in paper mode with replies written to the log, with real-time mentions on.
+
+- **Account check:** at start `GET /2/users/me` reads the account the keys belong to. The
+  program refuses to start if it is not `MVP_BOT_HANDLE`.
+- **Subscriptions:** at start the program subscribes the app to mentions and replies for
+  the bot (tag `pinmaker-mvp`), or finds the subscriptions from an earlier run. They never
+  expire, and nothing has to be switched off on exit: the Activity API bills delivered
+  events, and with no stream open nothing is delivered. To retire the bot, list them with
+  `GET /2/activity/subscriptions` and delete each with
+  `DELETE /2/activity/subscriptions/:id`.
+- **Health:** `curl http://127.0.0.1:8080/health` shows whether the stream is connected and
+  the last handling time in ms.
 
 Posting replies publicly and executing live each need their own lock, on purpose:
 
 ```bash
-# public replies (official X API, the bot account's keys)
-export MVP_REPLY_MODE=post X_API_KEY=... X_API_SECRET=... X_ACCESS_TOKEN=... X_ACCESS_SECRET=...
+# public replies
+export MVP_REPLY_MODE=post
 export PINMAKER_X_ALLOW_POST=yourbot    # must equal MVP_BOT_HANDLE
 
 # live execution on PopDEX
@@ -64,11 +118,14 @@ part of this MVP: the web wizard that did it was removed. Agent keys cannot with
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TWITTERAPI_IO_KEY` | required | twitterapi.io key |
-| `MVP_BOT_HANDLE` | required | bot handle (mentions are looked up by name) |
+| `X_API_KEY`, `X_API_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_SECRET` | required | the app's keys and the bot account's tokens (OAuth 1.0a): mentions, post reads, subscriptions, replies |
+| `X_BEARER_TOKEN` | required with the stream | the app's Bearer token, for the Activity API stream |
+| `MVP_BOT_HANDLE` | required | bot handle; checked against the keys at start |
 | `MVP_ALLOWED_AUTHORS` | required | X user ids that may trade; everyone else is ignored |
-| `MVP_BOT_USER_ID` | none | the bot's own id (its posts are skipped) |
-| `MVP_POLL_MS` | `5000` | poll interval, at least 1000. Each twitterapi.io call costs at least $0.00015, so 5 s is about $2.60 a day when idle |
+| `MVP_BOT_USER_ID` | read from the keys | the bot's own id; only needed if `GET /2/users/me` cannot be reached at start |
+| `MVP_STREAM` | `on` | real-time mentions over the X Activity API stream (`off`: polling only) |
+| `MVP_STREAM_REPLIES` | `on` | also subscribe to replies addressed to the bot (`post.reply.create`) |
+| `MVP_POLL_MS` | `30000` with the stream, `3000` without | the backstop poll (or the only source with the stream off), at least 3000: X allows 300 mentions reads per 15 minutes per user. An empty poll returns no posts and so costs nothing |
 | `MVP_MAX_AGE_SECS` | `600` | older mentions are never executed |
 | `MVP_EXEC_MODE` | `paper` | `paper` or `live` |
 | `POPDEX_NETWORK` | `testnet` | `testnet` or `mainnet` |
@@ -78,15 +135,38 @@ part of this MVP: the web wizard that did it was removed. Agent keys cannot with
 | `MVP_MAX_TRADE_USD` | `100` | largest size per command |
 | `MVP_MAX_LEVERAGE` | `20` | leverage cap, never above the venue's maximum |
 | `MVP_REPLY_MODE` | `log` | `log` or `post` |
-| `X_API_KEY`, `X_API_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_SECRET` | none | post only |
 | `PINMAKER_X_ALLOW_POST` | unset (locked) | post only: must equal the bot handle |
 | `MVP_MODEL_URL` | none (model off) | e.g. `http://127.0.0.1:8090` |
 | `MVP_MODEL_MIN_CONFIDENCE` | `0.85` | below this a model answer is ignored |
 | `MVP_STATE_FILE` | `mvp-state.log` | ids of handled mentions; a restart never re-executes them |
 | `MVP_MARKETS_FILE` | `config/markets.toml` | PopDEX market specs |
 | `MVP_BIND` | `127.0.0.1:8080` | health endpoint |
-| `TWITTERAPI_IO_BASE`, `FXTWITTER_BASE`, `X_API_BASE` | the public hosts | for tests |
+| `X_API_BASE` | `https://api.x.com` | for tests |
 | `RUST_LOG` | `info` | log level |
+
+### Costs
+
+X pay-per-use prices, from X's pricing page (checked 2026-11-26; X can change them):
+
+| What | When | Price |
+|---|---|---|
+| A mention or reply pushed by the stream | every delivered event, from any author (the allowlist is applied after delivery) | $0.005 (billed as a post) |
+| A mention from the backstop poll | per post returned | $0.001 if the bot account owns the developer app (owned read), else $0.005 |
+| A post read by id | only for an incomplete command that may be cut short | $0.005 |
+| A reply | per command answered | $0.010 (a reply to a post that mentioned the bot) |
+| The account check | once per start | $0.010 |
+
+X bills a post once per 24-hour UTC window, so a mention seen by both the stream and the
+poll on the same day is billed once. Pay-per-use reads are capped at 3 million posts a
+month.
+
+### Needs a live test
+
+These follow X's documentation but have not been run against the real API yet:
+- creating the subscriptions with OAuth 1.0a user keys (the reference lists user tokens as
+  accepted for private events like mentions);
+- the real push delay of the stream (see the log line above);
+- whether a pushed long post carries its note text (if not, the read by id covers it).
 
 ### Optional model sidecar
 
@@ -105,15 +185,22 @@ back, every model answer counts as unsure and incomplete posts are refused.
 cargo test --workspace
 ```
 
-`crates/mvp/tests/flow.rs` runs the whole flow against stand-ins for twitterapi.io, FxTwitter,
-the X API (re-checking every OAuth signature) and the model:
+`crates/mvp/tests/flow.rs` runs the whole flow against a stand-in for the X API and the
+model. The stand-in re-checks every OAuth signature and Bearer token, and streams Activity
+API events in chunks. Covered:
 - the three examples above;
 - an author not on the list;
 - implied leverage and refusals;
 - model gating;
-- the FxTwitter fallback;
-- old posts;
-- no double execution after a restart.
+- the poll cursor (a start time first, then `since_id`) and waiting out a 429;
+- a post read by id only when it may be cut short, and the fallback when X cannot find it;
+- old posts, reposts and the bot's own posts;
+- no double execution after a restart or a repeated push;
+- parallel authors keeping each author's order;
+- subscriptions created once, with the user keys;
+- the stream: keep-alives, an event split across chunks, mention and reply events,
+  reconnecting with backfill, and stopping on a refused token;
+- the per-mention timing above.
 
 ## Behaviour worth knowing
 
@@ -121,9 +208,17 @@ the X API (re-checking every OAuth signature) and the model:
   the configured account; other authors are ignored without a reply.
 - **At most once per post:** its id is written and synced to `MVP_STATE_FILE` before anything
   is executed.
-- **Missed mentions:** each poll re-reads the last 60 seconds; the state file drops repeats.
-- **Authors must match:** if FxTwitter and twitterapi.io name different authors for one post,
-  nothing is executed.
+- **Missed mentions:** after a drop the stream reconnects with X's recommended backoff and
+  asks for the minutes it missed (up to 5); the backstop poll covers anything longer. The
+  state file drops repeats.
+- **Silent stream:** X sends a keep-alive at least every 20 s; after 30 s of silence the
+  connection is treated as dead and reopened.
+- **Age from the post id:** a post's age comes from its id (X ids carry their creation time),
+  so the `MVP_MAX_AGE_SECS` rule never depends on a date field's format.
+- **A refused token stops the stream** (401 or 403), and the backstop poll keeps running.
+- **Authors must match:** if a post read by id names a different author than the delivered
+  mention, nothing is executed.
+- **Rate limits:** a 429 on the poll pauses it until X's reset time.
 - **Stale prices:** an order is refused if the PopDEX price for the market is more than 15 s
   old.
 - **Replies are never retried,** so a reply can never be posted twice.
@@ -141,7 +236,8 @@ Everything below exists in full on the `m6-x` branch.
 | `crates/engine` (session actor, scheduler, paper queue model, kill switch, watchdog, estimates, stats) | Replaced by direct PopDEX execution, which is a shorter path for single trades |
 | `crates/store` (Postgres and in-memory store, encrypted agent keys, audit chain, X tables) | No database in scope; the state file covers at-most-once |
 | `crates/api` (HTTP API: sign-in, sessions, account, agents, X routes, simulator, CLI) | Extra endpoints out of scope; the MVP serves `GET /health` only |
-| `crates/x` (official X API mention polling, volume and stats commands, image cards, DM reports, linking, spend cap, dry run) | Mentions now come from twitterapi.io; only the OAuth signer was kept, in `crates/mvp/src/oauth1.rs` |
+| `crates/x` (volume and stats commands, image cards, DM reports, linking, spend cap, dry run) | Out of scope. Its OAuth signer and mentions polling live on in `crates/mvp/src/oauth1.rs` and `crates/mvp/src/xapi.rs` |
+| twitterapi.io (mention stream and poll) and FxTwitter (post reads), used by the first MVP build | Replaced by the official X API only: X's own licensed route, with real-time push |
 | `services/tv-feed` (TradingView reference sidecar) | Only the engine used it |
 | `config/fees.toml`, `config/estimate.toml`, `config/risk.toml` | Engine-only settings |
 | `tools/gen_vectors.py` | Generated parity vectors for the removed strategy core |
@@ -149,7 +245,7 @@ Everything below exists in full on the `m6-x` branch.
 
 | Disabled or limited | How |
 |---|---|
-| PopDEX client modules not on this path (wallet setup typed data, referral, MegaPop reads, the account WebSocket) | Kept as library code in `crates/popdex`, not called by the MVP |
+| PopDEX client modules not on this path (wallet setup typed data, referral, MegaPop reads) | Kept as library code in `crates/popdex`, not called by the MVP |
 
 | Kept on purpose | Why |
 |---|---|

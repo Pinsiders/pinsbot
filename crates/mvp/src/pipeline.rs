@@ -1,50 +1,69 @@
-//! The whole flow, one mention at a time:
-//! mention (twitterapi.io) -> claim -> read (FxTwitter) -> parse -> resolve -> execute
-//! (PopDEX) -> reply (official X API).
+//! The whole flow, per mention:
+//! mention (X Activity API stream, or the backstop poll of X's mentions timeline) -> claim ->
+//! parse -> resolve -> execute (PopDEX) -> reply (X API). X is the only source and the only
+//! destination.
+//!
+//! Built for speed:
+//! - Mentions from different authors run at the same time; one author's commands run in the
+//!   order they were posted (a per-author queue), so `long` then `close` never swap.
+//! - The command is read from the post X delivered. The post is read again by id
+//!   (`GET /2/tweets/:id`) only when that text is not a complete command and may have been
+//!   cut short (a long post delivered without its note text).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::command::{Action, parse};
-use crate::fx::FxClient;
 use crate::markets::Markets;
-use crate::mentions::{FeedError, MentionFeed, MentionRef};
+use crate::mentions::MentionRef;
 use crate::reply::Replier;
 use crate::resolve::{Resolver, leverage};
 use crate::state::ClaimLog;
 use crate::venues::{Fill, Venue, is_active};
+use crate::xapi::{Since, XApi, XError};
 
-/// Pages of 20 read per poll at most.
+/// Pages of 100 read per poll at most.
 const MAX_PAGES: usize = 5;
-/// Each poll re-reads this far back, so a mention indexed late is not missed; the claim log
-/// drops the repeats.
-const OVERLAP_SECS: i64 = 60;
+/// Longest wait for reading a post by id when it is needed.
+const READ_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Health {
     pub last_poll_ms: i64,
     pub last_error: Option<String>,
+    pub stream_connected: bool,
     pub handled: u64,
+    /// Time from a mention reaching this process to its reply being sent, last one.
+    pub last_handle_ms: Option<u64>,
 }
+
+type Job = (MentionRef, Option<oneshot::Sender<Option<String>>>);
 
 pub struct App {
     pub bot_handle: String,
-    pub bot_user_id: Option<String>,
+    /// The bot's numeric X id: whose mentions are read, and whose own posts are never
+    /// commands.
+    pub bot_user_id: String,
     pub allowed_authors: HashSet<String>,
     pub max_age_secs: i64,
     pub max_leverage: u32,
-    pub mentions: MentionFeed,
-    pub fx: FxClient,
+    pub x: Arc<XApi>,
     pub resolver: Resolver,
     pub popdex: Arc<dyn Venue>,
     pub markets: Markets,
     pub replier: Replier,
     pub claims: Mutex<ClaimLog>,
     pub health: Mutex<Health>,
-    /// Where the next poll starts (seconds since the epoch).
-    pub since_secs: Mutex<i64>,
+    /// Where the next poll starts: a time on start, then the newest mention id seen.
+    pub since: Mutex<Since>,
+    /// After a 429 the poll waits until X's reset time (ms since the epoch).
+    pub resume_at_ms: Mutex<i64>,
+    /// One queue per author, each drained by its own task.
+    pub queues: Mutex<HashMap<String, mpsc::UnboundedSender<Job>>>,
 }
 
 fn qty_words(q: f64) -> String {
@@ -80,48 +99,89 @@ impl App {
         pinmaker_popdex::ws::now_ms() / 1000
     }
 
-    /// One poll: read new mentions and handle each, oldest first. Returns how many were
-    /// handled (claimed).
-    pub async fn poll_once(&self) -> usize {
-        let since = *self.since_secs.lock().expect("since lock");
-        let started = Self::now_secs();
-        let batch = match self.mentions.since(since, MAX_PAGES).await {
+    /// Queues `m` on its author's queue and returns at once. The receiver yields the reply
+    /// text when the mention was claimed, None when it was skipped. Authors not on the list
+    /// get no queue.
+    pub fn dispatch(self: &Arc<Self>, m: MentionRef) -> oneshot::Receiver<Option<String>> {
+        let (done, rx) = oneshot::channel();
+        if !self.allowed_authors.contains(&m.author_id) {
+            if !m.author_id.is_empty() {
+                tracing::info!("mention {} from {} ignored: not an allowed author", m.id, m.author_id);
+            }
+            let _ = done.send(None);
+            return rx;
+        }
+        let mut queues = self.queues.lock().expect("queues lock");
+        let tx = queues.entry(m.author_id.clone()).or_insert_with(|| {
+            let (tx, mut jobs) = mpsc::unbounded_channel::<Job>();
+            let app = self.clone();
+            tokio::spawn(async move {
+                while let Some((m, done)) = jobs.recv().await {
+                    let r = app.handle(&m).await;
+                    if let Some(d) = done {
+                        let _ = d.send(r);
+                    }
+                }
+            });
+            tx
+        });
+        if let Err(mpsc::error::SendError((m, d))) = tx.send((m, Some(done))) {
+            tracing::error!("queue for {} is gone; mention {} not handled", m.author_id, m.id);
+            if let Some(d) = d {
+                let _ = d.send(None);
+            }
+        }
+        rx
+    }
+
+    /// One backstop poll: read the mentions newer than the cursor, dispatch each, wait for
+    /// all of them. Returns how many were handled (claimed).
+    pub async fn poll_once(self: &Arc<Self>) -> usize {
+        let now = pinmaker_popdex::ws::now_ms();
+        if now < *self.resume_at_ms.lock().expect("resume lock") {
+            return 0;
+        }
+        let since = self.since.lock().expect("since lock").clone();
+        let batch = match self.x.mentions(&self.bot_user_id, &since, MAX_PAGES).await {
             Ok(b) => b,
             Err(e) => {
-                if e == FeedError::OutOfCredits {
-                    tracing::error!("{e}: top up at twitterapi.io; polling continues but finds nothing");
+                if let XError::RateLimited { reset_ms } = &e {
+                    let until = reset_ms.unwrap_or(now + 60_000).max(now + 1_000);
+                    *self.resume_at_ms.lock().expect("resume lock") = until;
+                    tracing::warn!("mention poll rate limited by X; paused for {} s", (until - now) / 1000);
                 } else {
                     tracing::warn!("mention poll failed: {e}");
                 }
-                let mut h = self.health.lock().expect("health lock");
-                h.last_error = Some(e.to_string());
+                self.health.lock().expect("health lock").last_error = Some(e.to_string());
                 return 0;
             }
         };
+        if let Some(newest) = batch.last() {
+            *self.since.lock().expect("since lock") = Since::Id(newest.id.clone());
+        }
+        let pending: Vec<_> = batch.into_iter().map(|m| self.dispatch(m)).collect();
         let mut n = 0;
-        for m in batch {
-            if self.handle(&m).await.is_some() {
+        for rx in pending {
+            if matches!(rx.await, Ok(Some(_))) {
                 n += 1;
             }
         }
-        *self.since_secs.lock().expect("since lock") = started - OVERLAP_SECS;
         let mut h = self.health.lock().expect("health lock");
-        h.last_poll_ms = pinmaker_popdex::ws::now_ms();
+        h.last_poll_ms = now;
         h.last_error = None;
-        h.handled += n as u64;
         n
     }
 
     /// Handles one mention end to end. Returns the reply text when the mention was claimed
     /// (it is then never handled again), None when it was skipped.
     pub async fn handle(&self, m: &MentionRef) -> Option<String> {
-        let own = self.bot_user_id.as_deref() == Some(m.author_id.as_str()) || m.author_handle.eq_ignore_ascii_case(&self.bot_handle);
+        let started = Instant::now();
+        let own = self.bot_user_id == m.author_id || (!m.author_handle.is_empty() && m.author_handle.eq_ignore_ascii_case(&self.bot_handle));
         if own || m.repost {
             return None;
         }
         // Only listed accounts may trade; everyone else is ignored without a reply.
         if !self.allowed_authors.contains(&m.author_id) {
-            tracing::info!("mention {} from {} ignored: not an allowed author", m.id, m.author_id);
             return None;
         }
         match self.claims.lock().expect("claims lock").claim(&m.id) {
@@ -133,17 +193,27 @@ impl App {
             }
         }
 
-        // Read the post through FxTwitter; if that fails, fall back to the text the mention
-        // feed already returned (same post, so the command cannot change).
-        let (text, created) = match self.fx.status(&m.id).await {
-            Ok(p) if p.author_id.is_empty() || p.author_id == m.author_id => (p.text, p.created_secs.or(m.created_secs)),
-            Ok(p) => {
-                tracing::warn!("mention {}: author mismatch between twitterapi.io ({}) and FxTwitter ({}); not executing", m.id, m.author_id, p.author_id);
-                return Some(String::new());
-            }
-            Err(e) => {
-                tracing::warn!("mention {}: {e}; using the mention feed's text", m.id);
-                (m.text.clone(), m.created_secs)
+        // The fast path: the delivered text is the whole post, or already a complete
+        // command. Otherwise read the post by id (a long post can arrive cut short), falling
+        // back to the delivered text if X cannot be reached in time.
+        let fast = m.full_text || (!m.text.is_empty() && parse(&m.text).complete());
+        let (text, created) = if fast {
+            (m.text.clone(), m.created_secs)
+        } else {
+            match tokio::time::timeout(READ_WAIT, self.x.post(&m.id)).await {
+                Ok(Ok(p)) if p.author_id == m.author_id => (p.text, m.created_secs.or(p.created_secs)),
+                Ok(Ok(p)) => {
+                    tracing::warn!("mention {}: X now gives author {} instead of {}; not executing", m.id, p.author_id, m.author_id);
+                    return Some(String::new());
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("mention {}: could not read the post ({e}); using the delivered text", m.id);
+                    (m.text.clone(), m.created_secs)
+                }
+                Err(_) => {
+                    tracing::warn!("mention {}: reading the post took over {} s; using the delivered text", m.id, READ_WAIT.as_secs());
+                    (m.text.clone(), m.created_secs)
+                }
             }
         };
         if created.is_some_and(|c| Self::now_secs() - c > self.max_age_secs) {
@@ -152,11 +222,23 @@ impl App {
         }
 
         let reply = self.execute(&text).await;
+        let executed = started.elapsed();
         match self.replier.reply(&m.id, &reply).await {
             Ok(Some(id)) => tracing::info!("replied to {} with {id}", m.id),
             Ok(None) => {}
             Err(e) => tracing::warn!("reply to {} failed: {e}", m.id),
         }
+        let total = started.elapsed();
+        tracing::info!(
+            "mention {} handled in {} ms ({} ms to execute{})",
+            m.id,
+            total.as_millis(),
+            executed.as_millis(),
+            if fast { "" } else { ", post read by id" }
+        );
+        let mut h = self.health.lock().expect("health lock");
+        h.handled += 1;
+        h.last_handle_ms = Some(total.as_millis() as u64);
         Some(reply)
     }
 

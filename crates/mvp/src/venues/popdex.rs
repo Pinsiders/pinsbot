@@ -10,6 +10,7 @@ use alloy_primitives::Address;
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
 use pinmaker_popdex::calls::{self, Call};
+use pinmaker_popdex::feeds::{AccountEvent, PositionUpdate, spawn_account_feed};
 use pinmaker_popdex::rest::{RestClient, shared_budget};
 use pinmaker_popdex::rpc::{RpcClient, SendGate};
 use pinmaker_popdex::signer::{AgentSigner, GasParams, NonceClock};
@@ -35,6 +36,15 @@ fn check_notional(notional: f64, m: &MarketInfo) -> Result<(), String> {
 
 // -- live ----------------------------------------------------------------------------------
 
+/// What PopDEX's account channel last pushed, while connected. REST fills the gaps.
+#[derive(Debug, Default)]
+struct AccountView {
+    connected: bool,
+    available: Option<f64>,
+    /// Signed base quantity per symbol, for symbols pushed since the connection opened.
+    positions: HashMap<String, f64>,
+}
+
 pub struct PopdexLive {
     account: Address,
     signer: AgentSigner,
@@ -44,6 +54,9 @@ pub struct PopdexLive {
     nonce: Mutex<NonceClock>,
     /// Leverage this process last set per symbol (set again only when it changes).
     leverage: Mutex<HashMap<u16, u32>>,
+    /// One order at a time for the account, so nonces, leverage and positions stay in step.
+    ops: tokio::sync::Mutex<()>,
+    view: std::sync::Arc<Mutex<AccountView>>,
 }
 
 impl PopdexLive {
@@ -54,7 +67,67 @@ impl PopdexLive {
         let budget = shared_budget(700);
         let rest = RestClient::new(network, budget.clone()).map_err(|e| e.to_string())?;
         let rpc = RpcClient::new(network, budget, SendGate::from_env(network)).map_err(|e| e.to_string())?;
-        Ok(Self { account, signer: AgentSigner::new(key, account, network), rpc, rest, prices, nonce: Mutex::default(), leverage: Mutex::default() })
+        let view = std::sync::Arc::new(Mutex::new(AccountView::default()));
+        // Follow the account channel so the balance and positions are already in memory at
+        // trade time; without it every check goes to REST.
+        match spawn_account_feed(network, &[account]) {
+            Ok(mut rx) => {
+                let v = view.clone();
+                let symbol_side = |p: &PositionUpdate| if p.position_side == "Short" { -p.hold_qty } else { p.hold_qty };
+                tokio::spawn(async move {
+                    while let Some(ev) = rx.recv().await {
+                        let mut a = v.lock().expect("account view lock");
+                        match ev {
+                            AccountEvent::Status { connected, .. } => {
+                                a.connected = connected;
+                                if !connected {
+                                    // pushes may be missed while down: forget what we had
+                                    a.available = None;
+                                    a.positions.clear();
+                                }
+                            }
+                            AccountEvent::Balance { available_margin: Some(m), .. } => a.available = Some(m),
+                            AccountEvent::Position(p) => {
+                                let q = symbol_side(&p);
+                                a.positions.insert(p.symbol.clone(), q);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+            Err(e) => tracing::warn!("PopDEX account feed unavailable ({e}); balance and positions come from REST"),
+        }
+        Ok(Self {
+            account,
+            signer: AgentSigner::new(key, account, network),
+            rpc,
+            rest,
+            prices,
+            nonce: Mutex::default(),
+            leverage: Mutex::default(),
+            ops: tokio::sync::Mutex::new(()),
+            view,
+        })
+    }
+
+    async fn position(&self, symbol: &str) -> Result<f64, String> {
+        {
+            let a = self.view.lock().expect("account view lock");
+            if a.connected
+                && let Some(q) = a.positions.get(symbol)
+            {
+                return Ok(*q);
+            }
+        }
+        let positions = self.rest.positions(self.account).await.map_err(|e| e.to_string())?;
+        Ok(positions
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["symbol"].as_str() == Some(symbol))
+            .map(|p| if p["positionSide"].as_str() == Some("Short") { -num(&p["holdQty"]) } else { num(&p["holdQty"]) })
+            .sum())
     }
 
     /// Signs, sends, and waits briefly for the receipt. `Ok((hash, confirmed))`.
@@ -67,8 +140,9 @@ impl PopdexLive {
             Err(e) => return Err(e.to_string()),
         }
         let hash = tx.hash;
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+        // check often: the reply waits on this receipt
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
             if let Ok(Some(r)) = self.rpc.receipt(hash).await {
                 if r["status"].as_str() == Some("0x1") {
                     return Ok((format!("{hash}"), true));
@@ -100,11 +174,20 @@ impl Venue for PopdexLive {
     }
 
     async fn available_usd(&self) -> Result<f64, String> {
+        {
+            let a = self.view.lock().expect("account view lock");
+            if a.connected
+                && let Some(v) = a.available
+            {
+                return Ok(v);
+            }
+        }
         let b = self.rest.usdt_balance(self.account).await.map_err(|e| e.to_string())?;
         Ok(num(&b["available"]))
     }
 
     async fn open(&self, m: &MarketInfo, side: i8, usd: f64, leverage: u32) -> Result<Fill, String> {
+        let _one_at_a_time = self.ops.lock().await;
         let q = self.prices.quote(m.market.symbol(), now_ms())?;
         let px = q.touch(side);
         let (qty, notional) = size(usd, px, m.lot);
@@ -121,14 +204,8 @@ impl Venue for PopdexLive {
     }
 
     async fn close(&self, m: &MarketInfo) -> Result<Fill, String> {
-        let positions = self.rest.positions(self.account).await.map_err(|e| e.to_string())?;
-        let held: f64 = positions
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|p| p["symbol"].as_str() == Some(m.market.symbol()))
-            .map(|p| if p["positionSide"].as_str() == Some("Short") { -num(&p["holdQty"]) } else { num(&p["holdQty"]) })
-            .sum();
+        let _one_at_a_time = self.ops.lock().await;
+        let held = self.position(m.market.symbol()).await?;
         if held.abs() < m.lot / 2.0 {
             return Err(format!("there is no open {} position", m.market.name()));
         }
