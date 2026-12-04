@@ -1,58 +1,60 @@
-# Rehearsal: PINS hero ("Trade the tweet")
+# Rehearsal: PINS hero ("Trade the tweet"), Pinsider look
 
-Built with the Stageshow skill. The source of truth is `.claude/skills/stageshow/examples/redart-hero`
-(filmed there with `?capture=redart-hero`); this folder is its copy for the site, importing the
-kit files it needs from `components/kit` directly.
+Built with the Stageshow skill. The source of truth is `.claude/skills/stageshow/examples/pins-hero`
+(filmed there with `?capture=pins-hero`); this folder is its copy for the site. The two differ only
+in imports (the site takes kit files from `components/kit` one by one) and fonts (the playground
+loads the same Manrope and JetBrains Mono latin files locally; the site loads them through
+`next/font`).
 
-Started from: `examples/pinmaker-x` (this project's earlier X hero, itself from the `overlap` gold:
-a post page whole across with a gutter, fading at its foot, the `fade-crop` recipe, and a card in
-front over the page's side column). Replies arrive with `Collapse reveal="drop"` as in `ai-chat`.
+Started from: this project's earlier red X hero, itself from the `overlap` gold (a post page in a
+window, fading at its foot as in `fade-crop`, a card in front on the window's column line). Replies
+arrive with `Collapse reveal="drop"` as in `ai-chat`; the profit rolls with `Count` as in `story`.
 
-Changed: the product is PINS (formerly makrtakr; the film was made under that name). X's black ("Lights out") with its line and gray tokens, brand red
-only for the live clock and the bot's avatar (the logo), X blue for mentions, green for fills.
-Story: a big account (generic, not a real person or company) posts market-moving news; a clock on
-the post counts the seconds since; you reply right under it with `@pinsbot l10b50`;
-PINS answers with the fill, stamped "Filled at 0:03"; your PopDEX position comes forward
-over the side column. The second reply of an earlier draft was cut: it pushed the payoff into the
-fade (the calmer frame wins).
+Changed:
+- Look: the Pinsider pack (ui.pinsider.org). Violet on near-black, the window and the card in glass
+  with the pack's border, shadow and five drifting corner lights on the card, Manrope for words,
+  JetBrains Mono for figures and the token, radius-6 uppercase pills, one easing curve.
+- Colour, one per meaning: violet for PINS (the mention, the token's rules and captions, the
+  account, the card's border), green for the fill, the finished clock and the profit.
+- The token is the product: `@pinsbot l10b50` opens into its four parts, each with a glowing rule
+  and what it means (LONG, 10X, BTC, $50), staggered 90ms apart.
+- The window gained X's side column (filler), and the card sits over it on the thread's column line
+  with its right edge on the window's: one 24px gutter around the composition.
 
-Beats: open on the big post (0 s); clock 0:01, your reply drops (1.3 s); clock 0:02 (2 s); clock
-0:03 and the bot's reply drops, the clock's dot turns green (3 s); the position card comes forward
-(3.6 s); hold. Plays once in view, about 6.4 s; the poster is the final frame.
+Story: a big account (generic) posts market-moving news; a clock on the post counts the seconds;
+you reply under it with one token; the token reads as four; PINS answers with the fill, stamped
+"Filled at 0:03"; your PopDEX position comes forward and its profit rolls in.
+
+Beats: open on the post (0 s); clock 0:01, your reply drops (1.2 s); the token opens (2.0 s); clock
+0:02 (2.9 s); clock 0:03, the fill drops, the clock turns green (3.9 s); the card comes forward
+(4.6 s); the profit rolls to +$1.84 (5.5 s); hold. Plays once in view, about 8 s. The poster
+(reduced motion, screenshots) is the final frame.
 
 Captured:
-- Widths: 960 wide (filmed at the playground's default and at 1280 on the site) and 390 (compact
-  design, 358 x 640: the thread only, no side column or card).
-- Look: dark only (the site has one theme).
+- Widths: 648 x 580 (the playground default, and at 1280 on the site, where the column is about
+  640 wide) and 390 (the compact design, 358 x 700: one column, the card full width at the foot,
+  no sparkline). The compact design starts below 540px of container.
+- Look: dark only.
 
-Gate: `rehearsal passed` on the wide run and the 390 run in the playground.
+Gate: `rehearsal passed` with no lines at all, wide and 390, in the playground.
 
 Film lines fixed on the way:
-- `framing` and `uneven gutters` on the side panel: it now runs off the page's foot (a bleed under
-  the fade) instead of ending just short of it.
-- `touching` between the big post's text and its top row: the clock's digits used `Count`, whose
-  digit strips extend the row's box; the clock now uses `Roll`, and the row has a fixed height.
-- `framing` on the cut second reply (real words under the crop): the second reply was removed.
-- `layout` on the page's last filler reply: the page is now tall enough for its filler.
-- `steps in its box` on the clock, on the site only: the demo's wrapper rose in with a transform
-  as the page loaded. It now fades in without moving (`.rh-fade`); its own story is the motion.
+- jump, steps in its box, settle snap at 3.2 s: the playground's Google Fonts `@import` arrived
+  after the film started and swapped the faces mid-run. The fonts are now local in the playground
+  and self-hosted by next/font in the site.
+- framing: the card ended 12px short of the stage's right edge. It is now 200 wide, its right edge
+  on the window's.
+- uneven gutters, framing (phone): before the replies opened, the phone window stopped short of
+  the foot, then ran a sliver past it. The compact window now always runs well past, under the fade,
+  and there are seven filler replies.
+- settle snap (phone, 0.8px): the reply body was sized to its content, so it widened as the token
+  opened. It now takes the row's width. Line boxes are whole pixels throughout.
 
-Still reported on the site, judged false positives:
-- `kit override` on `.ss-avatar`: Tailwind's preflight (`*, ::before, ::after { box-sizing;
-  border }`) matches every element on the page, and the check exempts kit CSS only by file path.
-  The kit neutralizes host resets inside stages (`:where(.ss-stage, .ss-stage *) { border-width:
-  revert-layer; ... }`); nothing on the site restyles the avatar. Same as the earlier pinmaker-x host.
-- A hydration notice while filming only: the film script tags the stage before React hydrates. A
-  normal load has none.
-- `401` on `/api/me`: the page asks whether a wallet is signed in; signed out is the answer.
-
-Assumptions: the reply text is the bot's real fill reply; the price and size are illustrative and
-consistent ($50 at ~61,240 floors to 0.0008 BTC on PopDEX's 0.0001 lot). "2.4M views" only tells the viewer the account
-is big.
-
-Not checked: Safari and Firefox (Chrome only), Windows forced colors, a fresh-eye review by a
-second reviewer.
-
-Update 2026-12-02: the words changed for PINS (handle, turbo token, PopDEX in the reply and the
-card). The film was not re-run after this change; the strings are about the same width, but
-`--gate` should be run again before the next release.
+Not checked, or checked only partly:
+- On the site the film samples at about 32 ms (dev-mode React beside the grid canvas and the glass
+  blur), so motion lines there are not conclusive; the motion was judged in the playground. The
+  site run's "kit override: .ss-avatar" is the check misreading Next's bundled CSS (it cannot tell
+  the kit's own stylesheet from the page's); the playground, where it can, has no such line.
+- The film tool adds an attribute before React hydrates, so a site run logs a hydration warning
+  that a visitor never gets.
+- Light theme, right-to-left, and a production build were not filmed.

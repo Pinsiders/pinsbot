@@ -22,20 +22,20 @@ function Example({ text, what }: { text: string; what: string }) {
     }
   };
   return (
-    <li className="flex flex-col gap-3 rounded-2xl border border-line bg-surface p-4 transition hover:border-[#3a3d42] sm:flex-row sm:items-center">
-      <div className="min-w-0 flex-1">
-        <p className="truncate font-mono text-[15px] text-bone">{text}</p>
+    <li className="glass-light relative flex flex-col gap-3 rounded-2xl border border-white/[0.08] bg-[rgba(20,21,26,0.5)] p-4 backdrop-blur-xl transition-colors hover:border-brand-soft/40 sm:flex-row sm:items-center">
+      <div className="relative min-w-0 flex-1">
+        <p className="truncate font-mono text-[15px] font-bold text-fg">{text}</p>
         <p className="mt-1 text-[13px] text-muted">{what}</p>
       </div>
-      <div className="flex shrink-0 gap-2">
-        <button type="button" onClick={copy} className="h-8 rounded-full border border-line px-3.5 text-[13px] font-bold text-fg transition hover:bg-white/[0.06]">
+      <div className="relative flex shrink-0 gap-2">
+        <button type="button" onClick={copy} className="pd-btn pd-btn--ghost pd-btn--sm">
           {copied ? 'Copied' : 'Copy'}
         </button>
         <a
           href={`https://x.com/intent/post?text=${encodeURIComponent(text)}`}
           target="_blank"
           rel="noopener noreferrer"
-          className="inline-flex h-8 items-center rounded-full bg-bone px-3.5 text-[13px] font-bold text-ink transition hover:bg-white"
+          className="pd-btn pd-btn--soft pd-btn--sm"
         >
           Post on X
         </a>
@@ -59,8 +59,8 @@ function CodeGrid({ rows }: { rows: [string, string][] }) {
   return (
     <ul className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
       {rows.map(([code, market]) => (
-        <li key={code} className="flex items-center justify-between gap-3 rounded-xl border border-line bg-ink/60 px-3 py-2">
-          <span className="font-mono text-[15px] font-bold text-bone">{code}</span>
+        <li key={code} className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-[rgba(20,21,26,0.5)] px-3 py-2 backdrop-blur-md">
+          <span className="font-mono text-[15px] font-bold text-brand-tint">{code}</span>
           <span className="truncate text-[13px] text-muted">{market}</span>
         </li>
       ))}
@@ -82,7 +82,7 @@ export function Commands({ bot, min, codes }: { bot: string; min: number; codes:
   const groups = codes ? [...new Set(codes.ttc.map(([, , g]) => g))] : [];
   return (
     <section id="commands" className="scroll-mt-24">
-      <SectionTitle eyebrow="Commands" title="Copy one, or post it straight to X.">
+      <SectionTitle eyebrow="Commands" title={<>Copy one, or <em>post</em> it straight to X</>}>
         Each one is a complete trade. Under a big account&apos;s post, reply with the same words.
       </SectionTitle>
       <ul className="grid gap-3">
@@ -91,14 +91,14 @@ export function Commands({ bot, min, codes }: { bot: string; min: number; codes:
         ))}
       </ul>
 
-      <div className="mt-10 rounded-3xl border border-line bg-surface p-5 sm:p-6">
-        <h3 className="text-[17px] font-bold text-white">Read by position</h3>
+      <div className="mt-10 rounded-[22px] border border-white/[0.08] bg-[rgba(20,21,26,0.55)] p-5 shadow-card backdrop-blur-xl sm:p-7">
+        <h3 className="text-[17px] font-bold text-fg">Read by position</h3>
         <p className="mt-1 text-[14px] text-muted">
           The action letter always comes first, so every token means exactly one thing. These read differently from how they may look:
         </p>
         <ul className="mt-4 grid gap-2 sm:grid-cols-2">
           {BY_POSITION.map(([cmd, means, other]) => (
-            <li key={cmd} className="flex flex-wrap items-baseline gap-x-2 rounded-xl border border-line bg-ink/60 px-3 py-2 text-[14px]">
+            <li key={cmd} className="flex flex-wrap items-baseline gap-x-2 rounded-xl border border-white/[0.07] bg-ink/50 px-3 py-2 text-[14px]">
               <Code>{cmd}</Code>
               <span className="text-fg">{means}</span>
               <span className="text-muted">· {other}</span>
@@ -109,24 +109,24 @@ export function Commands({ bot, min, codes }: { bot: string; min: number; codes:
 
       <div id="codes" className="mt-10 scroll-mt-24 space-y-8">
         <div>
-          <h3 className="text-[17px] font-bold text-white">Crypto Tag Codes (CTC)</h3>
+          <h3 className="text-[17px] font-bold text-fg">Crypto Tag Codes (CTC)</h3>
           <p className="mb-4 mt-1 text-[14px] text-muted">One letter for the best-known coins. Every other coin on PopDEX trades by its symbol.</p>
-          {codes ? <CodeGrid rows={codes.ctc} /> : <div className="h-40 animate-pulse rounded-2xl bg-surface-2" />}
+          {codes ? <CodeGrid rows={codes.ctc} /> : <div className="h-40 animate-pulse rounded-2xl bg-surface-2/60" />}
         </div>
         <div>
-          <h3 className="text-[17px] font-bold text-white">TradFi Tag Codes (TTC)</h3>
+          <h3 className="text-[17px] font-bold text-fg">TradFi Tag Codes (TTC)</h3>
           <p className="mb-4 mt-1 text-[14px] text-muted">Stocks, indices and commodities. In the long form, write the symbol for AAVE, AMZN and ANT: a, an and at are English words there.</p>
           {codes ? (
             <div className="space-y-5">
               {groups.map((g) => (
                 <div key={g}>
-                  <p className="mb-2 text-[12px] font-bold uppercase tracking-[0.16em] text-fg">{g}</p>
+                  <p className="pd-caption mb-2">{g}</p>
                   <CodeGrid rows={codes.ttc.filter(([, , group]) => group === g).map(([c, m]) => [c, m])} />
                 </div>
               ))}
             </div>
           ) : (
-            <div className="h-64 animate-pulse rounded-2xl bg-surface-2" />
+            <div className="h-64 animate-pulse rounded-2xl bg-surface-2/60" />
           )}
         </div>
       </div>

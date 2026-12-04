@@ -6,10 +6,10 @@ import { Code, SectionTitle } from './ui';
 
 function Item({ q, children }: { q: string; children: ReactNode }) {
   return (
-    <details className="group rounded-2xl border border-line bg-surface open:bg-surface-2">
+    <details className="group rounded-2xl border border-white/[0.08] bg-[rgba(20,21,26,0.5)] backdrop-blur-xl transition-colors open:border-brand-soft/35 open:bg-[rgba(20,21,26,0.72)]">
       <summary className="flex cursor-pointer list-none items-center justify-between gap-4 p-4 font-semibold text-fg sm:p-5 [&::-webkit-details-marker]:hidden">
         {q}
-        <span className="grid size-6 shrink-0 place-items-center rounded-full border border-line text-muted transition group-open:rotate-45" aria-hidden>
+        <span className="grid size-6 shrink-0 place-items-center rounded-[7px] border border-line-2 text-muted transition duration-300 ease-pd group-open:rotate-45 group-open:border-brand-soft/50 group-open:text-brand-tint" aria-hidden>
           +
         </span>
       </summary>
@@ -21,7 +21,7 @@ function Item({ q, children }: { q: string; children: ReactNode }) {
 export function Faq({ fee, min }: { fee: string | null; min: number }) {
   return (
     <section id="faq" className="scroll-mt-24">
-      <SectionTitle eyebrow="Questions" title="Before you connect." />
+      <SectionTitle eyebrow="Questions" title={<>Before you <em>connect</em></>} />
       <div className="grid gap-3">
         <Item q="What does it cost?">
           {fee ? (

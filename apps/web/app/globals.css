@@ -2,8 +2,31 @@
 @tailwind components;
 @tailwind utilities;
 
+/* PINS in the Pinsider look: the popdex-ui pack (ui.pinsider.org), its tokens, backdrop, glass
+   cards with drifting corner lights, pills, buttons and one easing curve. Manrope and JetBrains
+   Mono come from next/font as --font-sans and --font-mono (app/layout.tsx). */
+
 :root {
   color-scheme: dark;
+  --bg: #0b0b0d;
+  --panel: #141518;
+  --panel-2: #1b1c20;
+  --line: #26272c;
+  --line-2: #34363c;
+  --text: #f4f4f6;
+  --muted: #a0a3a7;
+  --dim: #6c6f75;
+  --brand: #4d42fc;
+  --brand-hover: #645aff;
+  --brand-soft: #8077ff;
+  --brand-tint: #bdb9ff;
+  --brand-deep: #201c5c;
+  --success: #17a781;
+  --success-light: #5fd1b3;
+  --error: #f03277;
+  --warning: #f5c46b;
+  --ring: 0 0 0 3px rgba(128, 119, 255, 0.28);
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 html {
@@ -12,27 +35,23 @@ html {
 
 html,
 body {
+  background: var(--bg);
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
   /* nothing decorative may widen the page */
   overflow-x: clip;
 }
 
-body {
-  /* X's black, and the red glow of the bot's banner, top right */
-  background:
-    radial-gradient(720px 480px at 100% -6%, rgba(255, 26, 31, 0.34), transparent 62%),
-    radial-gradient(900px 620px at 92% -12%, rgba(120, 0, 10, 0.4), transparent 70%),
-    #000;
-  background-attachment: fixed;
-}
-
 ::selection {
-  background: rgba(217, 20, 30, 0.55);
+  background: rgba(128, 119, 255, 0.45);
   color: #fff;
 }
 
 :focus-visible {
-  outline: 2px solid #ef2b2f;
-  outline-offset: 2px;
+  outline: none;
+  box-shadow: var(--ring);
+  border-radius: 6px;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -47,56 +66,465 @@ body {
   }
 }
 
-/* -- entrance and ambient motion (all off under reduced motion, above) ---------------------- */
+/* -- backdrop: the 48px grid and the violet ambient light, fixed to the screen ---------------- */
 
-/* the hero's copy rises in once, word group by word group */
-@keyframes rh-rise {
-  from {
-    opacity: 0;
-    transform: translateY(14px);
+.pd-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+  background-size: 48px 48px;
+}
+
+.pd-backdrop::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(40% 45% at 38% 42%, rgba(77, 66, 252, 0.22), transparent 70%),
+    radial-gradient(30% 35% at 66% 60%, rgba(100, 90, 255, 0.16), transparent 70%),
+    radial-gradient(22% 25% at 58% 30%, rgba(240, 50, 119, 0.07), transparent 70%),
+    radial-gradient(35% 35% at 100% 100%, rgba(100, 90, 255, 0.1), transparent 70%),
+    linear-gradient(180deg, rgba(11, 11, 13, 0.1), rgba(11, 11, 13, 0.85));
+}
+
+/* the hero's live grid (HeroGrid): one canvas over the backdrop, lighting its lines */
+.hero-grid {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  pointer-events: none;
+  /* one canvas pixel per css px: its 1px lines stay as sharp as the backdrop's */
+  image-rendering: pixelated;
+}
+
+/* -- glass card and its five drifting corner lights ------------------------------------------ */
+
+.pd-card {
+  position: relative;
+  overflow: hidden;
+  border-radius: 22px;
+  background: rgba(20, 21, 26, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 30px 90px -30px rgba(77, 66, 252, 0.35),
+    0 24px 48px -24px rgba(0, 0, 0, 0.7);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+}
+
+.pd-card > *:not(.pd-bokeh) {
+  position: relative;
+  z-index: 1;
+}
+
+.pd-card--brand {
+  border-color: rgba(128, 119, 255, 0.4);
+}
+
+.pd-card--success {
+  border-color: rgba(23, 167, 129, 0.4);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 30px 90px -30px rgba(23, 167, 129, 0.35),
+    0 24px 48px -24px rgba(0, 0, 0, 0.7);
+}
+
+.pd-bokeh {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.pd-bokeh span {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(var(--blur, 18px));
+  background: radial-gradient(circle, var(--c1) 0%, var(--c2) 55%, transparent 72%);
+  animation: pd-bokeh var(--t, 12s) ease-in-out infinite alternate;
+  animation-delay: var(--delay, 0s);
+  will-change: transform;
+}
+
+.pd-bokeh span:nth-child(1) { --c1: rgba(128, 119, 255, 0.32); --c2: rgba(77, 66, 252, 0.1); --blur: 34px; --t: 14s; width: 260px; height: 260px; left: -70px; top: -110px; }
+.pd-bokeh span:nth-child(2) { --c1: rgba(189, 185, 255, 0.22); --c2: rgba(128, 119, 255, 0.06); --blur: 18px; --t: 11s; --delay: -4s; width: 120px; height: 120px; left: 60%; top: -70px; }
+.pd-bokeh span:nth-child(3) { --c1: rgba(100, 90, 255, 0.28); --c2: rgba(77, 66, 252, 0.08); --blur: 30px; --t: 16s; --delay: -7s; width: 220px; height: 220px; right: -80px; bottom: -100px; }
+.pd-bokeh span:nth-child(4) { --c1: rgba(240, 50, 119, 0.14); --c2: rgba(240, 50, 119, 0.03); --blur: 26px; --t: 13s; --delay: -2s; width: 140px; height: 140px; right: -40px; top: 40%; }
+.pd-bokeh span:nth-child(5) { --c1: rgba(189, 185, 255, 0.2); --c2: rgba(128, 119, 255, 0.05); --blur: 14px; --t: 9s; --delay: -5s; width: 70px; height: 70px; left: -20px; bottom: 6%; }
+.pd-card--success .pd-bokeh span:nth-child(1) { --c1: rgba(23, 167, 129, 0.34); --c2: rgba(23, 167, 129, 0.08); }
+.pd-card--success .pd-bokeh span:nth-child(3) { --c1: rgba(95, 209, 179, 0.26); --c2: rgba(23, 167, 129, 0.06); }
+.pd-card--success .pd-bokeh span:nth-child(4) { --c1: rgba(23, 167, 129, 0.16); --c2: rgba(23, 167, 129, 0.03); }
+
+@keyframes pd-bokeh {
+  0% { transform: translate(0, 0) scale(1); opacity: 0.85; }
+  50% { opacity: 1; }
+  100% { transform: translate(28px, 20px) scale(1.1); opacity: 0.8; }
+}
+
+/* glass that catches the light under the pointer (GlassLight), mouse only */
+.glass-light {
+  isolation: isolate;
+}
+
+.glass-light::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 160ms ease;
+  background: radial-gradient(260px circle at var(--glass-x, 50%) var(--glass-y, 50%), rgba(189, 185, 255, 0.13), transparent 70%);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .glass-light:hover::before {
+    opacity: 1;
   }
-  to {
+}
+
+/* -- type ------------------------------------------------------------------------------------ */
+
+.pd-display {
+  font-size: clamp(28px, 4vw, 44px);
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+
+.pd-display em,
+.pd-title em {
+  font-style: normal;
+  color: var(--brand-soft);
+}
+
+.pd-title {
+  font-size: clamp(24px, 2.8vw, 34px);
+  font-weight: 700;
+  line-height: 1.18;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+.pd-body {
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.pd-caption {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+
+.pd-stat {
+  font-family: var(--font-mono);
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* -- pills and inline code ------------------------------------------------------------------- */
+
+.pd-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  line-height: 1.2;
+  white-space: nowrap;
+  color: var(--brand-tint);
+  background: rgba(128, 119, 255, 0.14);
+  border: 1px solid rgba(128, 119, 255, 0.28);
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pd-pill--muted { color: var(--dim); background: transparent; border-color: var(--line-2); }
+.pd-pill--success { color: var(--success-light); background: rgba(23, 167, 129, 0.12); border-color: rgba(23, 167, 129, 0.35); }
+.pd-pill--error { color: var(--error); background: rgba(240, 50, 119, 0.12); border-color: rgba(240, 50, 119, 0.35); }
+
+/* the live dot a pill can lead with */
+.pd-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  box-shadow: 0 0 0 0 currentColor;
+  animation: pd-live 1.6s ease-out infinite;
+}
+
+@keyframes pd-live {
+  0% { box-shadow: 0 0 0 0 rgba(128, 119, 255, 0.6); }
+  100% { box-shadow: 0 0 0 6px rgba(128, 119, 255, 0); }
+}
+
+.pd-code {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  white-space: nowrap;
+  color: var(--brand-tint);
+  background: rgba(128, 119, 255, 0.14);
+  border: 1px solid rgba(128, 119, 255, 0.3);
+  border-radius: 6px;
+  padding: 1px 6px;
+}
+
+.pd-code--green { color: var(--success-light); background: rgba(23, 167, 129, 0.14); border-color: rgba(23, 167, 129, 0.4); }
+
+/* -- buttons: radius 12, one violet primary, a ghost beside it -------------------------------- */
+
+.pd-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  white-space: nowrap;
+  border: 0;
+  border-radius: 12px;
+  background: var(--brand);
+  color: #fff;
+  font-weight: 700;
+  font-size: 15px;
+  padding: 12px 22px;
+  cursor: pointer;
+  text-decoration: none;
+  box-shadow: 0 8px 24px -10px rgba(77, 66, 252, 0.8);
+  transition:
+    background 160ms ease,
+    transform 120ms ease,
+    opacity 160ms ease,
+    box-shadow 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease;
+}
+
+.pd-btn:hover { background: var(--brand-hover); box-shadow: 0 10px 28px -10px rgba(100, 90, 255, 0.9); }
+.pd-btn:active { transform: translateY(1px); }
+.pd-btn:focus-visible { outline: none; box-shadow: var(--ring); border-radius: 12px; }
+.pd-btn:disabled { opacity: 0.6; cursor: default; }
+.pd-btn--sm { padding: 8px 14px; font-size: 14px; border-radius: 10px; }
+.pd-btn--lg { padding: 14px 24px; font-size: 16px; }
+.pd-btn--ghost { background: transparent; color: var(--muted); box-shadow: none; border: 1px solid var(--line-2); }
+.pd-btn--ghost:hover { color: #fff; border-color: var(--brand-soft); background: rgba(77, 66, 252, 0.08); box-shadow: none; }
+/* a quieter violet for an action repeated down a list, where only one primary may stand */
+.pd-btn--soft { background: rgba(128, 119, 255, 0.16); color: var(--brand-tint); box-shadow: inset 0 0 0 1px rgba(128, 119, 255, 0.3); }
+.pd-btn--soft:hover { background: var(--brand); color: #fff; box-shadow: 0 8px 24px -10px rgba(77, 66, 252, 0.8); }
+.pd-btn--danger { background: transparent; color: var(--error); box-shadow: none; border: 1px solid rgba(240, 50, 119, 0.4); }
+.pd-btn--danger:hover { background: rgba(240, 50, 119, 0.1); box-shadow: none; }
+
+/* -- hairline progress ----------------------------------------------------------------------- */
+
+.pd-track { height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.pd-fill { position: relative; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--brand), var(--brand-soft)); box-shadow: 0 0 12px rgba(128, 119, 255, 0.7); transition: width 800ms var(--ease); }
+.pd-fill--green { background: linear-gradient(90deg, #128a6a, #17a781 60%, #5fd1b3); box-shadow: 0 0 12px rgba(23, 167, 129, 0.7); }
+
+/* -- the lock-up: [mark] Pinsider /PINS ------------------------------------------------------ */
+
+.pd-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-decoration: none;
+}
+
+.pd-brand .brand-mark { height: 24px; width: auto; color: var(--text); }
+.pd-brand .wordmark { font-size: 21px; font-weight: 800; line-height: 24px; letter-spacing: -0.02em; color: var(--text); }
+.pd-brand .section { font-size: 15px; font-weight: 600; letter-spacing: 0.01em; color: var(--brand-soft); padding-top: 2px; }
+
+@media (max-width: 640px) {
+  .pd-brand .brand-mark { height: 20px; }
+  .pd-brand .wordmark { font-size: 18px; line-height: 20px; }
+  .pd-brand .section { font-size: 13px; }
+}
+
+/* -- motion: the pack's rise, staggered in 70ms steps ----------------------------------------- */
+
+@keyframes pd-rise {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: none; }
+}
+
+.pk-enter {
+  animation: pd-rise 600ms var(--ease) both;
+  animation-delay: calc(var(--enter, 0) * 70ms);
+}
+
+/* sections rise in once as they come into view (Reveal): each child in its turn */
+.pk-reveal > * {
+  opacity: 0;
+  transform: translateY(14px);
+  transition:
+    opacity 600ms var(--ease),
+    transform 600ms var(--ease);
+  transition-delay: calc(var(--i, 0) * 70ms);
+}
+
+.pk-reveal[data-in] > * {
+  opacity: 1;
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pk-reveal > * {
     opacity: 1;
     transform: none;
   }
 }
 
-.rh-rise {
-  animation: rh-rise 700ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
-  animation-delay: calc(var(--d, 0) * 90ms);
+/* -- the hero -------------------------------------------------------------------------------- */
+
+.pk-hero {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  gap: 40px;
+  align-items: center;
+  padding: 40px 0 64px;
 }
 
-/* the demo fades in without moving: its own story is the motion */
-@keyframes rh-fade {
-  from {
-    opacity: 0;
+/* two of the backdrop's lights, fainter and fixed to the section: behind the demo, behind the title */
+.pk-hero::before {
+  content: '';
+  position: absolute;
+  inset: -40px 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(40% 50% at 74% 50%, rgba(77, 66, 252, 0.16), transparent 70%),
+    radial-gradient(30% 40% at 16% 34%, rgba(100, 90, 255, 0.08), transparent 70%);
+}
+
+.pk-hero__copy {
+  max-width: 600px;
+}
+
+.pk-hero__title {
+  font-size: clamp(52px, 7vw, 84px);
+  font-weight: 800;
+  line-height: 0.98;
+  letter-spacing: -0.04em;
+  text-wrap: balance;
+}
+
+/* the accent word, underlined by the token's own violet rule, drawn after the title lands */
+.pk-hero__title em {
+  position: relative;
+  font-style: normal;
+  color: var(--brand-soft);
+  white-space: nowrap;
+}
+
+.pk-hero__title em::after {
+  content: '';
+  position: absolute;
+  left: 0.04em;
+  right: 0.04em;
+  bottom: -0.06em;
+  height: 0.07em;
+  min-height: 3px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--brand), var(--brand-soft));
+  box-shadow: 0 0 18px rgba(128, 119, 255, 0.75);
+  transform: scaleX(0);
+  transform-origin: left center;
+  animation: pk-rule 700ms var(--ease) 520ms forwards;
+}
+
+@keyframes pk-rule {
+  to { transform: scaleX(1); }
+}
+
+.pk-hero__show {
+  width: 100%;
+  max-width: 648px;
+  justify-self: center;
+}
+
+@media (min-width: 1100px) {
+  .pk-hero {
+    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+    gap: 48px;
+    padding: 72px 0 88px;
+  }
+  .pk-hero__show {
+    justify-self: end;
   }
 }
 
-.rh-fade {
-  animation: rh-fade 800ms ease both;
-  animation-delay: calc(var(--d, 0) * 90ms);
-}
-
-/* the banner's red glow, drifting slowly behind the hero */
-@keyframes rh-drift {
-  from {
-    transform: translate3d(-4%, -2%, 0) scale(1);
-  }
-  to {
-    transform: translate3d(5%, 3%, 0) scale(1.08);
+@media (max-width: 640px) {
+  .pk-hero {
+    gap: 32px;
+    padding: 20px 0 40px;
   }
 }
 
-.rh-glow {
-  animation: rh-drift 14s ease-in-out infinite alternate;
+@media (prefers-reduced-motion: reduce) {
+  .pk-hero__title em::after {
+    transform: none;
+  }
 }
 
-/* replies people post, sliding by under the hero */
+/* the hero's figures: caption, rolling value, a sub-line, split by hairlines */
+.pk-figures {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: 1px solid var(--line);
+}
+
+.pk-figures > div {
+  min-width: 0;
+  padding: 14px 16px 0;
+}
+
+.pk-figures > div + div {
+  border-left: 1px solid var(--line);
+}
+
+.pk-figures > div:first-child {
+  padding-left: 0;
+}
+
+.pk-figures dd {
+  white-space: nowrap;
+}
+
+/* phones: the figures alone, a size down, without their sub-lines (Pinsider's rule) */
+@media (max-width: 480px) {
+  .pk-figures > div {
+    padding: 12px 12px 0;
+  }
+  .pk-figures .pd-stat {
+    font-size: 20px;
+  }
+  .pk-figures__sub {
+    display: none;
+  }
+}
+
+/* -- replies sliding by under the hero ------------------------------------------------------- */
+
 @keyframes rh-marquee {
-  to {
-    transform: translateX(-50%);
-  }
+  to { transform: translateX(-50%); }
 }
 
 .rh-marquee {
@@ -104,26 +532,27 @@ body {
 }
 
 .rh-marquee__track {
-  animation: rh-marquee 48s linear infinite;
+  animation: rh-marquee 52s linear infinite;
 }
 
 .rh-marquee:hover .rh-marquee__track {
   animation-play-state: paused;
 }
 
-/* the template's words arrive left to right, each underline drawing after its word */
+/* -- the template: each part rises in, its rule drawing after it ----------------------------- */
+
 .rh-template .rh-part {
   opacity: 0;
   transform: translateY(10px);
   transition:
-    opacity 500ms ease,
-    transform 600ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    opacity 500ms var(--ease),
+    transform 600ms var(--ease);
   transition-delay: calc(var(--i) * 110ms);
 }
 
 .rh-template .rh-rule {
   transform: scaleX(0);
-  transition: transform 600ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: transform 600ms var(--ease);
   transition-delay: calc(var(--i) * 110ms + 180ms);
 }
 
@@ -136,7 +565,8 @@ body {
   transform: none;
 }
 
-/* the usual way crawls; the reply is done at once */
+/* -- the usual way crawls; the reply is done at once ----------------------------------------- */
+
 .rh-speed .rh-step {
   opacity: 0.35;
   transition: opacity 400ms ease;
@@ -156,7 +586,7 @@ body {
 }
 
 .rh-speed .rh-bar--fast {
-  transition: width 500ms cubic-bezier(0.2, 0.8, 0.2, 1) 300ms;
+  transition: width 500ms var(--ease) 300ms;
 }
 
 .rh-speed[data-in] .rh-bar {

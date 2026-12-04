@@ -1,29 +1,34 @@
 /** @type {import('tailwindcss').Config} */
-// PINS's look, in step with the bot on X on X: X's black ("Lights out"), the logo's red, an
-// off-white like the mark, and X's own grays for secondary text and lines.
+// PINS in the Pinsider look (the popdex-ui pack, ui.pinsider.org): violet on near-black, glass
+// surfaces, Manrope for words and JetBrains Mono for figures. The names stay the site's own
+// (ink, surface, line, fg, muted, brand, good, bad) so every component follows the palette.
 export default {
   content: ['./app/**/*.{ts,tsx}', './components/**/*.{ts,tsx}'],
   theme: {
     extend: {
       colors: {
-        ink: '#000000',
-        surface: { DEFAULT: '#0b0b0c', 2: '#16181c', 3: '#1f2125' },
-        line: '#2f3336',
-        muted: '#8b9196',
-        fg: '#e7e9ea',
-        bone: '#ebe9e4',
-        brand: { DEFAULT: '#d9141e', bright: '#ef2b2f', deep: '#a8020f', glow: '#ff1a1f' },
-        good: '#00ba7c',
-        bad: '#ff6b6b',
+        ink: '#0b0b0d',
+        surface: { DEFAULT: '#141518', 2: '#1b1c20', 3: '#26272c' },
+        line: { DEFAULT: '#26272c', 2: '#34363c' },
+        muted: '#a0a3a7',
+        dim: '#6c6f75',
+        fg: '#f4f4f6',
+        bone: '#f4f4f6',
+        brand: { DEFAULT: '#4d42fc', bright: '#645aff', soft: '#8077ff', tint: '#bdb9ff', deep: '#201c5c', glow: '#8077ff' },
+        good: { DEFAULT: '#17a781', light: '#5fd1b3' },
+        bad: '#f03277',
+        warn: '#f5c46b',
       },
       fontFamily: {
-        sans: ['-apple-system', 'BlinkMacSystemFont', '"Segoe UI"', 'Inter', 'Roboto', '"Helvetica Neue"', 'Arial', 'sans-serif'],
-        mono: ['ui-monospace', 'SFMono-Regular', 'Menlo', 'monospace'],
+        sans: ['var(--font-sans)', 'Manrope', 'system-ui', '-apple-system', 'sans-serif'],
+        mono: ['var(--font-mono)', '"JetBrains Mono"', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'monospace'],
       },
-      letterSpacing: { brand: '0.38em' },
+      letterSpacing: { brand: '0.12em' },
       boxShadow: {
-        glow: '0 0 0 1px rgba(239,43,47,0.35), 0 10px 40px -10px rgba(239,43,47,0.55)',
+        glow: '0 8px 24px -10px rgba(77, 66, 252, 0.8)',
+        card: 'inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 30px 90px -30px rgba(77, 66, 252, 0.35), 0 24px 48px -24px rgba(0, 0, 0, 0.7)',
       },
+      transitionTimingFunction: { pd: 'cubic-bezier(0.22, 1, 0.36, 1)' },
     },
   },
   plugins: [],

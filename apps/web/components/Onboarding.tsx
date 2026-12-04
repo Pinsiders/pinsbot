@@ -5,35 +5,17 @@ import { type CSSProperties, type ReactNode, useCallback, useEffect, useRef, use
 import { ApiError, api, type Me, type SiteConfig, type Step, type VenueStatus } from '@/lib/api';
 import { confirmUntil, declined, provider, sendSetupCall, signIn } from '@/lib/wallet';
 
+import { ArrowRight, ArrowUpRight } from 'lucide-react';
+
 import { Commands } from './Commands';
 import { Faq } from './Faq';
+import { GlassLight } from './hero/GlassLight';
+import { HeroGrid } from './hero/HeroGrid';
 import PinsHero from './hero/PinsHero';
+import { FinalCta, HeroFigures, Marquee, Points, Steps } from './Landing';
 import { Speed } from './Speed';
 import { Template } from './Template';
-import { Avatar, Button, Check, Code, Eyebrow, LinkButton, Pill, SectionTitle } from './ui';
-
-/** Replies people post under market-moving posts, sliding by under the hero. */
-function Marquee({ bot }: { bot: string }) {
-  const lines = ['l10b50', 'long btc 50$ 10x', 'se30', 's5na250', 'cb', 'lsui1k', 'long gold 40$ 3x', 'l20e60', 'close eth'];
-  const row = (copy: boolean) =>
-    lines.map((l) => (
-      <span
-        key={`${l}-${copy}`}
-        aria-hidden={copy || undefined}
-        className="inline-flex shrink-0 items-center gap-2 rounded-full border border-line bg-surface px-4 py-2 font-mono text-[14px] text-bone"
-      >
-        <span className="text-[#1d9bf0]">@{bot}</span> {l}
-      </span>
-    ));
-  return (
-    <div className="rh-marquee overflow-hidden" aria-label="Example replies">
-      <div className="rh-marquee__track flex w-max gap-3">
-        {row(false)}
-        {row(true)}
-      </div>
-    </div>
-  );
-}
+import { Button, Check, Code, LinkButton, Lockup, Pill, SectionTitle } from './ui';
 
 type StepState = 'done' | 'current' | 'locked';
 type Notice = { text: string; kind: 'info' | 'error' | 'good' } | null;
@@ -91,14 +73,14 @@ function SetupStep({
   expanded?: boolean;
   children?: ReactNode;
 }) {
-  const ring = state === 'current' ? 'border-brand/60 bg-surface-2 shadow-glow' : 'border-line bg-surface';
+  const ring = state === 'current' ? 'border-brand-soft/45 bg-[rgba(20,21,26,0.72)] shadow-card' : 'border-white/[0.08] bg-[rgba(20,21,26,0.5)]';
   return (
-    <li className={`rounded-2xl border p-4 transition sm:p-5 ${ring} ${state === 'locked' ? 'opacity-50' : ''}`} aria-current={state === 'current' ? 'step' : undefined}>
+    <li className={`rounded-[22px] border p-4 backdrop-blur-xl transition sm:p-6 ${ring} ${state === 'locked' ? 'opacity-50' : ''}`} aria-current={state === 'current' ? 'step' : undefined}>
       <div className="flex items-center gap-3">
         {state === 'done' ? (
           <Check done />
         ) : (
-          <span className={`grid size-6 shrink-0 place-items-center rounded-full text-[12px] font-bold ${state === 'current' ? 'bg-brand text-white' : 'border border-line text-muted'}`}>{n || '↗'}</span>
+          <span className={`grid size-6 shrink-0 place-items-center rounded-[8px] font-mono text-[12px] font-bold ${state === 'current' ? 'bg-brand text-white shadow-glow' : 'border border-line-2 text-muted'}`}>{n || '↗'}</span>
         )}
         <div className="min-w-0 flex-1">
           <h3 className="font-bold text-fg">{title}</h3>
@@ -126,9 +108,9 @@ function Task({ done, title, children }: { done: boolean; title: string; childre
 
 function VenueCard({ name, tag, status, children }: { name: string; tag?: ReactNode; status: VenueStatus | null | undefined; children: ReactNode }) {
   return (
-    <section className={`flex flex-col rounded-2xl border p-4 ${status?.ready ? 'border-good/40 bg-good/[0.04]' : 'border-line bg-ink/60'}`}>
+    <section className={`flex flex-col rounded-2xl border p-4 ${status?.ready ? 'border-good/40 bg-good/[0.05]' : 'border-white/[0.08] bg-ink/50'}`}>
       <div className="mb-4 flex flex-wrap items-center gap-2">
-        <h4 className="text-[17px] font-extrabold text-white">{name}</h4>
+        <h4 className="text-[17px] font-extrabold text-fg">{name}</h4>
         {tag}
         <span className="ml-auto">{status?.ready ? <Pill tone="good">Ready</Pill> : <Pill>Not set up</Pill>}</span>
       </div>
@@ -162,7 +144,7 @@ function StrikeNotice({ me, admin, max }: { me: Me | null; admin: string; max: n
   const left = Math.max(max - me.strikes.length, 0);
   return (
     <div role={blocked ? 'alert' : 'status'} className={`mb-4 rounded-2xl border px-4 py-4 ${blocked ? 'border-bad/50 bg-bad/10' : 'border-line bg-surface-2'}`}>
-      <p className="font-bold text-white">
+      <p className="font-bold text-fg">
         {blocked ? 'Your account is blocked.' : `PINS could not read a command of yours. ${left === 1 ? 'One more' : `${left} more`} and your account is blocked.`}
       </p>
       <p className="mt-1 text-[14px] text-muted">
@@ -181,7 +163,7 @@ function StrikeNotice({ me, admin, max }: { me: Me | null; admin: string; max: n
       {blocked && (
         <p className="mt-3 text-[14px] text-fg">
           To be unblocked, send a direct message to{' '}
-          <a href={`https://x.com/${admin}`} target="_blank" rel="noopener noreferrer" className="font-semibold text-[#1d9bf0] hover:underline">
+          <a href={`https://x.com/${admin}`} target="_blank" rel="noopener noreferrer" className="font-semibold text-brand-tint hover:underline">
             @{admin}
           </a>{' '}
           on X.
@@ -326,57 +308,60 @@ export function Onboarding() {
 
   const stepState = (done: boolean, open: boolean): StepState => (done ? 'done' : open ? 'current' : 'locked');
 
+  const arrow = <ArrowRight size={16} strokeWidth={2.6} aria-hidden />;
   const heroCta = !signed ? (
     <Button size="lg" onClick={connect} loading={active === 'connect'} disabled={busy}>
-      Get started
+      Get started {arrow}
     </Button>
   ) : ready ? (
-    <a
-      href={`https://x.com/intent/post?text=${encodeURIComponent(firstTrade)}`}
-      target="_blank"
-      rel="noopener noreferrer"
-      className="inline-flex h-12 items-center justify-center rounded-full bg-brand px-6 text-base font-bold text-white shadow-glow transition hover:bg-brand-bright"
-    >
-      Post a trade on X
-    </a>
+    <LinkButton variant="primary" size="lg" href={`https://x.com/intent/post?text=${encodeURIComponent(firstTrade)}`}>
+      Post a trade on X {arrow}
+    </LinkButton>
   ) : (
-    <a href="#setup" className="inline-flex h-12 items-center justify-center rounded-full bg-brand px-6 text-base font-bold text-white shadow-glow transition hover:bg-brand-bright">
-      Continue setup
-    </a>
+    <LinkButton variant="primary" size="lg" href="#setup" external={false}>
+      Continue setup {arrow}
+    </LinkButton>
   );
+  const follow = (
+    <LinkButton href={`https://x.com/${bot}`} size="lg">
+      Follow @{bot}
+    </LinkButton>
+  );
+  const fee = feeRate ? percent(feeRate) : null;
+  const codes = cfg ? cfg.codes.ctc.length + cfg.codes.ttc.length : 59;
 
   return (
     <>
-      <header className="sticky top-0 z-30 border-b border-line/70 bg-ink/70 backdrop-blur-xl">
-        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-3 px-5">
-          <a href="#top" className="flex items-center gap-2.5">
-            <Avatar size={32} />
-            <span className="text-[17px] font-extrabold tracking-tight text-white">PINS</span>
-          </a>
-          <nav className="hidden items-center gap-6 text-[14px] font-semibold text-muted md:flex" aria-label="Sections">
-            <a href="#template" className="hover:text-fg">
+      <GlassLight />
+      <header className="pk-header sticky top-0 z-30 bg-ink/55 backdrop-blur-xl">
+        <div className="mx-auto flex h-16 max-w-[1200px] items-center justify-between gap-3 px-5">
+          <Lockup />
+          <nav className="hidden items-center gap-7 whitespace-nowrap text-[14px] font-semibold text-muted lg:flex" aria-label="Sections">
+            <a href="#why" className="transition-colors hover:text-fg">
+              Why PINS
+            </a>
+            <a href="#template" className="transition-colors hover:text-fg">
               Template
             </a>
-            <a href="#why" className="hover:text-fg">
-              Why reply
-            </a>
-            <a href="#setup" className="hover:text-fg">
+            <a href="#setup" className="transition-colors hover:text-fg">
               Set up
             </a>
-            <a href="#commands" className="hover:text-fg">
+            <a href="#commands" className="transition-colors hover:text-fg">
               Commands
             </a>
-            <a href="#faq" className="hover:text-fg">
+            <a href="#faq" className="transition-colors hover:text-fg">
               FAQ
             </a>
           </nav>
           <div className="flex items-center gap-2">
             {cfg && (
-              <span className="hidden rounded-full border border-line px-2.5 py-1 text-xs text-muted sm:inline">{cfg.exec === 'paper' ? `${networks}, paper` : networks}</span>
+              <span className="hidden sm:inline">
+                <Pill tone="muted">{cfg.exec === 'paper' ? `${networks}, paper` : networks}</Pill>
+              </span>
             )}
             {signed && me ? (
               <>
-                <span className="rounded-full border border-line bg-surface px-3 py-1 font-mono text-xs text-fg">{short(me.wallet)}</span>
+                <span className="rounded-[10px] border border-line-2 bg-surface/60 px-3 py-1.5 font-mono text-xs text-fg">{short(me.wallet)}</span>
                 <Button variant="outline" size="sm" onClick={signOut} loading={active === 'signout'} disabled={busy}>
                   Sign out
                 </Button>
@@ -390,88 +375,88 @@ export function Onboarding() {
         </div>
       </header>
 
-      <main id="top" className="mx-auto max-w-6xl px-5">
-        {/* -- hero ---------------------------------------------------------------------- */}
-        <section className="relative pb-16 pt-16 text-center sm:pt-24">
-          <div className="pointer-events-none absolute inset-x-0 top-0 -z-10 flex h-[520px] justify-center" aria-hidden>
-            <div className="rh-glow h-full w-[820px] max-w-full rounded-full bg-[radial-gradient(closest-side,rgba(255,26,31,0.28),transparent)] blur-2xl" />
+      <main id="top" className="mx-auto max-w-[1200px] px-5">
+        {/* -- hero: the copy beside the demo, the backdrop's grid lit around the thread ------- */}
+        <section className="pk-hero" aria-labelledby="hero-title">
+          <HeroGrid />
+          <div className="pk-hero__copy">
+            <div className="pk-enter" style={{ '--enter': 0 } as CSSProperties}>
+              <Pill tone="brand" live>
+                Trading bot on X
+              </Pill>
+            </div>
+            <h1 id="hero-title" className="pk-hero__title pk-enter mt-5 text-fg" style={{ '--enter': 1 } as CSSProperties}>
+              <span className="block">Trade the</span> <em>tweet</em>
+            </h1>
+            <p className="pd-body pk-enter mt-8 max-w-[520px] text-pretty text-[17px] sm:text-[18px]" style={{ '--enter': 2 } as CSSProperties}>
+              When a big account posts and the market moves, reply right under it with <Code>@{bot} l10b50</Code>. PINS places the trade on your own PopDEX account. No
+              app to open, no seconds lost.
+            </p>
+            <div className="pk-enter mt-8 flex flex-wrap gap-3" style={{ '--enter': 3 } as CSSProperties}>
+              {heroCta}
+              {follow}
+            </div>
+            <ul className="pk-enter mt-6 flex flex-wrap gap-x-5 gap-y-2 text-[13px] text-muted" style={{ '--enter': 4 } as CSSProperties}>
+              <li className="flex items-center gap-2 whitespace-nowrap">
+                <Check done /> Your account, your funds
+              </li>
+              <li className="flex items-center gap-2 whitespace-nowrap">
+                <Check done /> Trades, never withdraws
+              </li>
+            </ul>
+            <div className="pk-enter mt-9" style={{ '--enter': 5 } as CSSProperties}>
+              <HeroFigures codes={codes} fee={feeRate ? Number.parseFloat(feeRate) * 100 : null} />
+            </div>
           </div>
-          <div className="rh-rise mx-auto flex w-fit" style={{ '--d': 0 } as CSSProperties}>
-            <Eyebrow>Traders bot on X</Eyebrow>
-          </div>
-          <h1 className="rh-rise mx-auto max-w-4xl text-[56px] font-extrabold leading-[0.98] tracking-[-0.035em] text-white sm:text-[88px]" style={{ '--d': 1 } as CSSProperties}>
-            Trade the <span className="bg-gradient-to-r from-brand-bright to-[#ff6a5c] bg-clip-text text-transparent">tweet.</span>
-          </h1>
-          <p className="rh-rise mx-auto mt-6 max-w-2xl text-[17px] leading-relaxed text-muted sm:text-[19px]" style={{ '--d': 2 } as CSSProperties}>
-            When a big account posts and the market moves, reply right under it with{' '}
-            <span className="whitespace-nowrap font-mono text-[0.9em] text-bone">
-              <span className="text-[#1d9bf0]">@{bot}</span> l10b50
-            </span>
-            . PINS places it on your own PopDEX account. No app, no site, no seconds lost.
-          </p>
-          <div className="rh-rise mt-9 flex flex-wrap justify-center gap-3" style={{ '--d': 3 } as CSSProperties}>
-            {heroCta}
-            <LinkButton href={`https://x.com/${bot}`} size="lg">
-              Follow @{bot}
-            </LinkButton>
-          </div>
-          <ul className="rh-rise mt-7 flex flex-wrap justify-center gap-x-6 gap-y-2.5 text-[14px] text-muted" style={{ '--d': 4 } as CSSProperties}>
-            <li className="flex items-center gap-2 whitespace-nowrap">
-              <Check done /> Your account, your funds
-            </li>
-            <li className="flex items-center gap-2 whitespace-nowrap">
-              <Check done /> Trades, never withdraws
-            </li>
-            <li className="flex items-center gap-2 whitespace-nowrap">
-              <Check done /> {feeRate ? `${percent(feeRate)} per fill, nothing else` : 'No subscription'}
-            </li>
-          </ul>
-          <div className="rh-fade mx-auto mt-12 max-w-[960px] text-left" style={{ '--d': 5, '--rh-ground': 'transparent' } as CSSProperties}>
+          <div className="pk-hero__show pk-enter" style={{ '--enter': 2, '--ph-ground': 'transparent' } as CSSProperties}>
             <PinsHero bot={bot} />
           </div>
         </section>
 
-        <div className="-mx-5 pb-20">
+        <div className="-mx-5 pb-24">
           <Marquee bot={bot} />
         </div>
 
-        <div className="pb-24">
+        <div className="pb-28">
+          <Points bot={bot} fee={fee} min={min} days={cfg?.agent_days ?? 30} />
+        </div>
+
+        <div className="pb-28">
           <Template bot={bot} min={min} />
         </div>
 
-        <div className="pb-24">
+        <div className="pb-28">
           <Speed bot={bot} />
         </div>
 
-        {/* -- how it works -------------------------------------------------------------- */}
-        <section id="how" className="scroll-mt-24 pb-20">
-          <SectionTitle eyebrow="How it works" title="Set up once. Trade from your timeline." />
-          <ol className="grid gap-4 sm:grid-cols-3">
-            {[
-              { t: 'Connect', d: 'Sign in with your wallet and connect X on its own page. PINS only learns which account is yours.' },
-              { t: 'Approve', d: `Two signatures on PopDEX: a trading key for your account only${feeRate ? `, and the ${percent(feeRate)} fee` : ''}. Nothing can be withdrawn.` },
-              { t: 'Post', d: `Write @${bot} l10b${min * 2}. PINS places it on your account and replies with the fill.` },
-            ].map((s, i) => (
-              <li key={s.t} className="rounded-2xl border border-line bg-surface p-5">
-                <span className="mb-4 grid size-9 place-items-center rounded-full bg-brand/15 font-extrabold text-brand-bright">{i + 1}</span>
-                <h3 className="mb-1.5 text-[17px] font-bold text-white">{s.t}</h3>
-                <p className="text-[14px] text-muted">{s.d}</p>
-              </li>
-            ))}
-          </ol>
-        </section>
+        <div className="pb-28">
+          <Steps bot={bot} min={min} fee={fee} />
+        </div>
 
         {/* -- setup --------------------------------------------------------------------- */}
-        <section id="setup" className="scroll-mt-24 pb-20">
+        <section id="setup" className="scroll-mt-24 pb-28">
           <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
-            <SectionTitle eyebrow="Set up" title={ready ? 'You are ready to trade.' : 'Get set up in a few minutes.'} />
+            <SectionTitle
+              eyebrow="Set up"
+              title={
+                ready ? (
+                  <>
+                    You are ready to <em>trade</em>
+                  </>
+                ) : (
+                  <>
+                    Get set up in a few <em>minutes</em>
+                  </>
+                )
+              }
+            />
             <div className="mb-8 w-full max-w-xs">
               <div className="mb-1.5 flex justify-between text-[13px] text-muted">
                 <span>Setup</span>
                 <span>{stepsDone === 3 ? 'Done' : `${stepsDone} of 3 steps`}</span>
               </div>
-              <div className="h-1.5 overflow-hidden rounded-full bg-surface-3" role="progressbar" aria-valuemin={0} aria-valuemax={3} aria-valuenow={stepsDone}>
-                <div className="h-full rounded-full bg-brand transition-all duration-500" style={{ width: `${(stepsDone / 3) * 100}%` }} />
+              <div className="pd-track" role="progressbar" aria-valuemin={0} aria-valuemax={3} aria-valuenow={stepsDone}>
+                <div className={`pd-fill ${stepsDone === 3 ? 'pd-fill--green' : ''}`} style={{ width: `${(stepsDone / 3) * 100}%` }} />
               </div>
             </div>
           </div>
@@ -586,46 +571,48 @@ export function Onboarding() {
                 Mention the bot from <span className="font-semibold text-fg">@{me?.x?.handle ?? 'your account'}</span>, under any post or on its own.
               </p>
               <div className="flex flex-wrap items-center gap-3">
-                <a
-                  href={`https://x.com/intent/post?text=${encodeURIComponent(firstTrade)}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex h-10 items-center rounded-full bg-brand px-5 font-bold text-white shadow-glow transition hover:bg-brand-bright"
-                >
+                <LinkButton variant="primary" href={`https://x.com/intent/post?text=${encodeURIComponent(firstTrade)}`}>
                   Post on X
-                </a>
+                </LinkButton>
                 <Code>{firstTrade}</Code>
               </div>
             </SetupStep>
           </ol>
         </section>
 
-        <div className="pb-20">
+        <div className="pb-28">
           <Commands bot={bot} min={min} codes={cfg?.codes ?? null} />
         </div>
 
+        <div className="pb-28">
+          <Faq fee={fee} min={min} />
+        </div>
+
         <div className="pb-24">
-          <Faq fee={feeRate ? percent(feeRate) : null} min={min} />
+          <FinalCta>
+            {heroCta}
+            {follow}
+          </FinalCta>
         </div>
       </main>
 
-      <footer className="border-t border-line">
-        <div className="mx-auto flex max-w-6xl flex-col gap-6 px-5 py-10 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-3">
-            <Avatar size={36} />
-            <div>
-              <p className="text-[12px] font-semibold uppercase tracking-brand text-fg">PINS</p>
-              <p className="text-[13px] text-muted">Trade the tweet on PopDEX. Official X API only; access keys stored encrypted, for your own account only.</p>
-            </div>
+      <footer>
+        <div className="mx-auto flex max-w-[1200px] flex-col gap-6 px-5 py-10 sm:flex-row sm:items-center sm:justify-between">
+          <div className="grid gap-2">
+            <Lockup />
+            <p className="max-w-md text-[13px] text-dim">Trade the tweet on PopDEX. Official X API only; access keys stored encrypted, for your own account only.</p>
           </div>
-          <nav className="flex gap-5 text-[14px] font-semibold text-muted" aria-label="Footer">
-            <a href={`https://x.com/${bot}`} target="_blank" rel="noopener noreferrer" className="hover:text-fg">
-              @{bot} on X
+          <nav className="flex flex-wrap gap-x-6 gap-y-2 text-[13px] font-semibold text-dim" aria-label="Footer">
+            <a href={`https://x.com/${bot}`} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 transition-colors hover:text-fg">
+              @{bot} on X <ArrowUpRight size={11} strokeWidth={2.4} aria-hidden />
             </a>
-            <a href="#commands" className="hover:text-fg">
+            <a href="https://x.com/pinsiderorg" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 transition-colors hover:text-fg">
+              Pinsider on X <ArrowUpRight size={11} strokeWidth={2.4} aria-hidden />
+            </a>
+            <a href="#commands" className="transition-colors hover:text-fg">
               Commands
             </a>
-            <a href="#faq" className="hover:text-fg">
+            <a href="#faq" className="transition-colors hover:text-fg">
               FAQ
             </a>
           </nav>

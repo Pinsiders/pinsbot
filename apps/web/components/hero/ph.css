@@ -1,0 +1,656 @@
+/* PINS's landing hero, in the Pinsider look (popdex-ui tokens): violet on near-black, glass
+   cards, Manrope and JetBrains Mono. Scoped under .ph. */
+
+.ph .ss-stage {
+  overflow: hidden;
+  /* the page is the ground: the site sets --ph-ground to transparent; the preview draws the
+     Pinsider ground and its grid */
+  background: var(
+    --ph-ground,
+    linear-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 1px) 0 0 / 48px 48px,
+    linear-gradient(90deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px) 0 0 / 48px 48px,
+    radial-gradient(60% 60% at 40% 40%, rgba(77, 66, 252, 0.22), transparent 70%),
+    #0b0b0d
+  );
+  --ss-font: var(--font-sans, 'Manrope'), system-ui, -apple-system, sans-serif;
+  --ss-text-strong: #f4f4f6;
+  --ss-text: #a0a3a7;
+  --ss-text-faint: #6c6f75;
+  --ss-accent: #4d42fc;
+  --ss-accent-text: #bdb9ff;
+  --ss-success: #17a781;
+  --ss-success-soft: rgba(23, 167, 129, 0.12);
+  --ss-success-text: #5fd1b3;
+  --ss-line: rgba(255, 255, 255, 0.07);
+  --ss-line-faint: rgba(255, 255, 255, 0.05);
+  --ph-hair: rgba(255, 255, 255, 0.07);
+  --ph-mono: var(--font-mono, 'JetBrains Mono'), ui-monospace, SFMono-Regular, Menlo, monospace;
+  --ph-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  font-family: var(--ss-font);
+}
+
+/* The post page in a glass card: a gutter from the top and the left, fading out at its foot
+   over filler (the fade-crop recipe: the mask on a wrapper, the page running on past the
+   stage) */
+.ph .ph-mask {
+  position: absolute;
+  inset: 0;
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 76px), transparent calc(100% - 8px));
+}
+
+.ph .ph-app {
+  position: absolute;
+  top: 24px;
+  left: 24px;
+  width: 600px;
+  display: grid;
+  grid-template-columns: 400px minmax(0, 1fr);
+  border-radius: 22px;
+  overflow: hidden;
+  background: rgba(17, 18, 22, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 30px 90px -30px rgba(77, 66, 252, 0.45),
+    0 24px 48px -24px rgba(0, 0, 0, 0.7);
+  backdrop-filter: blur(22px) saturate(140%);
+}
+
+.ph .ss-stage[data-layout='compact'] .ph-app {
+  top: 16px;
+  left: 16px;
+  width: 326px;
+  /* always well past the foot, under the fade, even before the replies open */
+  min-height: 760px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.ph .ph-col {
+  min-width: 0;
+  border-right: 1px solid var(--ph-hair);
+}
+
+.ph .ss-stage[data-layout='compact'] .ph-col {
+  border-right: 0;
+}
+
+/* X's side column: filler the position card comes forward over */
+.ph .ph-aside {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  padding: 14px 16px 0;
+}
+
+.ph .ph-search {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 12px;
+  background: rgba(14, 14, 18, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--ss-text-faint);
+}
+
+.ph .ph-panel {
+  flex: 1;
+  /* runs off the page's foot, a bleed under the fade */
+  margin-bottom: -40px;
+  display: grid;
+  align-content: start;
+  gap: 18px;
+  padding: 18px 16px;
+  border-radius: 16px;
+  background: rgba(14, 14, 18, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.ph .ph-panel__row {
+  display: grid;
+  gap: 8px;
+}
+
+.ph .ph-head {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  height: 52px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--ph-hair);
+  color: var(--ss-text-strong);
+}
+
+.ph .ph-head__title {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+/* The big post, larger, as a post page shows the one it is about */
+.ph .ph-main {
+  display: grid;
+  gap: 12px;
+  padding: 14px 20px 4px 16px;
+  border-bottom: 1px solid var(--ph-hair);
+}
+
+.ph .ph-main__top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 44px;
+}
+
+.ph .ph-names {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ph .ph-name {
+  color: var(--ss-text-strong);
+  font-size: 15px;
+  font-weight: 700;
+  /* whole-pixel line boxes throughout, so a reply opening in a Collapse lands exactly */
+  line-height: 20px;
+}
+
+.ph .ph-handle,
+.ph .ph-meta {
+  color: var(--ss-text-faint);
+  font-size: 14px;
+  line-height: 18px;
+}
+
+/* The clock: seconds since the big post, live until the fill */
+.ph .ph-clock {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  background: rgba(128, 119, 255, 0.12);
+  border: 1px solid rgba(128, 119, 255, 0.28);
+  color: var(--ss-text-strong);
+  overflow: hidden;
+  transition:
+    background-color 400ms var(--ph-ease),
+    border-color 400ms var(--ph-ease);
+}
+
+.ph .ph-clock[data-done] {
+  background: rgba(23, 167, 129, 0.12);
+  border-color: rgba(23, 167, 129, 0.35);
+}
+
+.ph .ph-clock__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #8077ff;
+  box-shadow: 0 0 0 0 rgba(128, 119, 255, 0.6);
+  animation: ph-live 1.4s ease-out infinite;
+  transition: background-color 300ms ease;
+}
+
+.ph .ph-clock[data-done] .ph-clock__dot {
+  background: #17a781;
+  box-shadow: 0 0 10px rgba(23, 167, 129, 0.7);
+  animation: none;
+}
+
+.ph .ph-clock__t {
+  font-family: var(--ph-mono);
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+}
+
+.ph .ph-clock__cap {
+  color: var(--ss-text);
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.ph .ss-stage[data-layout='compact'] .ph-clock__cap {
+  display: none;
+}
+
+@keyframes ph-live {
+  0% {
+    box-shadow: 0 0 0 0 rgba(128, 119, 255, 0.55);
+  }
+  100% {
+    box-shadow: 0 0 0 7px rgba(128, 119, 255, 0);
+  }
+}
+
+.ph .ph-text {
+  color: var(--ss-text-strong);
+  font-size: 15px;
+  line-height: 22px;
+}
+
+.ph .ph-text--main {
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 27px;
+  letter-spacing: -0.015em;
+}
+
+.ph .ss-stage[data-layout='compact'] .ph-text--main {
+  font-size: 19px;
+  line-height: 25px;
+}
+
+.ph .ph-at {
+  color: #bdb9ff;
+  font-weight: 600;
+}
+
+.ph .ph-actions {
+  padding: 10px 4px 8px;
+  border-top: 1px solid var(--ph-hair);
+  color: var(--ss-text-faint);
+}
+
+.ph .ph-actions__row {
+  display: flex;
+  justify-content: space-between;
+  max-width: 320px;
+}
+
+/* The token: one line in mono that opens into its parts, each with a rule and what it means */
+.ph .ph-token {
+  display: inline-flex;
+  /* a fixed gap after the mention, beside the word space */
+  margin-left: 6px;
+  align-items: baseline;
+  font-family: var(--ph-mono);
+  font-size: 15.5px;
+  font-weight: 700;
+  color: #f4f4f6;
+}
+
+.ph .ph-part {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+  transition:
+    min-width 560ms var(--ph-ease),
+    margin 560ms var(--ph-ease);
+}
+
+.ph .ph-token[data-read] .ph-part {
+  min-width: 46px;
+}
+
+.ph .ph-token[data-read] .ph-part + .ph-part {
+  margin-left: 4px;
+}
+
+/* the phone's column: narrower slots, so the opened token stays on the mention's line */
+.ph .ss-stage[data-layout='compact'] .ph-token {
+  margin-left: 4px;
+}
+
+.ph .ss-stage[data-layout='compact'] .ph-token[data-read] .ph-part {
+  min-width: 38px;
+}
+
+.ph .ss-stage[data-layout='compact'] .ph-token[data-read] .ph-part + .ph-part {
+  margin-left: 2px;
+}
+
+.ph .ss-stage[data-layout='compact'] .ph-part__cap {
+  letter-spacing: 0.08em;
+}
+
+.ph .ph-part__t {
+  line-height: 22px;
+}
+
+.ph .ph-part__rule {
+  position: absolute;
+  top: calc(100% - 1px);
+  left: 3px;
+  right: 3px;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #4d42fc, #8077ff);
+  box-shadow: 0 0 10px rgba(128, 119, 255, 0.7);
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform 500ms var(--ph-ease);
+  transition-delay: calc(var(--i, 0) * 90ms + 120ms);
+}
+
+.ph .ph-part__cap {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 50%;
+  white-space: nowrap;
+  font-family: var(--ss-font);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  line-height: 1;
+  color: #bdb9ff;
+  opacity: 0;
+  transform: translate(-50%, -4px);
+  transition:
+    opacity 400ms var(--ph-ease),
+    transform 400ms var(--ph-ease);
+  transition-delay: calc(var(--i, 0) * 90ms + 220ms);
+}
+
+.ph .ph-token[data-read] .ph-part__rule {
+  transform: scaleX(1);
+}
+
+.ph .ph-token[data-read] .ph-part__cap {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+.ph .ph-capspace {
+  display: block;
+  height: 20px;
+}
+
+/* Replies: the avatar rail, then name line and text */
+.ph .ph-post {
+  display: flex;
+  gap: 12px;
+  padding: 12px 20px 12px 16px;
+  border-bottom: 1px solid var(--ph-hair);
+}
+
+/* a reply that the next one answers: no rule between them, a thread line instead */
+.ph .ph-post[data-thread] {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.ph .ph-post[data-thread] .ph-body {
+  padding-bottom: 14px;
+}
+
+.ph .ph-post[data-answers] {
+  padding-top: 4px;
+}
+
+.ph .ph-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: none;
+}
+
+.ph .ph-line {
+  flex: 1;
+  width: 2px;
+  margin-top: 4px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgba(128, 119, 255, 0.55), rgba(128, 119, 255, 0.2));
+}
+
+.ph .ph-body {
+  /* the row's whole width, so the token opening never resizes the reply around it */
+  flex: 1;
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ph .ph-post--filler .ph-body {
+  gap: 9px;
+  padding-top: 4px;
+}
+
+.ph .ph-who {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ph .ph-who .ph-handle {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ph .ph-bot img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* the pack's success pill */
+.ph .ph-filled,
+.ph .ph-side {
+  justify-self: start;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #17a781;
+  background: rgba(23, 167, 129, 0.12);
+  border: 1px solid rgba(23, 167, 129, 0.35);
+}
+
+.ph .ph-filled {
+  margin-top: 8px;
+}
+
+.ph .ph-filled .ss-badge__dot {
+  background: #17a781;
+  box-shadow: 0 0 8px rgba(23, 167, 129, 0.7);
+}
+
+/* The position card, in front with its edge on the page's right padding: your own account */
+/* its left edge on the page's column line, its right edge a little past the page's */
+.ph .ph-card {
+  position: absolute;
+  bottom: 24px;
+  /* on the thread's column line, its right edge on the window's: the stage's 24px gutter */
+  left: 424px;
+  width: 200px;
+  display: grid;
+  gap: 10px;
+  padding: 18px 18px 16px;
+  border-radius: 22px;
+  overflow: hidden;
+  background: rgba(20, 21, 26, 0.72);
+  border: 1px solid rgba(128, 119, 255, 0.45);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 30px 90px -30px rgba(77, 66, 252, 0.6),
+    0 24px 48px -24px rgba(0, 0, 0, 0.8);
+  backdrop-filter: blur(22px) saturate(140%);
+  opacity: 0;
+  transform: translateY(18px) scale(0.98);
+  will-change: transform;
+  transition:
+    opacity 300ms var(--ph-ease),
+    transform 900ms var(--ph-ease);
+}
+
+.ph .ph-card > *:not(.ph-bokeh) {
+  position: relative;
+  z-index: 1;
+}
+
+.ph .ph-card[data-on] {
+  opacity: 1;
+  transform: none;
+}
+
+.ph .ph-card[data-layout='compact'] {
+  bottom: 16px;
+  left: 16px;
+  width: 326px;
+  grid-template-columns: 1fr 1fr;
+  column-gap: 16px;
+  row-gap: 8px;
+  padding: 14px 16px;
+}
+
+.ph .ph-card[data-layout='compact'] .ph-card__top,
+.ph .ph-card[data-layout='compact'] .ph-card__row {
+  grid-column: 1 / -1;
+}
+
+.ph .ph-card[data-layout='compact'] .ph-kv {
+  padding-top: 8px;
+}
+
+.ph .ph-card__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ph .ph-cap {
+  color: var(--ss-text-faint);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  line-height: 1.3;
+}
+
+.ph .ph-card__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 10px;
+  row-gap: 6px;
+}
+
+/* the market, its side and its size: one item */
+.ph .ph-card__head {
+  display: grid;
+  gap: 4px;
+}
+
+.ph .ph-card[data-layout='compact'] .ph-card__head {
+  grid-column: 1 / -1;
+}
+
+/* on the phone's card the amount sits at the row's end */
+.ph .ph-card[data-layout='compact'] .ph-card__row .ph-big {
+  margin-left: auto;
+}
+
+.ph .ph-market {
+  color: var(--ss-text-strong);
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+
+.ph .ph-big {
+  color: var(--ss-text-strong);
+  font-family: var(--ph-mono);
+  font-size: 26px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+  line-height: 1.2;
+}
+
+.ph .ph-spark {
+  display: block;
+  width: 100%;
+  height: 40px;
+  overflow: visible;
+}
+
+.ph .ph-spark__line {
+  fill: none;
+  stroke: #8077ff;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  filter: drop-shadow(0 0 6px rgba(128, 119, 255, 0.8));
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  transition: stroke-dashoffset 1400ms var(--ph-ease) 350ms;
+}
+
+.ph .ph-card[data-on] .ph-spark__line {
+  stroke-dashoffset: 0;
+}
+
+.ph .ph-kv {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ph-hair);
+}
+
+.ph .ph-kv__val {
+  color: var(--ss-text-strong);
+  font-family: var(--ph-mono);
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.ph .ph-pnl {
+  display: inline-flex;
+  color: #5fd1b3;
+}
+
+/* the pack's drifting corner lights, under the card's content */
+.ph .ph-bokeh {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.ph .ph-bokeh span {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(var(--blur, 18px));
+  background: radial-gradient(circle, var(--c1) 0%, var(--c2) 55%, transparent 72%);
+  animation: ph-bokeh var(--t, 12s) ease-in-out infinite alternate;
+  animation-delay: var(--delay, 0s);
+}
+
+.ph .ph-bokeh span:nth-child(1) { --c1: rgba(128, 119, 255, 0.32); --c2: rgba(77, 66, 252, 0.1); --blur: 34px; --t: 14s; width: 220px; height: 220px; left: -70px; top: -110px; }
+.ph .ph-bokeh span:nth-child(2) { --c1: rgba(189, 185, 255, 0.2); --c2: rgba(128, 119, 255, 0.06); --blur: 18px; --t: 11s; --delay: -4s; width: 100px; height: 100px; left: 60%; top: -60px; }
+.ph .ph-bokeh span:nth-child(3) { --c1: rgba(23, 167, 129, 0.24); --c2: rgba(23, 167, 129, 0.06); --blur: 30px; --t: 16s; --delay: -7s; width: 200px; height: 200px; right: -90px; bottom: -110px; }
+.ph .ph-bokeh span:nth-child(4) { --c1: rgba(240, 50, 119, 0.12); --c2: rgba(240, 50, 119, 0.03); --blur: 26px; --t: 13s; --delay: -2s; width: 120px; height: 120px; right: -50px; top: 40%; }
+.ph .ph-bokeh span:nth-child(5) { --c1: rgba(189, 185, 255, 0.18); --c2: rgba(128, 119, 255, 0.05); --blur: 14px; --t: 9s; --delay: -5s; width: 60px; height: 60px; left: -20px; bottom: 8%; }
+
+@keyframes ph-bokeh {
+  0% { transform: translate(0, 0) scale(1); opacity: 0.85; }
+  50% { opacity: 1; }
+  100% { transform: translate(24px, 18px) scale(1.1); opacity: 0.8; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ph .ph-clock__dot,
+  .ph .ph-bokeh span {
+    animation: none;
+  }
+}
