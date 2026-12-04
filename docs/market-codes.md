@@ -4,10 +4,32 @@ The codes PINS reads in trade posts, checked against PopDEX mainnet on 2026-12-0
 
 ## How codes are used
 
-- **Turbo** (one token, fixed order, no reordering): open `<l|s><leverage><code><amount>`, close `c<code>`. Leverage is optional. The code slot takes a CTC code, a TTC code or a full symbol made only of letters. The action letter always comes first (see Read by position).
+- **Turbo** (one token, fixed order, no reordering): open `<l|s><leverage><code><amount>`, close `c<code>`. Leverage and amount are optional. The code slot takes a CTC code, a TTC code or a full symbol made only of letters. The action letter always comes first (see Read by position). Emoji and hashtags beside the token are ignored.
 - **Long form** (flexible word order): `long btc 50$ 10x`, `close tsla`. Takes codes and full symbols, including symbols with digits (`us500`). `a`, `an` and `at` are read as English words here, so write `aave`, `amzn`, `ant`.
 - **Amounts** in both forms: a number, with `k` for thousands and `m` for millions (`l10b200k` is $200,000; `long btc 1.5m`). `$`, `usd`, decimals and thousands commas are allowed. A space before `k` or `m` makes it a separate word, not part of the amount.
+- **No amount** means the whole available balance, in both forms: `lb` is all of it at 1x, `l10b` all of it at 10x, `long btc 10x` the same. In the long form only when the post is nothing but command words: "gonna long btc tonight" or "should I long btc?" is talk, never a trade and never a strike. A close follows the same rule ("should I close btc?" closes nothing).
+- **A share of the balance**: a number ending in `p` (`l10b50p` is half the balance at 10x); the long form also takes `%` (`long btc 50% 10x`).
 - Examples: `l10b50` and `l10btc50` are the same trade; `s5na250` is short NVDA $250 at 5x; `cb` closes BTC.
+
+## Every turbo form
+
+On BTC (`b`, a CTC) and NVDA (`na`, a TTC):
+
+| Form | Long | Short | Means |
+| - | - | - | - |
+| action, code | `lb` / `lna` | `sb` / `sna` | the whole available balance at 1x |
+| action, leverage, code | `l10b` / `l5na` | `s10b` / `s5na` | the whole balance at that leverage |
+| action, code, amount | `lb50` / `lna250` | `sb50` / `sna250` | $50 / $250; leverage from the balance (1x when it fits, else the largest whole multiple, cut to fit) |
+| action, leverage, code, amount | `l10b50` / `l5na250` | `s10b50` / `s5na250` | that amount at that leverage |
+| action, code, percent | `lb50p` / `lna25p` | `sb50p` / `sna25p` | that share of the balance at 1x |
+| action, leverage, code, percent | `l10b50p` / `l5na25p` | `s10b50p` / `s5na25p` | that share at that leverage |
+| close | `cb` / `cna` | | the whole position |
+
+Every form also takes the full symbol (`l10btc50`, `snvda25p`) and amounts with `k` or `m` (`l10b1.5k`).
+
+## Commands PINS cannot read
+
+A post that is a single turbo try with a digit that does not read (an unknown or reserved code such as `lzzz50` or `lk50`, a leverage of 0 or over 999, an unreadable amount, a percent over 100, a close with an amount such as `cb50`) is not traded and gets no reply. Each counts as a strike; the second blocks the account: PINS ignores the user and drops them from the stream rules until `@pinsiderorg` unblocks them. Ordinary words (`lmao`, `cool`) never count.
 
 ## Read by position
 

@@ -234,6 +234,9 @@ impl Onboarding {
             "popdex": popdex,
             "ready": blocked.is_none(),
             "blocked": blocked,
+            // commands the bot could not read; the second blocks the account
+            "strikes": u.as_ref().map(|u| u.strikes.iter().map(|s| json!({"at_ms": s.at_ms, "text": s.text, "reason": s.reason})).collect::<Vec<_>>()).unwrap_or_default(),
+            "blocked_ms": u.as_ref().and_then(|u| u.blocked_ms),
         })
     }
 

@@ -37,6 +37,19 @@
         "8080"
       ],
       "port": 8080
+    },
+    {
+      "name": "mock-api-blocked",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-I",
+        ".claude/mock-api.py",
+        "8080"
+      ],
+      "env": {
+        "MOCK_ME": "blocked"
+      },
+      "port": 8080
     }
   ]
 }

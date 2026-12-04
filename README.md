@@ -34,17 +34,23 @@ readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
 2. **Trade or not:** only a trade gets a reply.
    - A trade is a complete command, or a try at one: at least two of action, market and size.
    - Anything else gets no reply, no second read and no model call; so does a post that names
-     two exchanges, and a `long` or `short` with no size: the size is never guessed, and a
-     reply would cost $0.010 for nothing.
+     two exchanges (a reply would cost $0.010 for nothing).
+   - **Two strikes:** a post that is a single turbo try with a digit the bot cannot read
+     (`lzzz50`, `lk50`, `l0b50`, `cb50`, a percent over 100) gets no reply and counts as a
+     strike, once per post. The second blocks the account: the bot ignores the user and drops
+     them from the stream rules, so their posts are no longer delivered or billed. The site
+     shows the two posts and tells them to message `@pinsiderorg`; only the admin unblocks
+     (`POST /admin/unblock`, see Run). Ordinary words never count.
    - Reposts, quote posts and **edited posts** are never traded (an edit has a new id, so
      trading it would trade the same command twice).
 3. **Read the post:** straight from the post X delivered. `GET /2/tweets/:id` reads it again
    only for a try at a trade that may have been cut short (a long post without its note text).
 4. **Parse the command** (`command.rs`, codes in `codes.rs` and `docs/market-codes.md`):
-   - **Turbo**, one token in a fixed order, the whole post apart from mentions and links:
-     open `<l|s><leverage><code><amount>` (`l10b50`, `lb50`), close `c<code>` (`cb`). The
-     action letter always comes first, so every token has one reading (`sx500` is short XRP;
-     short SpaceX is `ssx500`). A token inside a sentence is not read.
+   - **Turbo**, one token in a fixed order, the whole post apart from mentions, links, emoji
+     and hashtags: open `<l|s><leverage><code><amount>` (`l10b50`, `lb50`), close `c<code>`
+     (`cb`). Leverage and amount are optional. The action letter always comes first, so every
+     token has one reading (`sx500` is short XRP; short SpaceX is `ssx500`). A token inside a
+     sentence is not read. `docs/market-codes.md` lists every form on BTC and NVDA.
    - **Long form**, words in any order and any case: `long btc 50$ 10x`, `close tsla`.
      A code or ticker that is also an everyday word or a single letter (`near`, `pump`, `u`)
      counts only when the post names no stronger market word; `a`, `an` and `at` are English
@@ -53,6 +59,12 @@ readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
      (TradFi Tag Codes: `na` NVDA, `gd` gold, `sy` US500), long names (`bitcoin`, `nasdaq`)
      and every symbol PopDEX lists, from its live catalog.
    - **Amounts:** `50`, `50$`, `$50`, `1.5k`, `2m`, `1,500`; Persian and Arabic digits too.
+     **No amount** is the whole available balance (`lb` at 1x, `l10b` at 10x, `long btc 10x`);
+     in the long form only when every word is a command word, so "gonna long btc tonight" or
+     "should I long btc?" is talk: no trade, no reply, no strike. A close follows the same
+     rule, since it acts on the whole position ("should I close btc?" closes nothing).
+     A number ending in `p` is a share of it (`l10b50p` is half at 10x; the long form also
+     takes `50%`).
      `vl`, `bk`) gets the reason it is not active; naming two gets no reply.
 5. **Resolve:**
    - **No caps of PINS's own.** Any size, any leverage up to the market's own maximum.
@@ -60,6 +72,10 @@ readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
      largest whole multiple of the balance (`$1,900` on `$200` is 9x), capped by the market's
      maximum, and the size is cut to what that leverage opens with room for fees. The reply
      says when it was cut.
+   - **The whole balance or a share of it:** that share of the available balance is the
+     margin, at the written leverage or 1x, with room kept for fees. An open with no amount runs
+     only on the whole post: if X delivered it cut short and the full text cannot be read, it
+     is not executed (an amount may have been cut off).
    - **Action or market missing:** an optional local model (`model/`) may fill it, only above
      `BOT_MODEL_MIN_CONFIDENCE`. It never supplies a size or leverage.
 6. **Execute** on the poster's own PopDEX account:
@@ -164,6 +180,10 @@ That runs in paper mode with replies written to the log. Open the site at exactl
   starting `bot`), leaves other rules alone with a warning (what they match is delivered and
   billed too), and needs nothing switched off on exit.
 - **Health:** `curl http://127.0.0.1:8080/health`.
+- **Unblocking a user** (with `BOT_ADMIN_TOKEN` set; the endpoint is on the server's own port,
+  never proxied): `docker compose exec server curl -s -X POST localhost:8080/admin/unblock
+  -H "authorization: Bearer $BOT_ADMIN_TOKEN" -H 'content-type: application/json'
+  -d '{"x":"theirhandle"}'`. Their strikes are cleared and the stream rules take them back.
 
 Posting replies publicly and executing live each need their own lock, on purpose:
 
@@ -209,6 +229,8 @@ export BOT_ALLOW_SEND=testnet      # must equal POPDEX_NETWORK
 | `BOT_MODEL_URL` | none (model off) | e.g. `http://127.0.0.1:8090` |
 | `BOT_MODEL_MIN_CONFIDENCE` | `0.85` | below this a model answer is ignored |
 | `BOT_STATE_FILE` | `bot-state.log` | ids of handled mentions; a restart never re-executes them |
+| `BOT_ADMIN_TOKEN` | unset (off) | turns on `POST /admin/unblock` on the server's own port |
+| `BOT_ADMIN_HANDLE` | `pinsiderorg` | the X account blocked users are told to message |
 | `BOT_BIND` | `127.0.0.1:8080` | the API and the health endpoint (keep it on localhost) |
 | `BOT_API_URL` (the site) | `http://127.0.0.1:8080` | where the site proxies `/api` |
 

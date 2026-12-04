@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::routing::get;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use bot::activity;
 use bot::config::{Config, ExecMode, ReplyMode, Source};
@@ -35,9 +36,45 @@ use serde_json::{Value, json};
 
 struct Shared {
     app: Arc<App>,
+    /// `BOT_ADMIN_TOKEN`, for `POST /admin/unblock`.
+    admin_token: Option<String>,
     exec: &'static str,
     reply: &'static str,
     network: &'static str,
+}
+
+#[derive(serde::Deserialize)]
+struct Unblock {
+    /// The user's X handle (with or without @) or X id.
+    x: String,
+}
+
+/// Equal without leaking where they differ through timing.
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// `POST /admin/unblock {"x": "handle"}` with `authorization: Bearer <BOT_ADMIN_TOKEN>`: clears
+/// a blocked user's strikes and lets them trade again. Only on the server's own port: the
+/// reverse proxy forwards `/api` alone, so this is reached from the server itself
+/// (`docker compose exec server curl ...`).
+async fn admin_unblock(State(s): State<Arc<Shared>>, headers: HeaderMap, Json(b): Json<Unblock>) -> (StatusCode, Json<Value>) {
+    let Some(token) = s.admin_token.as_deref() else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "the admin endpoint is off: set BOT_ADMIN_TOKEN"})));
+    };
+    let given = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+    if !same_secret(given.as_bytes(), token.as_bytes()) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "wrong admin token"})));
+    }
+    match s.app.accounts.users.unblock(&b.x, now_ms()) {
+        Ok(u) => {
+            // the stream rules and the warm venues follow at once
+            s.app.onboarding.changed.notify_one();
+            tracing::info!("admin unblocked @{}", u.x.as_ref().map_or("", |x| x.handle.as_str()));
+            (StatusCode::OK, Json(json!({"unblocked": true, "wallet": u.wallet, "x": u.x.map(|x| x.handle)})))
+        }
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error": e}))),
+    }
 }
 
 async fn health(State(s): State<Arc<Shared>>) -> Json<Value> {
@@ -341,6 +378,7 @@ async fn main() -> Result<(), String> {
     });
     let shared = Arc::new(Shared {
         app: app.clone(),
+        admin_token: cfg.admin_token.as_ref().map(|t| t.0.clone()),
         exec: if cfg.exec_mode == ExecMode::Live { "live" } else { "paper" },
         reply: if cfg.reply_mode == ReplyMode::Post { "post" } else { "log" },
         network: cfg.network.name(),
@@ -406,6 +444,8 @@ async fn main() -> Result<(), String> {
         "default_venue": app.accounts.terms().default_venue().name(),
         // the codes the parser reads, so the site's tables can never drift from it
         "codes": bot::codes::site_tables(),
+        "strikes_to_block": bot::users::STRIKES_TO_BLOCK,
+        "admin": cfg.admin_handle,
             "network": h.network.name(),
             "api": h.network.api_url(),
             "fee": h.fee.map(|f| json!({"rate": f.rate(), "builder": format!("{:#x}", f.address)})),
@@ -415,7 +455,7 @@ async fn main() -> Result<(), String> {
         Arc::new(XLogin::new(&cfg.x_base, xlogin::AUTHORIZE_URL, &cfg.x_client_id, &cfg.x_client_secret.0, &format!("{}/api/x/callback", cfg.public_url))?);
     tracing::info!("Connect X returns to {} (register it as a callback URL in the X app)", x_login.redirect_uri());
     let site = Arc::new(Site::new(onboarding, x_login, &secret, &cfg.public_url, site_config).trust_proxy(cfg.trust_proxy));
-    let router = Router::new().route("/health", get(health)).with_state(shared).merge(web::router(site));
+    let router = Router::new().route("/health", get(health)).route("/admin/unblock", post(admin_unblock)).with_state(shared).merge(web::router(site));
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.map_err(|e| e.to_string())?;
     tracing::info!("site on {} (listening on {})", cfg.public_url, cfg.bind);
     // Nothing to switch off on the way out: both streams bill what they deliver, and with no
@@ -443,4 +483,17 @@ async fn shutdown() {
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("shutting down");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_secret;
+
+    #[test]
+    fn the_admin_token_must_match_exactly() {
+        assert!(same_secret(b"s3cret-token", b"s3cret-token"));
+        assert!(!same_secret(b"s3cret-token", b"s3cret-tokem"));
+        assert!(!same_secret(b"s3cret", b"s3cret-token"), "a prefix is not enough");
+        assert!(!same_secret(b"", b"s3cret"));
+    }
 }

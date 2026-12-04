@@ -88,6 +88,27 @@ pub struct User {
     /// The futures Builder fee cap PopDEX shows for us on this wallet, as a decimal.
     pub builder_cap: Option<String>,
     #[serde(default)]
+    /// Commands the bot could not read (malformed turbo tokens), newest last.
+    #[serde(default)]
+    pub strikes: Vec<Strike>,
+    /// Set at the [`STRIKES_TO_BLOCK`]th strike: the bot ignores this user and drops them from
+    /// the stream rules until the admin unblocks them.
+    #[serde(default)]
+    pub blocked_ms: Option<i64>,
+}
+
+/// Strikes in total before a user is blocked.
+pub const STRIKES_TO_BLOCK: usize = 2;
+
+/// One command the bot could not read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Strike {
+    pub at_ms: i64,
+    pub post_id: String,
+    /// The post's text, at most 280 characters.
+    pub text: String,
+    /// Why it could not be read.
+    pub reason: String,
 }
 
 fn agent_blocked(agent: &Option<Agent>, now_ms: i64, expired: &'static str, missing: &'static str) -> Option<&'static str> {
@@ -100,12 +121,30 @@ fn agent_blocked(agent: &Option<Agent>, now_ms: i64, expired: &'static str, miss
 
 impl User {
     fn new(wallet: &str, now_ms: i64) -> Self {
+        Self {
+            wallet: wallet.to_string(),
+            created_ms: now_ms,
+            updated_ms: now_ms,
+            x: None,
+            agent: None,
+            builder_cap: None,
+            strikes: Vec::new(),
+            blocked_ms: None,
+        }
+    }
+
+    /// Blocked after too many commands the bot could not read.
+    pub fn is_blocked(&self) -> bool {
+        self.blocked_ms.is_some()
     }
 
     /// Why this user cannot trade on `e` right now, or None when they can.
     pub fn blocked_on(&self, e: Exchange, now_ms: i64, t: &Terms) -> Option<&'static str> {
         if self.x.is_none() {
             return Some("no X account is linked");
+        }
+        if self.is_blocked() {
+            return Some("this account is blocked after two commands PINS could not read");
         }
         match e {
             Exchange::PopDex => {
@@ -281,6 +320,49 @@ impl Users {
         let user = next.get(&wallet).cloned().ok_or("user vanished")?;
         *s = Store::new(next);
         Ok((out, user))
+    }
+
+    /// Records a command the bot could not read, from the X account `x_user_id`, once per post.
+    /// Returns the strikes the user now has and whether this one blocked them. Unknown X
+    /// accounts and users already blocked are left as they are.
+    pub fn strike(&self, x_user_id: &str, post_id: &str, text: &str, reason: &str, now_ms: i64) -> Result<Option<(usize, bool)>, String> {
+        let Some(wallet) = self.by_x(x_user_id).map(|u| u.wallet) else { return Ok(None) };
+        let (out, _) = self.update(&wallet, now_ms, |all, w| {
+            let u = all.get_mut(w).ok_or("user vanished")?;
+            if u.is_blocked() || u.strikes.iter().any(|s| s.post_id == post_id) {
+                return Ok((u.strikes.len(), false));
+            }
+            u.strikes.push(Strike { at_ms: now_ms, post_id: post_id.to_string(), text: text.chars().take(280).collect(), reason: reason.to_string() });
+            let block = u.strikes.len() >= STRIKES_TO_BLOCK;
+            if block {
+                u.blocked_ms = Some(now_ms);
+            }
+            Ok((u.strikes.len(), block))
+        })?;
+        self.audit(now_ms, &wallet, if out.1 { "blocked" } else { "strike" }, json!({"post_id": post_id, "reason": reason, "strikes": out.0}));
+        Ok(Some(out))
+    }
+
+    /// Unblocks the user whose X account is `who` (an id, or a handle with or without `@`) and
+    /// clears their strikes. Returns the user as they are now.
+    pub fn unblock(&self, who: &str, now_ms: i64) -> Result<User, String> {
+        let who = who.trim().trim_start_matches('@');
+        let wallet = {
+            let s = self.state.lock().expect("users lock");
+            s.users
+                .values()
+                .find(|u| u.x.as_ref().is_some_and(|x| x.user_id == who || x.handle.eq_ignore_ascii_case(who)))
+                .map(|u| u.wallet.clone())
+                .ok_or_else(|| format!("no linked user is {who}"))?
+        };
+        let (_, user) = self.update(&wallet, now_ms, |all, w| {
+            let u = all.get_mut(w).ok_or("user vanished")?;
+            u.strikes.clear();
+            u.blocked_ms = None;
+            Ok(())
+        })?;
+        self.audit(now_ms, &wallet, "unblocked", json!({"by": "admin"}));
+        Ok(user)
     }
 
     /// One audit line. Never pass secrets.

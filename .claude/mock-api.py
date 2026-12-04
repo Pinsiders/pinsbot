@@ -3,6 +3,7 @@ would sync stream rules on the real X app). Serves /api/config with the code tab
 crates/bot/src/codes.rs, and answers /api/me as signed out. Local use only."""
 
 import json
+import os
 import re
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -40,6 +41,24 @@ CONFIG = {
         "ttc": [[c, t, group(t)] for c, t in table("TTC")],
         "reserved": [list(r) for r in table("RESERVED")],
     },
+    "strikes_to_block": 2,
+    "admin": "pinsiderorg",
+}
+
+
+# MOCK_ME=blocked previews a signed-in user blocked after two strikes
+BLOCKED_ME = {
+    "wallet": "0x0000000000000000000000000000000000000abc",
+    "x": {"handle": "ana", "user_id": "111"},
+    "default_venue": "PopDEX",
+    "popdex": {"agent": None, "fee": None, "ready": False, "blocked": "blocked"},
+    "ready": False,
+    "blocked": "this account is blocked after two commands PINS could not read",
+    "strikes": [
+        {"at_ms": 1796200000000, "text": "@bigaccount @pinsbot lzzz50", "reason": "unknown market code \"zzz\" (\"lzzz50\")"},
+        {"at_ms": 1796203600000, "text": "@pinsbot l0b50", "reason": "leverage 0 cannot be used (\"l0b50\")"},
+    ],
+    "blocked_ms": 1796203600000,
 }
 
 
@@ -56,7 +75,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/config"):
             self._send(200, CONFIG)
         elif self.path.startswith("/api/me"):
-            self._send(401, {"error": "not signed in"})
+            if os.environ.get("MOCK_ME") == "blocked":
+                self._send(200, BLOCKED_ME)
+            else:
+                self._send(401, {"error": "not signed in"})
         else:
             self._send(404, {"error": "not in the stand-in"})
 

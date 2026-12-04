@@ -38,6 +38,10 @@ export interface SiteConfig {
   /** always PopDEX on PINS */
   /** the market codes the parser reads (the server's own table) */
   codes: Codes;
+  /** commands the bot cannot read before an account is blocked */
+  strikes_to_block: number;
+  /** the X account blocked users message to be unblocked */
+  admin: string;
   min_trade_usd: number;
   agent_days: number;
   exec: 'paper' | 'live';
@@ -78,6 +82,16 @@ export interface Me {
   /** true when at least one venue can trade */
   ready: boolean;
   blocked: string | null;
+  /** commands the bot could not read, oldest first */
+  strikes: Strike[];
+  /** set when the account was blocked for them */
+  blocked_ms: number | null;
+}
+
+export interface Strike {
+  at_ms: number;
+  text: string;
+  reason: string;
 }
 
 export class ApiError extends Error {

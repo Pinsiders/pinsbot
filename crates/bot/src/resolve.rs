@@ -22,10 +22,14 @@ use crate::markets::Market;
 /// A command with every field the venue needs, except leverage for an open.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Intent {
+    /// The exchange the post named; None means the default (PopDEX).
     pub exchange: Option<Exchange>,
     pub market: Market,
     pub action: Action,
     pub usd: Option<f64>,
+    /// A share of the available balance in percent; an open with neither `usd` nor `pct`
+    /// uses the whole balance.
+    pub pct: Option<f64>,
     pub leverage: Option<u32>,
     /// Which fields the model supplied (for the log).
     pub from_model: Vec<&'static str>,
@@ -120,11 +124,8 @@ impl Resolver {
         let (Some(action), Some(market)) = (action, market) else {
             return Err("I could not tell the action and market apart; try: long btc 10$".into());
         };
-        if action != Action::Close {
-            // the size is never the model's: it must be written in the post
-            p.usd.ok_or("say the size in USD, for example 10$")?;
-        }
-        Ok(Intent { exchange: p.exchange, market, action, usd: p.usd, leverage: p.leverage, from_model })
+        // the size is never the model's: an open with none written uses the whole balance
+        Ok(Intent { exchange: p.exchange, market, action, usd: p.usd, pct: p.pct, leverage: p.leverage, from_model })
     }
 }
 
@@ -141,6 +142,31 @@ pub struct Sizing {
     pub implied: bool,
     /// The size was cut to fit the balance at that leverage.
     pub shrunk: bool,
+    /// The size came from a share of the balance (100 for the whole balance).
+    pub share: Option<f64>,
+}
+
+/// How much to open: an amount in USD, or a share of the available balance in percent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Size {
+    Usd(f64),
+    Share(f64),
+}
+
+impl Size {
+    /// The size an intent asks for: its amount, its percent, or the whole balance.
+    pub fn of(usd: Option<f64>, pct: Option<f64>) -> Self {
+        match (usd, pct) {
+            (Some(u), _) => Self::Usd(u),
+            (None, Some(p)) => Self::Share(p),
+            (None, None) => Self::Share(100.0),
+        }
+    }
+
+    /// Whether the balance must be read to size it.
+    pub fn needs_balance(self, written_leverage: Option<u32>) -> bool {
+        matches!(self, Self::Share(_)) || written_leverage.is_none()
+    }
 }
 
 /// The largest position `available` can open at `lev`, with `fee` of its value kept for fees,
@@ -150,22 +176,38 @@ fn fits(available: f64, lev: u32, fee: f64) -> f64 {
     (available * lev / (1.0 + lev * fee) * 100.0).floor() / 100.0
 }
 
-/// Leverage and size for an open of `usd` (see the module docs). `fee` is the share of the
+/// Leverage and size for an open (see the module docs). `fee` is the share of the
 /// position's value its fees take (Builder fee plus [`TAKER_FEE_ROOM`]).
-pub fn sizing(usd: f64, written: Option<u32>, available: f64, venue_max: u32, fee: f64) -> Result<Sizing, String> {
+///
+/// A share of the balance (`lb`, `l10b`, `l10b50p`) uses that share as margin at the written
+/// leverage, or 1x: the position is margin times leverage, with room kept for fees.
+pub fn sizing(size: Size, written: Option<u32>, available: f64, venue_max: u32, fee: f64) -> Result<Sizing, String> {
     let max = venue_max.max(1);
-    if let Some(l) = written {
-        if l == 0 || l > max {
-            return Err(format!("{l}x is above this market's {max}x maximum"));
+    if let Some(l) = written
+        && (l == 0 || l > max)
+    {
+        return Err(format!("{l}x is above this market's {max}x maximum"));
+    }
+    let usd = match size {
+        Size::Usd(usd) => usd,
+        Size::Share(pct) => {
+            if available <= 0.0 {
+                return Err("there is no available balance".into());
+            }
+            let lev = written.unwrap_or(1);
+            let usd = fits(available * pct / 100.0, lev, fee);
+            return Ok(Sizing { leverage: lev, usd, implied: false, shrunk: false, share: Some(pct) });
         }
-        return Ok(Sizing { leverage: l, usd, implied: false, shrunk: false });
+    };
+    if let Some(l) = written {
+        return Ok(Sizing { leverage: l, usd, implied: false, shrunk: false, share: None });
     }
     if available <= 0.0 {
         return Err("there is no available balance".into());
     }
     let lev = if usd <= available { 1 } else { ((usd / available + 1e-9).floor() as u32).clamp(1, max) };
     let room = fits(available, lev, fee);
-    Ok(Sizing { leverage: lev, usd: usd.min(room), implied: lev > 1, shrunk: room < usd })
+    Ok(Sizing { leverage: lev, usd: usd.min(room), implied: lev > 1, shrunk: room < usd, share: None })
 }
 
 #[cfg(test)]
@@ -187,23 +229,40 @@ mod tests {
     #[test]
     fn leverage_is_one_x_when_the_size_fits_and_whole_multiples_above() {
         let fee = 0.002;
-        let s = sizing(100.0, None, 500.0, 100, fee).unwrap();
+        let s = sizing(Size::Usd(100.0), None, 500.0, 100, fee).unwrap();
         assert_eq!((s.leverage, s.usd, s.implied, s.shrunk), (1, 100.0, false, false), "fits: 1x");
-        let s = sizing(1_900.0, None, 200.0, 100, fee).unwrap();
+        let s = sizing(Size::Usd(1_900.0), None, 200.0, 100, fee).unwrap();
         assert_eq!((s.leverage, s.implied, s.shrunk), (9, true, true), "the owner's example: $1,900 on $200 is 9x");
         assert!(s.usd > 1_760.0 && s.usd < 1_800.0, "shrunk to what 9x of $200 opens with room for fees: {}", s.usd);
-        let s = sizing(2_000.0, None, 200.0, 100, 0.0).unwrap();
+        let s = sizing(Size::Usd(2_000.0), None, 200.0, 100, 0.0).unwrap();
         assert_eq!((s.leverage, s.usd, s.shrunk), (10, 2_000.0, false), "an exact multiple with no fees opens whole");
-        let s = sizing(10_000.0, None, 200.0, 20, fee).unwrap();
+        let s = sizing(Size::Usd(10_000.0), None, 200.0, 20, fee).unwrap();
         assert_eq!(s.leverage, 20, "capped by the market's maximum");
         assert!(s.usd < 4_000.0 && s.shrunk);
-        let s = sizing(200.0, None, 200.0, 100, fee).unwrap();
+        let s = sizing(Size::Usd(200.0), None, 200.0, 100, fee).unwrap();
         assert_eq!((s.leverage, s.shrunk), (1, true), "the whole balance at 1x leaves room for fees");
-        assert_eq!(sizing(300.0, None, 200.0, 100, fee).unwrap().leverage, 1, "1.5 times the balance is still 1x, shrunk");
-        let s = sizing(1_000_000.0, Some(10), 1.0, 100, fee).unwrap();
+        assert_eq!(sizing(Size::Usd(300.0), None, 200.0, 100, fee).unwrap().leverage, 1, "1.5 times the balance is still 1x, shrunk");
+        let s = sizing(Size::Usd(1_000_000.0), Some(10), 1.0, 100, fee).unwrap();
         assert_eq!((s.leverage, s.usd), (10, 1_000_000.0), "written leverage and any size are taken as written");
-        assert!(sizing(10.0, Some(150), 100.0, 100, fee).unwrap_err().contains("100x maximum"));
-        assert!(sizing(10.0, None, 0.0, 100, fee).unwrap_err().contains("no available balance"));
+        assert!(sizing(Size::Usd(10.0), Some(150), 100.0, 100, fee).unwrap_err().contains("100x maximum"));
+        assert!(sizing(Size::Usd(10.0), None, 0.0, 100, fee).unwrap_err().contains("no available balance"));
+    }
+
+    #[test]
+    fn the_whole_balance_or_a_share_of_it() {
+        let fee = 0.002;
+        let s = sizing(Size::of(None, None), None, 200.0, 100, fee).unwrap();
+        assert_eq!((s.leverage, s.share), (1, Some(100.0)), "lb: everything at 1x");
+        assert!(s.usd > 199.0 && s.usd < 200.0, "room left for fees: {}", s.usd);
+        let s = sizing(Size::of(None, None), Some(10), 200.0, 100, fee).unwrap();
+        assert_eq!(s.leverage, 10, "l10b: everything at 10x");
+        assert!(s.usd > 1_960.0 && s.usd < 2_000.0, "{}", s.usd);
+        let s = sizing(Size::of(None, Some(50.0)), Some(10), 200.0, 100, fee).unwrap();
+        assert!(s.usd > 980.0 && s.usd < 1_000.0 && s.share == Some(50.0), "l10b50p: half at 10x: {}", s.usd);
+        assert!(sizing(Size::of(None, None), Some(150), 200.0, 100, fee).unwrap_err().contains("100x maximum"));
+        assert!(sizing(Size::of(None, None), None, 0.0, 100, fee).unwrap_err().contains("no available balance"));
+        assert_eq!(Size::of(Some(50.0), None), Size::Usd(50.0));
+        assert!(Size::of(None, None).needs_balance(Some(10)) && !Size::Usd(5.0).needs_balance(Some(10)) && Size::Usd(5.0).needs_balance(None));
     }
 
     #[tokio::test]
@@ -211,7 +270,7 @@ mod tests {
         let r = resolver();
         assert_eq!(r.intent(parse("btc 10$"), "btc 10$").await.unwrap_err(), "say long, short or close");
         assert!(r.intent(parse("long 10$"), "").await.unwrap_err().contains("name the market"));
-        assert!(r.intent(parse("long btc"), "").await.unwrap_err().contains("size in USD"));
+        assert_eq!(r.intent(parse("long btc"), "").await.unwrap().usd, None, "no size: the whole balance");
         assert!(r.intent(parse("long btc 500000"), "").await.is_ok(), "no size cap");
         assert!(r.intent(parse("long btc eth 5"), "").await.unwrap_err().contains("two markets"));
         let i = r.intent(parse("long btc 10$ 3x"), "").await.unwrap();

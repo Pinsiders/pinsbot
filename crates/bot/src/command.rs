@@ -67,6 +67,8 @@ pub struct Parsed {
     pub exchange: Option<Exchange>,
     /// USD, rounded to cents.
     pub usd: Option<f64>,
+    /// A share of the available balance, in percent (`50p`, or `50%` in the long form).
+    pub pct: Option<f64>,
     pub leverage: Option<u32>,
     /// Conflicts and unreadable values, in the words a reply can quote.
     pub problems: Vec<String>,
@@ -74,23 +76,37 @@ pub struct Parsed {
     pub exchange_conflict: bool,
     /// Read as a turbo token.
     pub turbo: bool,
+    /// The whole post was a turbo token the bot could not read (`lzzz50`, `l0b50`, `cb50`):
+    /// why, in the words the site shows. No reply; it counts toward the two-strike block.
+    pub mistake: Option<String>,
+    /// The long form had a word that is not part of a command (`gonna`, `tonight`, `should`):
+    /// an open with no amount, or a close, is then an opinion or a question, not a trade.
+    pub extra_words: bool,
 }
 
 impl Parsed {
     /// Every field the action needs is present and nothing conflicts.
     pub fn complete(&self) -> bool {
         self.problems.is_empty()
+            && !self.opinion()
             && match self.action {
-                Some(Action::Close) => self.market.is_some(),
-                Some(_) => self.market.is_some() && self.usd.is_some(),
+                // an open with no size uses the whole available balance
+                Some(_) => self.market.is_some(),
                 None => false,
             }
     }
 
-    /// A long or short with no size: nothing can be executed, and it is left unanswered
-    /// (the size is never guessed).
-    pub fn missing_size(&self) -> bool {
-        matches!(self.action, Some(Action::Long | Action::Short)) && self.usd.is_none()
+    /// A command with no amount among other words: an open ("gonna long btc tonight",
+    /// "should I long btc?") or a close ("should I close btc?"). These act on the whole
+    /// balance or the whole position, so they run only when the post is nothing but the
+    /// command; this is never a trade (and never a strike: it is ordinary talk).
+    pub fn opinion(&self) -> bool {
+        self.extra_words && (self.whole_balance() || self.action == Some(Action::Close))
+    }
+
+    /// A long or short with no amount: it opens with the whole available balance.
+    pub fn whole_balance(&self) -> bool {
+        matches!(self.action, Some(Action::Long | Action::Short)) && self.usd.is_none() && self.pct.is_none()
     }
 
     /// A trade, or a try at one: a complete command, or at least two of action, market and
@@ -99,14 +115,16 @@ impl Parsed {
     /// naming two exchanges is never one: it is left unanswered, like chatter.
     pub fn is_trade(&self) -> bool {
         !self.exchange_conflict
-            && (self.complete() || [self.action.is_some(), self.market.is_some(), self.usd.is_some()].into_iter().filter(|b| *b).count() >= 2)
+            && !self.opinion()
+            && (self.complete()
+                || [self.action.is_some(), self.market.is_some(), self.usd.is_some() || self.pct.is_some()].into_iter().filter(|b| *b).count() >= 2)
     }
 }
 
 /// Words that carry no value: they may appear anywhere and are skipped.
 const FILLER: &[&str] = &[
     "open", "position", "pos", "a", "an", "the", "my", "on", "at", "with", "for", "of", "to", "please", "pls", "market", "size", "usd", "usdt", "lev",
-    "leverage", "now", "me", "i", "want", "go", "in", "and", "trade", "order",
+    "leverage", "now", "me", "i", "want", "go", "in", "and", "trade", "order", "all",
 ];
 
 fn set<T: PartialEq>(slot: &mut Option<T>, v: T, kind: &str, word: &str, problems: &mut Vec<String>) {
@@ -176,41 +194,86 @@ fn trim_punct(raw: &str) -> &str {
     raw.trim_matches(|c: char| matches!(c, ',' | '.' | '!' | '?' | ';' | ':' | '"' | '\'' | '(' | ')' | '[' | ']'))
 }
 
-/// A turbo token, or None when the word is not one. Read strictly by position: the action
-/// letter, the leverage digits, the code letters, the amount.
-fn turbo(w: &str, cat: &dyn Catalog) -> Option<Parsed> {
-    if !w.is_ascii() || w.len() < 2 {
-        return None;
+/// `50p` (and `50%` in the long form): a share of the available balance, more than 0 and at
+/// most 100. `Err` for a number out of range; `Ok(None)` for a word that is not a percent.
+fn percent(w: &str, sign_too: bool) -> Result<Option<f64>, ()> {
+    let Some(n) = w.strip_suffix('p').or_else(|| if sign_too { w.strip_suffix('%') } else { None }) else { return Ok(None) };
+    if n.is_empty() || !n.as_bytes()[0].is_ascii_digit() || !n.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Ok(None);
     }
+    let v: f64 = n.parse().map_err(|_| ())?;
+    if v > 0.0 && v <= 100.0 { Ok(Some(v)) } else { Err(()) }
+}
+
+/// What one token is to the turbo grammar.
+enum Turbo {
+    Trade(Parsed),
+    /// A turbo try (it has a digit) the bot cannot read, and why.
+    Mistake(String),
+    /// Not a turbo token: a word.
+    Not,
+}
+
+/// Reads a token strictly by position: the action letter, the leverage digits, the code
+/// letters, the amount (none: the whole balance; `p`: a percent of it). A token with a digit
+/// that does not read is a mistake; one without (`lmao`, `cool`) is just a word.
+fn turbo(w: &str, cat: &dyn Catalog) -> Turbo {
+    if !w.is_ascii() || w.len() < 2 {
+        return Turbo::Not;
+    }
+    let attempt = w.bytes().any(|b| b.is_ascii_digit());
+    let miss = |why: String| if attempt { Turbo::Mistake(why) } else { Turbo::Not };
     let (first, rest) = w.split_at(1);
     match first {
         "c" => {
             if !rest.bytes().all(|b| b.is_ascii_lowercase()) {
-                return None;
+                return miss(format!("a close takes only a market code (\"{w}\")"));
             }
-            let market = codes::turbo_market(rest, cat)?;
-            Some(Parsed { action: Some(Action::Close), market: Some(market), turbo: true, ..Parsed::default() })
+            match codes::turbo_market(rest, cat) {
+                Some(market) => Turbo::Trade(Parsed { action: Some(Action::Close), market: Some(market), turbo: true, ..Parsed::default() }),
+                None => Turbo::Not,
+            }
         }
         "l" | "s" => {
             let lev_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
             let (lev, rest) = rest.split_at(lev_end);
             let code_end = rest.find(|c: char| !c.is_ascii_lowercase()).unwrap_or(rest.len());
             let (code, amt) = rest.split_at(code_end);
-            if code.is_empty() || amt.is_empty() {
-                return None;
+            if code.is_empty() {
+                return miss(format!("no market code (\"{w}\")"));
             }
             let leverage = if lev.is_empty() {
                 None
             } else {
-                let l: u32 = lev.parse().ok().filter(|l| *l > 0 && lev.len() <= 3)?;
-                Some(l)
+                match lev.parse::<u32>() {
+                    Ok(l) if l > 0 && lev.len() <= 3 => Some(l),
+                    _ => return miss(format!("leverage {lev} cannot be used (\"{w}\")")),
+                }
             };
-            let usd = amount(amt).ok().flatten()?;
-            let market = codes::turbo_market(code, cat)?;
+            let Some(market) = codes::turbo_market(code, cat) else {
+                return if codes::RESERVED.iter().any(|(k, _)| *k == code) {
+                    miss(format!("\"{code}\" is a reserved code (\"{w}\")"))
+                } else {
+                    miss(format!("unknown market code \"{code}\" (\"{w}\")"))
+                };
+            };
+            let (usd, pct) = if amt.is_empty() {
+                (None, None)
+            } else if amt.ends_with('p') {
+                match percent(amt, false) {
+                    Ok(Some(v)) => (None, Some(v)),
+                    _ => return miss(format!("the percent must be more than 0 and at most 100 (\"{w}\")")),
+                }
+            } else {
+                match amount(amt) {
+                    Ok(Some(v)) => (Some(v), None),
+                    _ => return miss(format!("unreadable amount \"{amt}\" (\"{w}\")")),
+                }
+            };
             let action = if first == "l" { Action::Long } else { Action::Short };
-            Some(Parsed { action: Some(action), market: Some(market), usd: Some(usd), leverage, turbo: true, ..Parsed::default() })
+            Turbo::Trade(Parsed { action: Some(action), market: Some(market), usd, pct, leverage, turbo: true, ..Parsed::default() })
         }
-        _ => None,
+        _ => Turbo::Not,
     }
 }
 
@@ -224,10 +287,14 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
         .map(trim_punct)
         .filter(|w| !w.is_empty())
         .collect();
-    if let [only] = words.as_slice()
-        && let Some(p) = turbo(only, cat)
-    {
-        return p;
+    // a turbo token is the whole post; emoji and hashtags beside it do not count
+    let core: Vec<&str> = words.iter().copied().filter(|w| w.chars().any(|c| c.is_alphanumeric()) && !w.starts_with('#')).collect();
+    if let [only] = core.as_slice() {
+        match turbo(only, cat) {
+            Turbo::Trade(p) => return p,
+            Turbo::Mistake(why) => return Parsed { mistake: Some(why), turbo: true, ..Parsed::default() },
+            Turbo::Not => {}
+        }
     }
     let mut p = Parsed::default();
     // market words, strong and weak (codes.rs): a weak one counts only without a strong one
@@ -240,8 +307,8 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
             set(&mut p.exchange, Exchange::PopDex, "exchange", w, &mut p.problems);
             continue;
         }
-        if !w.chars().any(|c| c.is_alphanumeric()) {
-            continue; // punctuation, emoji
+        if !w.chars().any(|c| c.is_alphanumeric()) || w.starts_with('#') {
+            continue; // punctuation, emoji, hashtags
         }
         if w.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
             p.problems.push(format!("an unreadable word (\"{w}\")"));
@@ -267,14 +334,27 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
             }
         } else if let Some(l) = leverage(word) {
             set(&mut p.leverage, l, "leverage", word, &mut p.problems);
+        } else if let Some(pct) = percent(w, true).unwrap_or_else(|()| {
+            p.problems.push(format!("a percent must be more than 0 and at most 100 (\"{w}\")"));
+            None
+        }) {
+            set(&mut p.pct, pct, "size", w, &mut p.problems);
         } else {
             match amount(w) {
                 Ok(Some(usd)) => set(&mut p.usd, usd, "size", w, &mut p.problems),
                 Err(()) => p.problems.push(format!("an unreadable amount (\"{w}\")")),
-                // other words are skipped: the resolver decides whether what is left is enough
-                Ok(None) => {}
+                // other words are skipped: the resolver decides whether what is left is enough,
+                // but an open with no amount among them is not a command (`opinion`)
+                Ok(None) => p.extra_words = true,
             }
         }
+    }
+    if p.usd.is_some() && p.pct.is_some() {
+        p.problems.push("two sizes (an amount and a percent)".into());
+    }
+    // a weak word passed over for a stronger one is an extra word too ("long btc for me n u")
+    if !strong.is_empty() && !weak.is_empty() {
+        p.extra_words = true;
     }
     let named = if strong.is_empty() { weak } else { strong };
     match named.as_slice() {
@@ -339,11 +419,124 @@ mod tests {
     }
 
     #[test]
-    fn what_is_not_a_turbo_token() {
-        for t in ["lk50", "lzzz50", "lb", "c", "l0b50", "l1000b50", "cb50", "lb50 lfg", "long", "close", "short"] {
-            assert!(!p(t).turbo, "{t}");
+    fn the_whole_balance_and_percent_forms() {
+        // every form, on BTC (a CTC) and NVDA (a TTC), long and short
+        // (token, action, market, leverage, amount, percent)
+        type Case = (&'static str, Action, &'static str, Option<u32>, Option<f64>, Option<f64>);
+        let cases: [Case; 24] = [
+            ("lb", Action::Long, "BTC", None, None, None),
+            ("sb", Action::Short, "BTC", None, None, None),
+            ("lna", Action::Long, "NVDA", None, None, None),
+            ("sna", Action::Short, "NVDA", None, None, None),
+            ("l10b", Action::Long, "BTC", Some(10), None, None),
+            ("s10b", Action::Short, "BTC", Some(10), None, None),
+            ("l5na", Action::Long, "NVDA", Some(5), None, None),
+            ("s5na", Action::Short, "NVDA", Some(5), None, None),
+            ("lb50", Action::Long, "BTC", None, Some(50.0), None),
+            ("sb50", Action::Short, "BTC", None, Some(50.0), None),
+            ("lna250", Action::Long, "NVDA", None, Some(250.0), None),
+            ("sna250", Action::Short, "NVDA", None, Some(250.0), None),
+            ("l10b50", Action::Long, "BTC", Some(10), Some(50.0), None),
+            ("s10b50", Action::Short, "BTC", Some(10), Some(50.0), None),
+            ("l5na250", Action::Long, "NVDA", Some(5), Some(250.0), None),
+            ("s5na250", Action::Short, "NVDA", Some(5), Some(250.0), None),
+            ("lb50p", Action::Long, "BTC", None, None, Some(50.0)),
+            ("sb50p", Action::Short, "BTC", None, None, Some(50.0)),
+            ("lna25p", Action::Long, "NVDA", None, None, Some(25.0)),
+            ("sna25p", Action::Short, "NVDA", None, None, Some(25.0)),
+            ("l10b50p", Action::Long, "BTC", Some(10), None, Some(50.0)),
+            ("s10b50p", Action::Short, "BTC", Some(10), None, Some(50.0)),
+            ("l5na25p", Action::Long, "NVDA", Some(5), None, Some(25.0)),
+            ("s5na25p", Action::Short, "NVDA", Some(5), None, Some(25.0)),
+        ];
+        for (t, action, market, lev, usd, pct) in cases {
+            let x = p(t);
+            assert_eq!((x.action, x.market.clone(), x.leverage, x.usd, x.pct, x.turbo), (Some(action), m(market), lev, usd, pct, true), "{t}");
+            assert!(x.complete() && x.is_trade() && x.mistake.is_none(), "{t}");
+            assert_eq!(x.whole_balance(), usd.is_none() && pct.is_none(), "{t}");
         }
-        assert!(!p("lk50").is_trade(), "reserved letters name nothing");
+        assert_eq!(p("l10btc").market, m("BTC"), "full symbols too");
+        assert_eq!((p("lp50p").market, p("lp50p").pct), (m("KPEPE"), Some(50.0)), "p is PEPE before the digits and percent after");
+        assert_eq!(p("lb12.5p").pct, Some(12.5));
+        assert_eq!(p("lb100p").pct, Some(100.0));
+        assert_eq!(p("l10b50 🚀").usd, Some(50.0), "emoji beside the token do not count");
+        assert_eq!(p("l10b50 #btc").usd, Some(50.0), "nor hashtags");
+        // the long form: no amount is the whole balance, % or p a share of it
+        let x = p("long btc 10x");
+        assert!(x.complete() && x.whole_balance() && x.leverage == Some(10));
+        assert_eq!(p("long btc 50% 10x").pct, Some(50.0));
+        assert_eq!(p("short nvda 25p").pct, Some(25.0));
+        assert_eq!(p("long p 50").market, m("KPEPE"), "p alone is still PEPE");
+        assert!(p("long btc 50$ 20%").problems[0].contains("two sizes"));
+        assert!(p("long btc 150%").problems[0].contains("at most 100"));
+    }
+
+    #[test]
+    fn the_whole_balance_only_for_a_post_that_is_nothing_but_a_command() {
+        // opinions and questions with an action and a market but no amount: never a trade
+        for t in [
+            "@pinsbot gonna long btc tonight",
+            "@pinsbot I'd never short eth",
+            "@pinsbot should I long btc?",
+            "@pinsbot long btc for me n u",
+            "@pinsbot long btc near the top",
+            "@pinsbot short eth lol",
+        ] {
+            let x = p(t);
+            assert!(x.opinion() && !x.is_trade() && !x.complete() && x.mistake.is_none(), "talk, not a trade, not a strike: {t}");
+        }
+        // a post of command words only: the whole balance
+        for t in [
+            "@pinsbot long btc",
+            "@pinsbot long btc 10x",
+            "@pinsbot please open long btc 10x",
+            "@pinsbot long $btc 10x pd",
+            "@pinsbot long btc 🚀",
+            "@pinsbot long btc #pins",
+        ] {
+            let x = p(t);
+            assert!(x.complete() && x.whole_balance() && !x.opinion(), "a command: {t}");
+        }
+        // a close acts on the whole position: the same rule
+        for t in ["@pinsbot should I close btc?", "@pinsbot never close eth", "@pinsbot close btc lol", "@pinsbot gonna close btc tonight"] {
+            let x = p(t);
+            assert!(x.opinion() && !x.is_trade() && x.mistake.is_none(), "talk, not a close: {t}");
+        }
+        for t in ["@pinsbot close btc", "@pinsbot please close my btc position now", "@pinsbot close all btc", "@pinsbot close btc pd", "@pinsbot cb"] {
+            let x = p(t);
+            assert!(x.complete() && x.action == Some(Action::Close) && !x.opinion(), "a close: {t}");
+        }
+        // a written amount or percent makes the intent clear: extra words are fine
+        assert_eq!(p("@pinsbot long btc 50$ tonight").usd, Some(50.0));
+        assert!(p("@pinsbot long btc 50$ tonight").complete());
+        assert!(p("@pinsbot long btc 50% tonight").complete());
+        // turbo is one token anyway
+        assert!(p("@pinsbot l10b").complete() && !p("@pinsbot l10b").opinion());
+    }
+
+    #[test]
+    fn mistakes_are_turbo_tries_with_a_digit_that_do_not_read() {
+        for (t, why) in [
+            ("lzzz50", "unknown market code"),
+            ("lk50", "reserved code"),
+            ("l0b50", "leverage 0"),
+            ("l1000b50", "leverage 1000"),
+            ("cb50", "a close takes only a market code"),
+            ("lb5o", "unreadable amount"),
+            ("lb150p", "the percent"),
+            ("lb0p", "the percent"),
+            ("s2", "no market code"),
+            ("l10zz", "unknown market code"),
+            ("l8r", "unknown market code"),
+        ] {
+            let x = p(t);
+            assert!(x.mistake.as_deref().is_some_and(|m| m.contains(why)), "{t}: {:?}", x.mistake);
+            assert!(!x.is_trade() && x.action.is_none(), "{t}: never executed");
+        }
+        for t in ["lmao", "sure", "cool", "cute", "lfg", "c", "lb50 lfg", "long", "close", "short", "gm"] {
+            let x = p(t);
+            assert!(x.mistake.is_none(), "a word, not a mistake: {t}");
+        }
         assert!(!p("lb50 lfg").is_trade(), "a turbo token inside a sentence is not read");
     }
 
@@ -383,8 +576,8 @@ mod tests {
             assert!(p(t).exchange_conflict && !p(t).is_trade(), "two exchanges: no reply at all: {t}");
         }
         assert!(!p("long btc 10 pd popdex *").exchange_conflict, "PopDEX named three ways is one exchange");
-        assert!(p("long btc").missing_size() && p("short eth pd").missing_size(), "an open with no size");
-        assert!(!p("close btc").missing_size() && !p("long btc 20$").missing_size() && !p("btc").missing_size());
+        assert!(p("long btc").whole_balance() && p("short eth pd").whole_balance(), "an open with no size uses the whole balance");
+        assert!(!p("close btc").whole_balance() && !p("long btc 20$").whole_balance() && !p("btc").whole_balance());
     }
 
     #[test]
@@ -406,7 +599,7 @@ mod tests {
         assert!(p("lоng btc 10").problems[0].contains("unreadable word"), "a Cyrillic o");
         let x = p("btc 10$ 2x");
         assert!(x.action.is_none() && !x.complete(), "no action: for the resolver");
-        assert!(!p("long btc").complete(), "an open needs a size");
+        assert!(p("long btc").complete(), "an open with no size is complete: the whole balance");
         assert!(p("close eth").complete(), "a close needs none");
         assert_eq!(p("long btc 10 10").problems, Vec::<String>::new(), "the same value twice is fine");
         assert!(p("gm 🚀 https://t.co/x @someone").problems.is_empty());

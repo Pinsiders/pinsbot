@@ -25,7 +25,7 @@ use crate::command::{Action, parse};
 use crate::mentions::MentionRef;
 use crate::onboarding::Onboarding;
 use crate::reply::Replier;
-use crate::resolve::{Resolver, sizing};
+use crate::resolve::{Resolver, Size, sizing};
 use crate::state::ClaimLog;
 use crate::venues::Fill;
 use crate::xapi::{Since, XApi, XError};
@@ -214,22 +214,30 @@ impl App {
         if own || m.repost || m.quote || m.edited {
             return None;
         }
-        // Anything that is not a trade (or a try at one), any post naming two exchanges, and a
-        // whole post that opens with no size get no reply, no second read and no model call.
-        // They are not claimed either, so a full-text copy from another source can still be
-        // handled.
+        // a blocked user gets nothing at all (they are out of the stream rules too)
+        let user = self.accounts.users.by_x(&m.author_id);
+        if user.as_ref().is_some_and(|u| u.is_blocked()) {
+            return None;
+        }
         let parsed = parse(&m.text, self.accounts.catalog());
+        let linked = self.onboarding.allowed(&m.author_id) && (self.accounts.has_venue(&m.author_id) || user.is_some());
+        // A turbo try the bot cannot read: no reply, and a strike; the second one blocks.
+        if let Some(why) = &parsed.mistake {
+            if linked && !m.created_secs.is_some_and(|c| Self::now_secs() - c > self.max_age_secs) {
+                return self.strike(m, why);
+            }
+            return None;
+        }
+        // Anything that is not a trade (or a try at one), and any post naming two exchanges,
+        // get no reply, no second read and no model call. They are not claimed either, so a
+        // full-text copy from another source can still be handled.
         if !parsed.is_trade() {
             tracing::info!("mention {} is not a trade; no reply", m.id);
             return None;
         }
-        if m.full_text && parsed.missing_size() {
-            tracing::info!("mention {} opens with no size; no reply", m.id);
-            return None;
-        }
         // Only linked X accounts still on the allowlist trade, each on its own account; the
         // rest get no reply.
-        if !self.onboarding.allowed(&m.author_id) || (!self.accounts.has_venue(&m.author_id) && self.accounts.users.by_x(&m.author_id).is_none()) {
+        if !linked {
             return None;
         }
         match self.claims.lock().expect("claims lock").claim(&m.id) {
@@ -244,32 +252,38 @@ impl App {
         // The fast path: the delivered text is the whole post, or already a complete
         // command. Otherwise read the post by id (a long post can arrive cut short), falling
         // back to the delivered text if X cannot be reached in time.
-        let fast = m.full_text || parsed.complete();
-        let (text, created) = if fast {
-            (m.text.clone(), m.created_secs)
+        // an open with no amount uses the whole balance, so it runs only on the whole post
+        let fast = m.full_text || (parsed.complete() && !parsed.whole_balance());
+        let (text, created, whole) = if fast {
+            (m.text.clone(), m.created_secs, true)
         } else {
             match tokio::time::timeout(READ_WAIT, self.x.post(&m.id)).await {
-                Ok(Ok(p)) if p.author_id == m.author_id => (p.text, m.created_secs.or(p.created_secs)),
+                Ok(Ok(p)) if p.author_id == m.author_id => (p.text, m.created_secs.or(p.created_secs), true),
                 Ok(Ok(p)) => {
                     tracing::warn!("mention {}: X now gives author {} instead of {}; not executing", m.id, p.author_id, m.author_id);
                     return Some(String::new());
                 }
                 Ok(Err(e)) => {
                     tracing::warn!("mention {}: could not read the post ({e}); using the delivered text", m.id);
-                    (m.text.clone(), m.created_secs)
+                    (m.text.clone(), m.created_secs, false)
                 }
                 Err(_) => {
                     tracing::warn!("mention {}: reading the post took over {} s; using the delivered text", m.id, READ_WAIT.as_secs());
-                    (m.text.clone(), m.created_secs)
+                    (m.text.clone(), m.created_secs, false)
                 }
             }
         };
-        // the full text names two exchanges, or opens with no size: nothing is executed and
-        // nothing is answered
+        // the full text names two exchanges, or is not a command after all: nothing is
+        // executed and nothing is answered
         if !fast {
             let full = parse(&text, self.accounts.catalog());
-            if full.exchange_conflict || full.missing_size() {
-                tracing::info!("mention {} names two exchanges or no size; no reply", m.id);
+            if full.exchange_conflict || full.mistake.is_some() || !full.is_trade() {
+                tracing::info!("mention {} is not a command in full; no reply", m.id);
+                return Some(String::new());
+            }
+            // the whole balance only on the whole post: a cut-short text may have lost its amount
+            if !whole && full.whole_balance() {
+                tracing::info!("mention {} opens with the whole balance but its full text could not be read; not executing", m.id);
                 return Some(String::new());
             }
         }
@@ -301,6 +315,30 @@ impl App {
         Some(reply)
     }
 
+    /// Records a strike for a command the bot could not read, once per post (the claim log
+    /// keeps a post seen by the stream and a search from counting twice). No reply. The
+    /// second strike blocks the user, which takes them out of the stream rules at once.
+    fn strike(&self, m: &MentionRef, why: &str) -> Option<String> {
+        match self.claims.lock().expect("claims lock").claim(&m.id) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                tracing::error!("could not record mention {}: {e}; not counting it", m.id);
+                return None;
+            }
+        }
+        match self.accounts.users.strike(&m.author_id, &m.id, &m.text, why, bot_popdex::ws::now_ms()) {
+            Ok(Some((n, true))) => {
+                tracing::warn!("mention {} could not be read ({why}); strike {n}: @{} is now blocked", m.id, m.author_handle);
+                self.onboarding.changed.notify_one();
+            }
+            Ok(Some((n, false))) => tracing::info!("mention {} could not be read ({why}); strike {n} for @{}", m.id, m.author_handle),
+            Ok(None) => {}
+            Err(e) => tracing::error!("could not record a strike for mention {}: {e}", m.id),
+        }
+        Some(String::new())
+    }
+
     /// Parse, resolve and execute on the author's venue for it; always returns the reply text.
     pub async fn execute(&self, author_id: &str, text: &str) -> String {
         let parsed = parse(text, self.accounts.catalog());
@@ -327,8 +365,8 @@ impl App {
                 Err(e) => format!("Not executed: {e}."),
             },
             side_action => {
-                let usd = intent.usd.unwrap_or_default();
-                let available = if intent.leverage.is_some() {
+                let size = Size::of(intent.usd, intent.pct);
+                let available = if !size.needs_balance(intent.leverage) {
                     f64::INFINITY
                 } else {
                     match venue.available_usd().await {
@@ -336,13 +374,16 @@ impl App {
                         Err(e) => return format!("Not executed: could not read the balance ({e})."),
                     }
                 };
-                let s = match sizing(usd, intent.leverage, available, spec.max_leverage, self.fee_room) {
+                let s = match sizing(size, intent.leverage, available, spec.max_leverage, self.fee_room) {
                     Ok(s) => s,
                     Err(why) => return format!("Not executed: {why}."),
                 };
                 let side: i8 = if side_action == Action::Long { 1 } else { -1 };
-                let note = if s.shrunk {
-                    format!(" (cut from ${usd:.2} to fit your ${available:.2} balance)")
+                let note = if let Some(pct) = s.share {
+                    let share = if pct >= 100.0 { "all".to_string() } else { format!("{pct}%") };
+                    format!(" ({share} of your ${available:.2} balance)")
+                } else if s.shrunk {
+                    format!(" (cut from ${:.2} to fit your ${available:.2} balance)", intent.usd.unwrap_or_default())
                 } else if s.implied {
                     " (size over balance)".to_string()
                 } else {

@@ -771,8 +771,8 @@ async fn a_post_is_read_by_id_only_when_it_may_have_been_cut_short() {
     assert_eq!(reads(&s), 2);
     s.lock().unwrap().post_override = None;
 
-    // a post X cannot find falls back to the delivered text: here an open with no size,
-    // claimed and never answered
+    // a post X cannot find falls back to the delivered text, but an open with no size (the
+    // whole balance) runs only on the whole post: claimed, never executed, never answered
     let before = replies(&s).len();
     assert_eq!(app.dispatch(pushed(&snowflake(3, 1), ANA, "@pinbot short btc")).await.unwrap(), Some(String::new()));
     assert_eq!(reads(&s), 3);
@@ -780,12 +780,14 @@ async fn a_post_is_read_by_id_only_when_it_may_have_been_cut_short() {
     let r = app.dispatch(pushed(&snowflake(6, 1), ANA, "@pinbot short btc 5000$ 500x")).await.unwrap().unwrap();
     assert!(r.contains("above this market's 100x maximum"), "{r}");
 
-    // the poll asks for the full text already, so an open with no size there is not re-read
-    // or answered at all
+    // the poll asks for the full text already, so an open with no size there runs with the
+    // whole balance, without a second read
     add(&s, 4, ANA, "@pinbot short eth", 1);
-    assert_eq!(app.poll_once().await, 0, "not claimed");
+    assert_eq!(app.poll_once().await, 1);
     assert_eq!(reads(&s), 3);
-    assert_eq!(replies(&s).len(), before + 1, "only the refused try with a size was answered");
+    let r = replies(&s);
+    assert_eq!(r.len(), before + 2);
+    assert!(r[before + 1].1.starts_with("Short ETH $") && r[before + 1].1.contains("at 1x (all of your $"), "{}", r[before + 1].1);
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -951,21 +953,20 @@ async fn chatter_gets_no_reply_no_second_read_no_model_and_no_claim() {
         "@pinbot btc to the moon",
         "@pinbot how do I start?",
         "@pinbot what is 50x?",
+        "@pinbot gonna long btc tonight",
+        "@pinbot should I short eth?",
+        "@pinbot should I close btc?",
         "@pinbot short eth 30 * bk",
     ] {
         assert_eq!(app.dispatch(pushed(&id, ANA, text)).await.unwrap(), None, "{text}");
     }
     assert!(replies(&s).is_empty());
+    assert!(app.accounts.users.by_x(ANA).unwrap().strikes.is_empty(), "talk is never a strike");
     let (reads, model_calls) = {
         let m = s.lock().unwrap();
         (m.post_reads, m.model_calls)
     };
-    for text in ["@pinbot long btc", "@pinbot short eth pd 3x"] {
-        let mut whole = pushed(&id, ANA, text);
-        whole.full_text = true;
-        assert_eq!(app.dispatch(whole).await.unwrap(), None, "the whole post, and no size: no reply: {text}");
-    }
-    assert_eq!((reads, model_calls), (0, 0), "chatter, posts naming two exchanges and opens with no size are never read again, sent to the model or answered");
+    assert_eq!((reads, model_calls), (0, 0), "chatter and posts naming two exchanges are never read again, sent to the model or answered");
     // not claimed: the same post, read in full from another source, is still handled
     let mut full = pushed(&id, ANA, "@pinbot gm, long btc 20$");
     full.full_text = true;
@@ -1392,4 +1393,48 @@ async fn every_page_of_popdex_leverage_tiers_is_read() {
     let tiers = rest.futures_tiers().await.unwrap();
     assert_eq!(tiers.len(), 45, "PopDEX sends 20 a page: the first page alone left most markets on a default leverage");
     assert_eq!((tiers[0].symbol.as_str(), tiers[44].symbol.as_str()), ("M0USDT", "M44USDT"));
+}
+
+#[tokio::test]
+async fn two_unreadable_turbo_commands_block_the_user_until_the_admin_unblocks() {
+    let claims = temp("strikes");
+    let (app, s) = rig(1_000.0, &claims).await;
+    let now = bot_popdex::ws::now_ms();
+    // a word is chatter, never a strike
+    assert_eq!(app.dispatch(pushed(&snowflake(1, 1), ANA, "@pinbot lmao")).await.unwrap(), None);
+    // a turbo try with a digit that does not read: claimed, no reply, one strike, counted once
+    let first = snowflake(2, 1);
+    assert_eq!(app.dispatch(pushed(&first, ANA, "@pinbot lzzz50 🚀")).await.unwrap(), Some(String::new()));
+    assert_eq!(app.dispatch(pushed(&first, ANA, "@pinbot lzzz50 🚀")).await.unwrap(), None, "the same post from a search does not count twice");
+    let u = app.accounts.users.by_x(ANA).unwrap();
+    assert_eq!((u.strikes.len(), u.is_blocked()), (1, false));
+    assert!(u.strikes[0].reason.contains("unknown market code"), "{}", u.strikes[0].reason);
+    // a good trade in between: no amount is the whole balance
+    let mut whole = pushed(&snowflake(3, 1), ANA, "@pinbot l10b");
+    whole.full_text = true;
+    let r = app.dispatch(whole).await.unwrap().unwrap();
+    assert!(r.starts_with("Long BTC $9803.92 at 10x (all of your $1000.00 balance) on PopDEX paper"), "{r}");
+    // the second strike blocks, still without a reply
+    assert_eq!(app.dispatch(pushed(&snowflake(4, 1), ANA, "@pinbot l0b50")).await.unwrap(), Some(String::new()));
+    let u = app.accounts.users.by_x(ANA).unwrap();
+    assert!(u.is_blocked() && u.strikes.len() == 2);
+    assert_eq!(replies(&s).len(), 1, "only the good trade was answered");
+    // blocked: nothing at all, and out of the stream rules (no more billed reads)
+    assert_eq!(app.dispatch(pushed(&snowflake(5, 1), ANA, "@pinbot cb")).await.unwrap(), None);
+    assert!(app.accounts.users.tradeable(now, app.accounts.terms()).is_empty());
+    // the site shows why, so the user knows to message the admin
+    let status = app.onboarding.status(&wallet_of(ANA), now);
+    assert_eq!(status["strikes"].as_array().unwrap().len(), 2);
+    assert!(status["blocked_ms"].is_number() && status["ready"] == false, "{status}");
+    assert!(status["strikes"][1]["reason"].as_str().unwrap().contains("leverage 0"));
+    // the admin unblocks: strikes cleared, trading again
+    app.accounts.users.unblock("@user111", now).unwrap();
+    app.accounts.sync(now);
+    assert_eq!(app.accounts.users.tradeable(now, app.accounts.terms()), [ANA]);
+    let r = app.dispatch(pushed(&snowflake(6, 1), ANA, "@pinbot cb")).await.unwrap().unwrap();
+    assert!(r.starts_with("Closed BTC on PopDEX paper"), "{r}");
+    assert!(app.accounts.users.by_x(ANA).unwrap().strikes.is_empty());
+    let audit = std::fs::read_to_string(claims.with_extension("audit.log")).unwrap();
+    assert!(audit.contains("\"strike\"") && audit.contains("\"blocked\"") && audit.contains("\"unblocked\""));
+    let _ = std::fs::remove_file(&claims);
 }

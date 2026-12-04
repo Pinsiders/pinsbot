@@ -18,7 +18,7 @@ export function Template({ bot, min }: { bot: string; min: number }) {
     { word: 'l', label: 'Action', note: 'l long · s short · c close', tone: 'brand' },
     { word: '10', label: 'Leverage', note: 'optional', tone: 'optional' },
     { word: 'b', label: 'Market', note: 'a code (b, e, na) or the symbol', tone: 'bone' },
-    { word: `${size}`, label: 'Size', note: 'USD; 1k, 1.5m work', tone: 'bone' },
+    { word: `${size}`, label: 'Size', note: 'USD (1k, 2m); 50p is half your balance; none is all of it', tone: 'optional' },
   ];
   const ink = {
     mention: 'text-[#1d9bf0]',
@@ -57,15 +57,16 @@ export function Template({ bot, min }: { bot: string; min: number }) {
       <ul className="mt-6 grid gap-3 text-[14px] text-muted sm:grid-cols-3">
         <li className="rounded-2xl border border-line bg-surface p-4">
           <span className="mb-1 block font-semibold text-fg">The size is the position</span>
-          <Code>{`l10b${size}`}</Code> is a ${size} position on ${(size / 10).toFixed(2)} of margin. Leave out the leverage and it follows your balance.
+          <Code>{`l10b${size}`}</Code> is a ${size} position on ${(size / 10).toFixed(2)} of margin. Leave out the size and your whole balance is used: <Code>lb</Code> at 1x,{' '}
+          <Code>l10b</Code> at 10x.
         </li>
         <li className="rounded-2xl border border-line bg-surface p-4">
           <span className="mb-1 block font-semibold text-fg">Closing needs only the market</span>
           <Code>cb</Code> or <Code>close btc</Code> closes the whole position.
         </li>
         <li className="rounded-2xl border border-line bg-surface p-4">
-          <span className="mb-1 block font-semibold text-fg">Incomplete posts are skipped</span>
-          No size, or a token inside a sentence: no trade and no reply.
+          <span className="mb-1 block font-semibold text-fg">Unreadable tokens count</span>
+          A token PINS cannot read (<Code>lzzz50</Code>) gets no reply and counts against you: two block the account.
         </li>
       </ul>
     </section>

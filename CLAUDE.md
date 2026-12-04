@@ -28,6 +28,15 @@ every market and code.
 - **Two command forms.** Turbo: one token, fixed order, `<l|s><leverage><code><amount>` and
   `c<code>`, read strictly by position (`sx500` is short XRP). Long form: any word order.
   Amounts take `k` and `m`. Full symbols always work next to the codes.
+- **No amount = the whole available balance** (`lb`, `l10b`, `long btc 10x`; in the long form
+  only when every word is a command word, so an opinion is never a trade; a close follows the
+  same rule); a trailing `p`
+  is a percent of it (`l10b50p`; the long form also takes `%`). No `*`, no `%` in turbo. The
+  owner accepted the pitfalls (`lol` = long ORCL all-in, `s4s`, `50k` vs `50p`); do not add
+  guards unless asked.
+- **Two strikes block.** Only single turbo tries with a digit that do not read count (no reply,
+  once per post); words never do. A blocked user is ignored and out of the stream rules until
+  the admin (`@pinsiderorg`, `POST /admin/unblock`) unblocks them.
 - **Codes:** CTC (Crypto Tag Code, one letter, first letter of a well-known coin) and TTC
   (TradFi Tag Code, first and last letter of the symbol). The owner sets them; never rename a
   code or drop symbol support to avoid a collision. A new code must not equal another code,

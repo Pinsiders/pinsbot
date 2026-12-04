@@ -154,6 +154,43 @@ function NoticeBar({ notice, onClose }: { notice: Notice; onClose: () => void })
   );
 }
 
+/** After a command PINS could not read: a warning; after the last one allowed: the block, why,
+ * and who to message. */
+function StrikeNotice({ me, admin, max }: { me: Me | null; admin: string; max: number }) {
+  if (!me || me.strikes.length === 0) return null;
+  const blocked = me.blocked_ms !== null;
+  const left = Math.max(max - me.strikes.length, 0);
+  return (
+    <div role={blocked ? 'alert' : 'status'} className={`mb-4 rounded-2xl border px-4 py-4 ${blocked ? 'border-bad/50 bg-bad/10' : 'border-line bg-surface-2'}`}>
+      <p className="font-bold text-white">
+        {blocked ? 'Your account is blocked.' : `PINS could not read a command of yours. ${left === 1 ? 'One more' : `${left} more`} and your account is blocked.`}
+      </p>
+      <p className="mt-1 text-[14px] text-muted">
+        {blocked ? `PINS no longer reads your posts, after ${me.strikes.length} commands it could not read:` : 'It was not traded and got no reply:'}
+      </p>
+      <ul className="mt-3 space-y-2">
+        {me.strikes.map((st) => (
+          <li key={`${st.at_ms}-${st.text}`} className="rounded-xl border border-line bg-ink/60 px-3 py-2 text-[13px]">
+            <span className="break-all font-mono text-bone">{st.text}</span>
+            <span className="block text-muted">
+              {st.reason} · {new Date(st.at_ms).toLocaleString()}
+            </span>
+          </li>
+        ))}
+      </ul>
+      {blocked && (
+        <p className="mt-3 text-[14px] text-fg">
+          To be unblocked, send a direct message to{' '}
+          <a href={`https://x.com/${admin}`} target="_blank" rel="noopener noreferrer" className="font-semibold text-[#1d9bf0] hover:underline">
+            @{admin}
+          </a>{' '}
+          on X.
+        </p>
+      )}
+    </div>
+  );
+}
+
 // -- the page ----------------------------------------------------------------------------------
 
 export function Onboarding() {
@@ -440,6 +477,7 @@ export function Onboarding() {
           </div>
 
           <NoticeBar notice={notice} onClose={() => setNotice(null)} />
+          <StrikeNotice me={me} admin={cfg?.admin ?? 'pinsiderorg'} max={cfg?.strikes_to_block ?? 2} />
 
           <ol className="grid gap-3">
             <SetupStep n={1} title="Sign in with your wallet" state={stepState(signed, loaded)} summary={me && <span className="font-mono">{short(me.wallet)}</span>}>

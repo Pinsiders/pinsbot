@@ -52,14 +52,27 @@ export function Faq({ fee, min }: { fee: string | null; min: number }) {
             opens at the largest whole multiple of your balance (<Code>$1,900</Code> on <Code>$200</Code> is 9x), and the size is cut to what that opens, with room for fees.
           </p>
         </Item>
+        <Item q="Can I trade without writing a size?">
+          <p>
+            Yes: no size means your whole available balance. <Code>lb</Code> puts all of it into BTC at 1x, <Code>l10b</Code> at 10x. A number with <Code>p</Code> is a share
+            of it: <Code>l10b50p</Code> is half your balance at 10x (in the long form, <Code>long btc 50% 10x</Code>). Without a size, a post must be only the command:
+            &quot;gonna long btc tonight&quot; is never a trade, and &quot;should I close btc?&quot; closes nothing.
+          </p>
+        </Item>
         <Item q="Cross or isolated margin?">
           <p>
             Cross: PopDEX does not offer isolated margin yet, so your whole available balance backs your positions. Keep on PopDEX only what you mean to trade with.
           </p>
         </Item>
+        <Item q="Why was my account blocked?">
+          <p>
+            Two commands PINS could not read, such as an unknown code (<Code>lzzz50</Code>) or a leverage of 0 (<Code>l0b50</Code>), block an account: each one is read and
+            paid for and leads nowhere. Ordinary words never count. This page lists the two posts; to be unblocked, send a direct message to <Code>@pinsiderorg</Code> on X.
+          </p>
+        </Item>
         <Item q="Why did the bot not reply to my post?">
           <p>
-            It answers only trades from accounts set up here: an action, a market and a size, mentioning the bot. A turbo token inside a sentence, a post with no size,
+            It answers only trades from accounts set up here: an action and a market, mentioning the bot. A turbo token inside a sentence, a token PINS cannot read,
             reposts, quote posts, edited posts and anything older than 10 minutes are skipped without a reply.
           </p>
         </Item>

@@ -123,6 +123,12 @@ pub struct Config {
     pub model_url: Option<String>,
     pub model_min_confidence: f64,
     pub state_file: PathBuf,
+    /// `BOT_ADMIN_TOKEN`: turns on `POST /admin/unblock` on the server's own port (never
+    /// proxied to the internet). None: no admin endpoint.
+    pub admin_token: Option<Secret>,
+    /// `BOT_ADMIN_HANDLE`: the X account blocked users are told to message (default
+    /// `pinsiderorg`).
+    pub admin_handle: String,
 }
 
 /// X's limit on `GET /2/users/:id/mentions` is 300 requests per 15 minutes per user: one
@@ -272,6 +278,8 @@ impl Config {
             model_url: get("BOT_MODEL_URL"),
             model_min_confidence: parse("BOT_MODEL_MIN_CONFIDENCE", get("BOT_MODEL_MIN_CONFIDENCE"), 0.85)?,
             state_file: PathBuf::from(get("BOT_STATE_FILE").unwrap_or_else(|| "bot-state.log".into())),
+            admin_token: get("BOT_ADMIN_TOKEN").map(|t| Secret(t.trim().to_string())).filter(|t| !t.0.is_empty()),
+            admin_handle: get("BOT_ADMIN_HANDLE").unwrap_or_else(|| "pinsiderorg".into()).trim().trim_start_matches('@').to_string(),
         };
         if cfg.poll < Duration::from_millis(MIN_POLL_MS) {
             return Err(format!("BOT_POLL_MS must be at least {MIN_POLL_MS} (X allows 300 mentions reads per 15 minutes per user)"));
@@ -327,6 +335,7 @@ mod tests {
         assert_eq!(c.public_url, "http://127.0.0.1:3100", "X takes 127.0.0.1, not localhost, as a local callback");
         assert_eq!(c.source, Source::Filtered, "only trade-like posts are read by default");
         assert_eq!(c.poll, Duration::from_secs(30), "with a stream, the poll is a backstop");
+        assert_eq!((c.admin_token.is_none(), c.admin_handle.as_str()), (true, "pinsiderorg"), "no admin endpoint unless a token is set");
         let mut v = BASE.to_vec();
         let mut v = BASE.to_vec();
         v.push(("BOT_MENTIONS", "activity"));

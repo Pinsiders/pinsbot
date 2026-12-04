@@ -71,6 +71,8 @@ function CodeGrid({ rows }: { rows: [string, string][] }) {
 export function Commands({ bot, min, codes }: { bot: string; min: number; codes: Codes | null }) {
   const examples = [
     { text: `@${bot} l10b${min * 2}`, what: `A $${min * 2} BTC long at 10x` },
+    { text: `@${bot} l10b`, what: 'BTC long at 10x with your whole available balance' },
+    { text: `@${bot} s5na25p`, what: 'NVDA short at 5x with a quarter of your balance' },
     { text: `@${bot} se50`, what: 'A $50 ETH short, leverage from your balance' },
     { text: `@${bot} s5na250`, what: 'A $250 NVDA short at 5x' },
     { text: `@${bot} lsui1k`, what: 'A $1,000 SUI long: any PopDEX symbol works too' },
