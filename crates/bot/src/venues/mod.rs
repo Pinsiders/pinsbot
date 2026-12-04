@@ -1,4 +1,4 @@
-//! account through their own agent. A venue knows its own markets: it sizes, checks and sends
+//! Where a trade is executed: PopDEX, on the user's own account through their own agent
 //! name, are refused with a reply.
 
 pub mod paper;
@@ -19,6 +19,9 @@ pub struct Fill {
     pub tx: Option<String>,
     /// False when a live order was sent but its confirmation did not arrive in time.
     pub confirmed: bool,
+    /// The leverage the position really has, when it is not the one asked for (PopDEX keeps
+    /// a higher leverage under an open position).
+    pub leverage: Option<u32>,
 }
 
 /// What sizing an order in one market needs, in the venue's own terms.

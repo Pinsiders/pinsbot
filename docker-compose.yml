@@ -1,4 +1,4 @@
-# makrtakr on one server: the bot and its API, the site, and Caddy for HTTPS.
+# PINS on one server: the bot and its API, the site, and Caddy for HTTPS.
 #
 #   cp .env.example .env    # then fill it in
 #   docker compose up -d --build
@@ -23,7 +23,7 @@ services:
       # inside the compose network only; never published on the host
       BOT_BIND: 0.0.0.0:8080
       BOT_TRUST_PROXY: "on"
-      BOT_USERS_FILE: /data/users.json
+      BOT_USERS_FILE: /data/users.redb
       BOT_AUDIT_FILE: /data/audit.log
       BOT_STATE_FILE: /data/state.log
       BOT_PUBLIC_URL: https://${BOT_DOMAIN:?set BOT_DOMAIN in .env}

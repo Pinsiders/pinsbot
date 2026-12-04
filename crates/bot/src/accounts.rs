@@ -1,9 +1,8 @@
-//! own account through their own agent.
+//! Every ready user's venue, kept warm for speed: PopDEX, on the user's own account through
 //!
 //! A venue is built as soon as a user becomes ready on it (at start, and the moment their
-//! setup is confirmed): the agent key is opened from its seal once, and PopDEX's account
-//! channel connects. A mention then costs one map lookup to reach its venue; nothing is
-//! client and one price feed.
+//! setup is confirmed): the agent key is opened from its seal once. A mention then costs one
+//! map lookup to reach its venue; no key is opened on the trade path.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -99,6 +98,11 @@ impl Accounts {
         &self.terms
     }
 
+    /// PopDEX's catalog: every market the parser and the venues know.
+    pub fn catalog(&self) -> &Markets {
+        &self.popdex.markets
+    }
+
     /// Whether this X account can trade anywhere now.
     pub fn has_venue(&self, x_user_id: &str) -> bool {
         self.slots.read().expect("slots lock").get(x_user_id).is_some_and(UserSlots::any)
@@ -107,25 +111,18 @@ impl Accounts {
     /// The venue for a trade by this X account on the exchange the post `named`, or the
     pub fn pick(&self, x_user_id: &str, named: Option<Exchange>, now_ms: i64) -> Result<Arc<dyn Venue>, String> {
         let e = named.unwrap_or(self.terms.default_venue());
-            return Err(match e {
-            });
+            return Err(format!("{} is not active on PINS; PINS trades on PopDEX only", e.name()));
         }
-        let (venue, other_ready) = {
-            let slots = self.slots.read().expect("slots lock");
-            let mine = slots.get(x_user_id);
-            (mine.and_then(|s| s.get(e)).map(|s| s.venue.clone()), mine.is_some_and(|s| s.get(other).is_some()))
-        };
+        let venue = self.slots.read().expect("slots lock").get(x_user_id).and_then(|s| s.get(e)).map(|s| s.venue.clone());
         if let Some(v) = venue {
             return Ok(v);
         }
-        let why = self
+        Err(self
             .users
             .by_x(x_user_id)
             .and_then(|u| u.blocked_on(e, now_ms, &self.terms))
-            .unwrap_or("makrtakr is still getting your account ready; try again in a moment");
-        Err(match (named, e, other_ready) {
-            _ => why.to_string(),
-        })
+            .unwrap_or("PINS is still getting your account ready; try again in a moment")
+            .to_string())
     }
 
     /// Whether `e` lists `m` (in its catalog as last loaded).

@@ -1,58 +1,67 @@
-//! PopDEX execution, live: market orders signed by the user's own trading agent, with makrtakr's
-//! Builder fee on each. Paper trading is `paper.rs`.
+//! PopDEX execution, live, on RPC and REST only (no WebSocket): market orders signed by the
+//! user's own trading agent, with PINS's Builder fee on each. Paper trading is `paper.rs`.
+//!
+//! Each trade reads only what it needs, inside PopDEX's 1,200 weight a minute per IP (shared
+//! by REST and RPC):
+//! - **open**: the account's leverage on the market (weight 1); `updateLeverage` only when it
+//!   changes; the order sized in USD, so no price is read; the receipt; the order's details
+//!   (weight 5) for the real fill price and size.
+//! - **close**: the position (weight 5), a reduce-only order for exactly that size, the details.
+//! - **balance** (weight 1): only when the post wrote no leverage (`available_usd`).
+//!
+//! A mined transaction can still be a refused order: the Order precompile's event says
+//! (`succeeded`, `code`), and that is what decides. The $15 minimum after lot rounding is
+//! checked on the ticker the price book polls (`prices.rs`).
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256};
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
 use bot_popdex::calls::{self, BuilderFee, Call};
-use bot_popdex::feeds::{AccountEvent, PositionUpdate, spawn_account_feed};
+use bot_popdex::receipts::{OrderEvent, order_events};
 use bot_popdex::rest::{RestClient, SharedBudget};
 use bot_popdex::rpc::{RpcClient, SendGate};
 use bot_popdex::signer::{AgentSigner, GasParams, NonceClock};
 use bot_popdex::ws::now_ms;
 use bot_popdex::{Error as PdError, Network};
 use serde_json::Value;
+use std::sync::Arc;
 
 use super::{Fill, Spec, Specs, Venue, check_notional, size};
 use crate::command::Exchange;
-use crate::markets::{Market, Markets};
+use crate::markets::{Market, MarketInfo, Markets};
 use crate::prices::PriceBook;
 
 /// PopDEX's gas settings for agent transactions (gas price 0, as its docs use).
 const GAS: GasParams = GasParams { gas_price: 0, gas_limit: 50_000_000 };
 /// A market order may fill up to 1% from the price PopDEX sees.
 const SLIPPAGE: &str = "0.01";
+const SEND_LOCKED: &str = "sending is locked on this server (BOT_ALLOW_SEND)";
 
 // -- live ----------------------------------------------------------------------------------
-
-/// What PopDEX's account channel last pushed, while connected. REST fills the gaps.
-#[derive(Debug, Default)]
-struct AccountView {
-    connected: bool,
-    available: Option<f64>,
-    /// Signed base quantity per symbol, for symbols pushed since the connection opened.
-    positions: HashMap<String, f64>,
-}
 
 pub struct PopdexLive {
     account: Address,
     fee: Option<BuilderFee>,
-    feed: Option<tokio::task::JoinHandle<()>>,
     signer: AgentSigner,
     rpc: RpcClient,
     rest: RestClient,
     markets: Arc<Markets>,
     prices: PriceBook,
     nonce: Mutex<NonceClock>,
-    /// Leverage this process last set per symbol (set again only when it changes).
-    leverage: Mutex<HashMap<u16, u32>>,
     /// One order at a time for the account, so nonces, leverage and positions stay in step.
     ops: tokio::sync::Mutex<()>,
-    view: std::sync::Arc<Mutex<AccountView>>,
+}
+
+/// What the receipt said about an order.
+struct Sent {
+    hash: String,
+    /// The receipt arrived in time.
+    confirmed: bool,
+    /// The order's id, from its event.
+    order_id: Option<u128>,
 }
 
 impl PopdexLive {
@@ -71,65 +80,21 @@ impl PopdexLive {
     ) -> Result<Self, String> {
         let rest = RestClient::new(network, budget.clone()).map_err(|e| e.to_string())?;
         let rpc = RpcClient::new(network, budget, SendGate::from_env(network)).map_err(|e| e.to_string())?;
-        let view = std::sync::Arc::new(Mutex::new(AccountView::default()));
-        // Follow the account channel so the balance and positions are already in memory at
-        // trade time; without it every check goes to REST.
-        let feed = match spawn_account_feed(network, &[account]) {
-            Ok(mut rx) => {
-                let v = view.clone();
-                let symbol_side = |p: &PositionUpdate| if p.position_side == "Short" { -p.hold_qty } else { p.hold_qty };
-                Some(tokio::spawn(async move {
-                    while let Some(ev) = rx.recv().await {
-                        let mut a = v.lock().expect("account view lock");
-                        match ev {
-                            AccountEvent::Status { connected, .. } => {
-                                a.connected = connected;
-                                if !connected {
-                                    // pushes may be missed while down: forget what we had
-                                    a.available = None;
-                                    a.positions.clear();
-                                }
-                            }
-                            AccountEvent::Balance { available_margin: Some(m), .. } => a.available = Some(m),
-                            AccountEvent::Position(p) => {
-                                let q = symbol_side(&p);
-                                a.positions.insert(p.symbol.clone(), q);
-                            }
-                            _ => {}
-                        }
-                    }
-                }))
-            }
-            Err(e) => {
-                tracing::warn!("PopDEX account feed unavailable ({e}); balance and positions come from REST");
-                None
-            }
-        };
         Ok(Self {
             account,
             fee,
-            feed,
             signer: AgentSigner::new(key, account, network),
             rpc,
             rest,
             markets,
             prices,
             nonce: Mutex::default(),
-            leverage: Mutex::default(),
             ops: tokio::sync::Mutex::new(()),
-            view,
         })
     }
 
+    /// The signed size held in `symbol` (REST, weight 5).
     async fn position(&self, symbol: &str) -> Result<f64, String> {
-        {
-            let a = self.view.lock().expect("account view lock");
-            if a.connected
-                && let Some(q) = a.positions.get(symbol)
-            {
-                return Ok(*q);
-            }
-        }
         let positions = self.rest.positions(self.account).await.map_err(|e| e.to_string())?;
         Ok(positions
             .as_array()
@@ -140,13 +105,14 @@ impl PopdexLive {
             .sum())
     }
 
-    /// Signs, sends, and waits briefly for the receipt. `Ok((hash, confirmed))`.
-    async fn send(&self, call: Call) -> Result<(String, bool), String> {
+    /// Signs, sends, and waits briefly for the receipt. A refused order in a mined
+    /// transaction is an error, with PopDEX's code.
+    async fn send(&self, call: Call) -> Result<Sent, String> {
         let nonce = self.nonce.lock().expect("nonce lock").next(now_ms() as u64).map_err(|e| e.to_string())?;
         let tx = self.signer.sign(&call, nonce, GAS).map_err(|e| e.to_string())?;
         match self.rpc.send_raw(&tx.raw).await {
             Ok(_) => {}
-            Err(PdError::SendLocked) => return Err("sending is locked on this server (BOT_ALLOW_SEND)".into()),
+            Err(PdError::SendLocked) => return Err(SEND_LOCKED.into()),
             Err(e) => return Err(e.to_string()),
         }
         let hash = tx.hash;
@@ -154,31 +120,63 @@ impl PopdexLive {
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(50)).await;
             if let Ok(Some(r)) = self.rpc.receipt(hash).await {
-                if r["status"].as_str() == Some("0x1") {
-                    return Ok((format!("{hash}"), true));
+                if r["status"].as_str() != Some("0x1") {
+                    let why = self.rpc.tx_failure(hash).await.ok().flatten().unwrap_or_else(|| "rejected".into());
+                    return Err(format!("PopDEX rejected the transaction: {why}"));
                 }
-                let why = self.rpc.tx_failure(hash).await.ok().flatten().unwrap_or_else(|| "rejected".into());
-                return Err(format!("PopDEX rejected the order: {why}"));
+                return order_outcome(&r).map(|order_id| Sent { hash: format!("{hash}"), confirmed: true, order_id });
             }
         }
-        Ok((format!("{hash}"), false))
+        Ok(Sent { hash: format!("{hash}"), confirmed: false, order_id: None })
+    }
+
+    /// The leverage the account has on `m` (REST, weight 1), or PopDEX's default for it.
+    async fn leverage_on(&self, m: &MarketInfo) -> u32 {
+        match self.rest.futures_leverage(self.account, &m.symbol).await {
+            Ok(Some(l)) => l,
+            Ok(None) => m.default_leverage,
+            Err(e) => {
+                tracing::warn!("could not read the leverage on {} ({e}); setting it", m.symbol);
+                0
+            }
+        }
+    }
+
+    /// The real fill of `order_id` (REST, weight 5), read again briefly until PopDEX has it.
+    /// None when it cannot be read: the reply then gives the estimate.
+    async fn fill_of(&self, order_id: u128, side: i8) -> Result<Option<(f64, f64)>, String> {
+        for attempt in 0..6 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let Ok(o) = self.rest.order(self.account, order_id).await else { continue };
+            let status = o["status"].as_str().unwrap_or_default();
+            let filled = num(&o["filledQty"]);
+            if filled > 0.0 && status != "PartiallyFilled" {
+                return Ok(Some((f64::from(side) * filled, num(&o["avgDealPrice"]))));
+            }
+            if matches!(status, "Cancelled" | "Rejected" | "Expired") || status.ends_with("Canceled") {
+                return Err(format!("the order did not fill ({status}): the price moved more than 1%"));
+            }
+        }
+        Ok(None)
     }
 
     pub fn account(&self) -> Address {
         self.account
     }
 
-    fn client_id(&self) -> Result<alloy_primitives::B256, String> {
+    fn client_id(&self) -> Result<B256, String> {
         calls::client_order_id(&format!("bot-{}", now_ms())).map_err(|e| e.to_string())
     }
 }
 
-impl Drop for PopdexLive {
-    fn drop(&mut self) {
-        // the account channel belongs to this venue: it stops with it
-        if let Some(f) = self.feed.take() {
-            f.abort();
-        }
+/// The order a receipt carries: its id, or why PopDEX refused it.
+fn order_outcome(receipt: &Value) -> Result<Option<u128>, String> {
+    match order_events(receipt).into_iter().next() {
+        Some(OrderEvent::Created { succeeded: false, code, .. }) => Err(format!("PopDEX refused the order (code {code})")),
+        Some(OrderEvent::Created { order_id, .. }) => Ok(Some(order_id)),
+        _ => Ok(None),
     }
 }
 
@@ -205,14 +203,6 @@ impl Venue for PopdexLive {
     }
 
     async fn available_usd(&self) -> Result<f64, String> {
-        {
-            let a = self.view.lock().expect("account view lock");
-            if a.connected
-                && let Some(v) = a.available
-            {
-                return Ok(v);
-            }
-        }
         let b = self.rest.usdt_balance(self.account).await.map_err(|e| e.to_string())?;
         Ok(num(&b["available"]))
     }
@@ -220,20 +210,41 @@ impl Venue for PopdexLive {
     async fn open(&self, market: &Market, side: i8, usd: f64, leverage: u32) -> Result<Fill, String> {
         let m = self.markets.get(market)?;
         let spec = self.markets.spec(market)?;
+        // the minimum after lot rounding, on the polled ticker; without one, on the amount
+        let px = match self.prices.quote(&m.symbol, now_ms()) {
+            Ok(q) => {
+                let px = q.touch(side);
+                check_notional(size(usd, px, m.lot).1, &spec, px, market.name())?;
+                px
+            }
+            Err(_) if usd + 1e-9 < spec.min_notional => return Err(format!("the smallest {} trade is ${:.2}", market.name(), spec.min_notional)),
+            Err(_) => 0.0,
+        };
         let _one_at_a_time = self.ops.lock().await;
-        let q = self.prices.quote(&m.symbol, now_ms())?;
-        let px = q.touch(side);
-        let (qty, notional) = size(usd, px, m.lot);
-        check_notional(notional, &spec, px, market.name())?;
-        let set = self.leverage.lock().expect("leverage lock").get(&m.symbol_id).copied();
-        if set != Some(leverage) {
+        let mut used = None;
+        let current = self.leverage_on(&m).await;
+        if current != leverage {
             let lev = u8::try_from(leverage).map_err(|_| "leverage too high".to_string())?;
-            self.send(calls::update_leverage(self.account, m.symbol_id, lev)).await?;
-            self.leverage.lock().expect("leverage lock").insert(m.symbol_id, leverage);
+            match self.send(calls::update_leverage(self.account, m.symbol_id, lev)).await {
+                Ok(_) => {}
+                Err(e) if e == SEND_LOCKED => return Err(e),
+                // PopDEX does not lower leverage under an open position: the order adds to it
+                // at the leverage it has
+                Err(e) if current > leverage => {
+                    tracing::info!("{}: kept {current}x instead of {leverage}x ({e})", m.symbol);
+                    used = Some(current);
+                }
+                Err(e) => return Err(e),
+            }
         }
-        let call = calls::market_order(self.account, &m.market_ref(), self.client_id()?, side, qty, SLIPPAGE, self.fee).map_err(|e| e.to_string())?;
-        let (tx, confirmed) = self.send(call).await?;
-        Ok(Fill { qty: f64::from(side) * qty, px, tx: Some(tx), confirmed })
+        let call = calls::market_order_usd(self.account, &m.market_ref(), self.client_id()?, side, usd, SLIPPAGE, self.fee).map_err(|e| e.to_string())?;
+        let sent = self.send(call).await?;
+        let estimate = if px > 0.0 { f64::from(side) * size(usd, px, m.lot).0 } else { 0.0 };
+        let (qty, px) = match sent.order_id {
+            Some(id) => self.fill_of(id, side).await?.unwrap_or((estimate, px)),
+            None => (estimate, px),
+        };
+        Ok(Fill { qty, px, tx: Some(sent.hash), confirmed: sent.confirmed, leverage: used })
     }
 
     async fn close(&self, market: &Market) -> Result<Fill, String> {
@@ -247,7 +258,23 @@ impl Venue for PopdexLive {
         let px = self.prices.quote(&m.symbol, now_ms()).map(|q| q.touch(side)).unwrap_or(0.0);
         let call =
             calls::reduce_only_market(self.account, &m.market_ref(), self.client_id()?, side, held.abs(), SLIPPAGE, self.fee).map_err(|e| e.to_string())?;
-        let (tx, confirmed) = self.send(call).await?;
-        Ok(Fill { qty: -held, px, tx: Some(tx), confirmed })
+        let sent = self.send(call).await?;
+        let (qty, px) = match sent.order_id {
+            Some(id) => self.fill_of(id, side).await?.unwrap_or((-held, px)),
+            None => (-held, px),
+        };
+        Ok(Fill { qty, px, tx: Some(sent.hash), confirmed: sent.confirmed, leverage: None })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_mined_transaction_can_still_be_a_refused_order() {
+        assert_eq!(order_outcome(&json!({"status": "0x1", "logs": []})), Ok(None), "no order event: nothing to read");
+        assert_eq!(order_outcome(&json!({"status": "0x1"})), Ok(None));
     }
 }

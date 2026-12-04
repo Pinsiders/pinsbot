@@ -31,8 +31,11 @@ impl std::fmt::Debug for Secret {
 /// PopDEX's highest futures Builder fee (0.1%), from its Builder guide.
 pub const MAX_BUILDER_FEE: f64 = 0.001;
 
+/// setup code stay in the tree, but no setting can turn them on; flipping this (and the site)
+/// is the only way back.
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-    /// makrtakr's Builder fee on every fill; None when no fee is charged.
+    /// PINS's Builder fee on every fill; None when no fee is charged.
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,11 +100,10 @@ pub struct Config {
     pub x_client_secret: Secret,
     /// PopDEX's network.
     pub network: Network,
-    /// off). None when off.
     pub exec_mode: ExecMode,
     /// Seals the agent keys this server holds (64 hex characters).
     pub master_key: Secret,
-    /// makrtakr's Builder fee on every fill; None when no fee is charged.
+    /// PINS's Builder fee on every fill; None when no fee is charged.
     pub fee: Option<Fee>,
     /// The site's own address, as users open it (`BOT_PUBLIC_URL`, the Next.js app in
     /// `apps/web`): the wallet sign-in names it, and requests must come from it.
@@ -118,9 +120,6 @@ pub struct Config {
     /// The smallest position (after rounding to the lot): at the 0.1% Builder fee, $15 pays
     /// for X's $0.015 per command.
     pub min_trade_usd: f64,
-    pub max_trade_usd: f64,
-    /// Never above the venue's own maximum.
-    pub max_leverage: u32,
     pub model_url: Option<String>,
     pub model_min_confidence: f64,
     pub state_file: PathBuf,
@@ -134,6 +133,20 @@ fn parse<T: std::str::FromStr>(name: &str, v: Option<String>, default: T) -> Res
     match v {
         None => Ok(default),
         Some(s) => s.trim().parse().map_err(|_| format!("{name}: cannot read {s:?}")),
+    }
+}
+
+        "off" => Ok(None),
+        name => {
+            }
+            let fee = if tenths_bp > 0 {
+                    .or_else(|| get("BOT_BUILDER_ADDRESS"))
+                    .trim()
+                    .parse()
+            } else {
+                None
+            };
+        }
     }
 }
 
@@ -198,18 +211,6 @@ impl Config {
         } else {
             None
         };
-            "off" => None,
-            name => {
-                }
-                let fee = if tenths_bp > 0 {
-                        .or_else(|| get("BOT_BUILDER_ADDRESS"))
-                        .trim()
-                        .parse()
-                } else {
-                    None
-                };
-            }
-        };
         let bind: SocketAddr = parse("BOT_BIND", get("BOT_BIND"), SocketAddr::from(([127, 0, 0, 1], 8080)))?;
         // the Next.js site (apps/web) on its port, proxying /api here. 127.0.0.1, not localhost:
         // X accepts only 127.0.0.1 as a local callback for "Connect X"
@@ -264,12 +265,10 @@ impl Config {
             session_secret,
             trust_proxy: switch("BOT_TRUST_PROXY", false)?,
             agent_days: parse("BOT_AGENT_EXPIRY_DAYS", get("BOT_AGENT_EXPIRY_DAYS"), 30)?,
-            users_file: PathBuf::from(get("BOT_USERS_FILE").unwrap_or_else(|| "bot-users.json".into())),
+            users_file: PathBuf::from(get("BOT_USERS_FILE").unwrap_or_else(|| "bot-users.redb".into())),
             audit_file: PathBuf::from(get("BOT_AUDIT_FILE").unwrap_or_else(|| "bot-audit.log".into())),
             paper_balance_usd: parse("BOT_PAPER_BALANCE", get("BOT_PAPER_BALANCE"), 1_000.0)?,
             min_trade_usd: parse("BOT_MIN_TRADE_USD", get("BOT_MIN_TRADE_USD"), 15.0)?,
-            max_trade_usd: parse("BOT_MAX_TRADE_USD", get("BOT_MAX_TRADE_USD"), 100.0)?,
-            max_leverage: parse("BOT_MAX_LEVERAGE", get("BOT_MAX_LEVERAGE"), 20)?,
             model_url: get("BOT_MODEL_URL"),
             model_min_confidence: parse("BOT_MODEL_MIN_CONFIDENCE", get("BOT_MODEL_MIN_CONFIDENCE"), 0.85)?,
             state_file: PathBuf::from(get("BOT_STATE_FILE").unwrap_or_else(|| "bot-state.log".into())),
@@ -277,11 +276,11 @@ impl Config {
         if cfg.poll < Duration::from_millis(MIN_POLL_MS) {
             return Err(format!("BOT_POLL_MS must be at least {MIN_POLL_MS} (X allows 300 mentions reads per 15 minutes per user)"));
         }
-        if !(cfg.max_trade_usd > 0.0 && cfg.paper_balance_usd >= 0.0 && cfg.max_leverage >= 1 && cfg.max_age_secs > 0) {
-            return Err("BOT_MAX_TRADE_USD, BOT_MAX_LEVERAGE and BOT_MAX_AGE_SECS must be positive".into());
+        if !(cfg.paper_balance_usd >= 0.0 && cfg.max_age_secs > 0) {
+            return Err("BOT_PAPER_BALANCE must be 0 or more and BOT_MAX_AGE_SECS positive".into());
         }
-        if !(cfg.min_trade_usd >= 0.0 && cfg.min_trade_usd <= cfg.max_trade_usd) {
-            return Err("BOT_MIN_TRADE_USD must be 0 to BOT_MAX_TRADE_USD".into());
+        if !(cfg.min_trade_usd >= 0.0 && cfg.min_trade_usd.is_finite()) {
+            return Err("BOT_MIN_TRADE_USD must be 0 or more".into());
         }
         if !(1..=365).contains(&cfg.agent_days) {
             return Err("BOT_AGENT_EXPIRY_DAYS must be 1 to 365".into());
@@ -329,6 +328,7 @@ mod tests {
         assert_eq!(c.source, Source::Filtered, "only trade-like posts are read by default");
         assert_eq!(c.poll, Duration::from_secs(30), "with a stream, the poll is a backstop");
         let mut v = BASE.to_vec();
+        let mut v = BASE.to_vec();
         v.push(("BOT_MENTIONS", "activity"));
         assert_eq!(Config::from_lookup(env(&v)).unwrap().source, Source::Activity);
         let mut v = BASE.to_vec();
@@ -365,6 +365,7 @@ mod tests {
         let mut v = without("BOT_BUILDER_ADDRESS");
         v.push(("BOT_BUILDER_FEE", "0"));
         let c = Config::from_lookup(env(&v)).unwrap();
+        assert!(c.fee.is_none(), "no fee, no Builder address needed");
         let mut v = BASE.to_vec();
         v.push(("BOT_BUILDER_FEE", "0.002"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("0.1%"), "above PopDEX's maximum");
@@ -372,7 +373,7 @@ mod tests {
         v.push(("BOT_PUBLIC_URL", "http://pin.example"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("https"));
         let mut v = BASE.to_vec();
-        v.push(("BOT_MIN_TRADE_USD", "500"));
+        v.push(("BOT_MIN_TRADE_USD", "-1"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("BOT_MIN_TRADE_USD"));
     }
 
@@ -380,8 +381,8 @@ mod tests {
         let with = |extra: &[(&'static str, &'static str)]| {
             let mut v = BASE.to_vec();
             v.extend_from_slice(extra);
-            Config::from_lookup(env(&v))
         };
+        assert_eq!(format!("{:#x}", own.fee.unwrap().address), "0x00000000000000000000000000000000000000ab");
     }
 
     #[test]

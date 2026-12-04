@@ -1,0 +1,70 @@
+# PINS (`@pinsbot`, https://bot.pinsider.org)
+
+A trading bot on X: a user replies under any post (or posts on its own) with a command that
+mentions the bot, and PINS places the trade on the user's own PopDEX account through an
+agent they approved on the site. README.md has the whole flow; `docs/market-codes.md` has
+every market and code.
+
+## Owner rules (always)
+
+- Never place a real or testnet order, sign anything with a funded key, post on X or switch
+  a lock (`BOT_ALLOW_SEND`, `BOT_X_ALLOW_POST`, `BOT_REPLY_MODE=post`, `BOT_EXEC_MODE=live`)
+  without the owner's explicit go in chat.
+- Never start the real bot against X to test something: it syncs stream rules on the real X
+  app. Preview the site with the `mock-api` and `web` entries in `.claude/launch.json`.
+- Secrets only in `.env` (never committed, never printed). No withdrawal permissions, ever.
+  No wash trading and no trading between the owner's own accounts.
+- Commit or push only when the owner asks. No AI attribution in commits or PRs.
+- Writing: never the em dash or the en dash, anywhere (code, comments, docs, commits).
+- The owner writes in Persian; answer and work in English unless a part is asked in Persian.
+
+## Product decisions (do not undo without the owner)
+
+  never shows it. `pd`, `popdex`, `*` are accepted no-ops; `p` is PEPE.
+- **No caps of PINS's own** (no max size, no max leverage). Only `BOT_MIN_TRADE_USD` ($15,
+  the break-even with X's cost) and `BOT_MAX_AGE_SECS` stay. Leverage left out: 1x when the
+  size fits the balance; above it the largest whole multiple of the balance, capped by the
+  market's maximum, size cut to fit (`resolve::sizing`).
+- **Two command forms.** Turbo: one token, fixed order, `<l|s><leverage><code><amount>` and
+  `c<code>`, read strictly by position (`sx500` is short XRP). Long form: any word order.
+  Amounts take `k` and `m`. Full symbols always work next to the codes.
+- **Codes:** CTC (Crypto Tag Code, one letter, first letter of a well-known coin) and TTC
+  (TradFi Tag Code, first and last letter of the symbol). The owner sets them; never rename a
+  code or drop symbol support to avoid a collision. A new code must not equal another code,
+  another market's symbol, or a two-letter crypto symbol. Edit `crates/bot/src/codes.rs` and
+  `docs/market-codes.md` together; the site reads the tables from the server.
+- **PopDEX over REST and RPC only**, no WebSocket (PopDEX allows 10 per IP). Orders are sized
+  in USD; reads happen only when a trade needs them, within 1,200 weight a minute per IP.
+- **X:** official API v2 only. The Filtered Stream rule has no keywords (`@bot` plus `from:`
+  ids); the parser decides what is a trade. Only trades get a reply. A reply never mentions
+  anyone (`xapi::reply_text`) and excludes everyone else in the thread.
+- No users and no live test yet: renames need no backward compatibility.
+
+## Layout
+
+- `crates/bot`: the bot and the site's API. Trade path: `filtered.rs` (stream rules) ->
+  `pipeline.rs` -> `command.rs` + `codes.rs` (parse) -> `resolve.rs` (intent, sizing) ->
+  `accounts.rs` -> `venues/popdex.rs` (live) or `venues/paper.rs` -> `reply.rs`/`xapi.rs`.
+  Users in `users.rs` (redb), onboarding in `onboarding.rs`, `web.rs`, `siwe.rs`, `xlogin.rs`.
+- `crates/popdex`: PopDEX client (calls, signing, REST, RPC, receipts).
+- `apps/web`: Next.js and Tailwind site; `components/Onboarding.tsx` is the page.
+
+## Commands
+
+On this Mac Rust needs `export DEVELOPER_DIR=/Library/Developer/CommandLineTools`.
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+pnpm --dir apps/web typecheck
+```
+
+`crates/bot/tests/flow.rs` is the end-to-end suite (stand-ins for X, PopDEX REST and the
+model); add to it for any change to the trade path.
+
+## Before a live test (needs the owner's go)
+
+One testnet order (USD-sized market order, the self-trade byte, order events and details,
+the Builder fee) and one real reply on X (`exclude_reply_user_ids`). README.md, "Needs a
+live test", has the list.

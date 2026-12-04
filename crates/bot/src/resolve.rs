@@ -1,9 +1,10 @@
 //! Smart resolution: turning a parsed command into a trade the venue can take.
 //!
-//! - **Leverage is arithmetic, not a guess.** Left out, it is 1x when the size fits the
-//!   available balance. Otherwise it is the implied leverage `ceil(size / available)`, taken
-//!   only if it is within the venue's maximum and the operator's cap; above that the trade is
-//!   refused with the number that would be needed.
+//! - **No caps of PINS's own.** Any size and any leverage up to the market's own maximum.
+//! - **Leverage is arithmetic, not a guess** ([`sizing`]). Written, it is taken as written.
+//!   Left out, it is 1x when the size fits the available balance; above that it is the largest
+//!   whole multiple of the balance (`$1,900` on `$200` is 9x), capped by the market's maximum,
+//!   and the size shrinks to what that leverage can open with room for fees.
 //! - **The small structured model only fills a missing action or market.** It runs locally
 //!   (`BOT_MODEL_URL`, see `model/`), is asked to choose from fixed labels including "none",
 //!   and its answer is used only above `BOT_MODEL_MIN_CONFIDENCE`. It never supplies a size or
@@ -75,12 +76,10 @@ impl ModelClient {
 
 pub struct Resolver {
     pub model: Option<ModelClient>,
-    pub max_trade_usd: f64,
-    pub max_leverage: u32,
 }
 
 const ACTIONS: [&str; 4] = ["long", "short", "close", "none"];
-const MARKETS: [&str; 5] = ["btc", "eth", "us500", "us100", "none"];
+const MARKETS: [&str; 6] = ["btc", "eth", "sol", "us500", "tech100", "none"];
 
 impl Resolver {
     /// Settles everything but an open's leverage. `Err` is the reason, for the reply.
@@ -95,7 +94,7 @@ impl Resolver {
             let Some(model) = &self.model else {
                 return Err(match (action, market) {
                     (None, _) => "say long, short or close".into(),
-                    _ => "name the market (btc, eth, us500 or us100)".into(),
+                    _ => "name the market (a code such as b, or a symbol such as btc)".into(),
                 });
             };
             let mut fields = Vec::new();
@@ -110,7 +109,7 @@ impl Resolver {
                     ("action", Some("long")) => action = Some(Action::Long),
                     ("action", Some("short")) => action = Some(Action::Short),
                     ("action", Some("close")) => action = Some(Action::Close),
-                    ("market", Some(m)) => market = Market::from_word(m),
+                    ("market", Some(m)) => market = Some(Market::new(m)),
                     _ => {}
                 }
                 if label.is_some() {
@@ -123,57 +122,88 @@ impl Resolver {
         };
         if action != Action::Close {
             // the size is never the model's: it must be written in the post
-            let usd = p.usd.ok_or("say the size in USD, for example 10$")?;
-            if usd > self.max_trade_usd {
-                return Err(format!("${usd:.2} is above the ${:.0} limit per trade", self.max_trade_usd));
-            }
+            p.usd.ok_or("say the size in USD, for example 10$")?;
         }
         Ok(Intent { exchange: p.exchange, market, action, usd: p.usd, leverage: p.leverage, from_model })
     }
 }
 
-/// Leverage for an open: as written, or 1x, or implied by size over available balance.
-/// Returns (leverage, implied).
-pub fn leverage(usd: f64, written: Option<u32>, available: f64, venue_max: u32, cap: u32) -> Result<(u32, bool), String> {
-    let max = venue_max.min(cap).max(1);
+/// The share of a position's value kept free for fees when the size is fitted to the balance:
+/// PopDEX's taker fee (at most 0.1%) on top of the Builder fee.
+pub const TAKER_FEE_ROOM: f64 = 0.001;
+
+/// How an open is placed: the leverage, the size that opens, and why.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sizing {
+    pub leverage: u32,
+    pub usd: f64,
+    /// The leverage came from the size over the balance, not from the post.
+    pub implied: bool,
+    /// The size was cut to fit the balance at that leverage.
+    pub shrunk: bool,
+}
+
+/// The largest position `available` can open at `lev`, with `fee` of its value kept for fees,
+/// in whole cents.
+fn fits(available: f64, lev: u32, fee: f64) -> f64 {
+    let lev = f64::from(lev);
+    (available * lev / (1.0 + lev * fee) * 100.0).floor() / 100.0
+}
+
+/// Leverage and size for an open of `usd` (see the module docs). `fee` is the share of the
+/// position's value its fees take (Builder fee plus [`TAKER_FEE_ROOM`]).
+pub fn sizing(usd: f64, written: Option<u32>, available: f64, venue_max: u32, fee: f64) -> Result<Sizing, String> {
+    let max = venue_max.max(1);
     if let Some(l) = written {
         if l == 0 || l > max {
-            return Err(format!("{l}x is above the {max}x limit"));
+            return Err(format!("{l}x is above this market's {max}x maximum"));
         }
-        return Ok((l, false));
-    }
-    if usd <= available {
-        return Ok((1, false));
+        return Ok(Sizing { leverage: l, usd, implied: false, shrunk: false });
     }
     if available <= 0.0 {
         return Err("there is no available balance".into());
     }
-    let need = (usd / available - 1e-9).ceil().max(1.0) as u32;
-    if need > max {
-        return Err(format!("${usd:.2} on ${available:.2} available needs {need}x, above the {max}x limit"));
-    }
-    Ok((need, true))
+    let lev = if usd <= available { 1 } else { ((usd / available + 1e-9).floor() as u32).clamp(1, max) };
+    let room = fits(available, lev, fee);
+    Ok(Sizing { leverage: lev, usd: usd.min(room), implied: lev > 1, shrunk: room < usd })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::parse;
+
+    use crate::markets::tests::Listed;
+
+    const CAT: Listed = Listed(&["BTC", "ETH"]);
+
+    fn parse(t: &str) -> crate::command::Parsed {
+        crate::command::parse(t, &CAT)
+    }
 
     fn resolver() -> Resolver {
-        Resolver { model: None, max_trade_usd: 100.0, max_leverage: 20 }
+        Resolver { model: None }
     }
 
     #[test]
-    fn implied_leverage_is_arithmetic() {
-        assert_eq!(leverage(10.0, None, 50.0, 100, 20), Ok((1, false)), "fits: 1x");
-        assert_eq!(leverage(10.0, None, 5.0, 100, 20), Ok((2, true)));
-        assert_eq!(leverage(10.0, None, 3.0, 100, 20), Ok((4, true)), "3.33 rounds up");
-        assert_eq!(leverage(100.0, None, 4.0, 100, 20), Err("$100.00 on $4.00 available needs 25x, above the 20x limit".into()));
-        assert_eq!(leverage(100.0, None, 4.0, 20, 50).unwrap_err(), "$100.00 on $4.00 available needs 25x, above the 20x limit", "venue max wins");
-        assert_eq!(leverage(10.0, Some(10), 1.0, 100, 20), Ok((10, false)), "written leverage is taken as written");
-        assert!(leverage(10.0, Some(50), 100.0, 100, 20).is_err());
-        assert!(leverage(10.0, None, 0.0, 100, 20).is_err());
+    fn leverage_is_one_x_when_the_size_fits_and_whole_multiples_above() {
+        let fee = 0.002;
+        let s = sizing(100.0, None, 500.0, 100, fee).unwrap();
+        assert_eq!((s.leverage, s.usd, s.implied, s.shrunk), (1, 100.0, false, false), "fits: 1x");
+        let s = sizing(1_900.0, None, 200.0, 100, fee).unwrap();
+        assert_eq!((s.leverage, s.implied, s.shrunk), (9, true, true), "the owner's example: $1,900 on $200 is 9x");
+        assert!(s.usd > 1_760.0 && s.usd < 1_800.0, "shrunk to what 9x of $200 opens with room for fees: {}", s.usd);
+        let s = sizing(2_000.0, None, 200.0, 100, 0.0).unwrap();
+        assert_eq!((s.leverage, s.usd, s.shrunk), (10, 2_000.0, false), "an exact multiple with no fees opens whole");
+        let s = sizing(10_000.0, None, 200.0, 20, fee).unwrap();
+        assert_eq!(s.leverage, 20, "capped by the market's maximum");
+        assert!(s.usd < 4_000.0 && s.shrunk);
+        let s = sizing(200.0, None, 200.0, 100, fee).unwrap();
+        assert_eq!((s.leverage, s.shrunk), (1, true), "the whole balance at 1x leaves room for fees");
+        assert_eq!(sizing(300.0, None, 200.0, 100, fee).unwrap().leverage, 1, "1.5 times the balance is still 1x, shrunk");
+        let s = sizing(1_000_000.0, Some(10), 1.0, 100, fee).unwrap();
+        assert_eq!((s.leverage, s.usd), (10, 1_000_000.0), "written leverage and any size are taken as written");
+        assert!(sizing(10.0, Some(150), 100.0, 100, fee).unwrap_err().contains("100x maximum"));
+        assert!(sizing(10.0, None, 0.0, 100, fee).unwrap_err().contains("no available balance"));
     }
 
     #[tokio::test]
@@ -182,10 +212,12 @@ mod tests {
         assert_eq!(r.intent(parse("btc 10$"), "btc 10$").await.unwrap_err(), "say long, short or close");
         assert!(r.intent(parse("long 10$"), "").await.unwrap_err().contains("name the market"));
         assert!(r.intent(parse("long btc"), "").await.unwrap_err().contains("size in USD"));
-        assert!(r.intent(parse("long btc 500"), "").await.unwrap_err().contains("above the $100 limit"));
+        assert!(r.intent(parse("long btc 500000"), "").await.is_ok(), "no size cap");
         assert!(r.intent(parse("long btc eth 5"), "").await.unwrap_err().contains("two markets"));
         let i = r.intent(parse("long btc 10$ 3x"), "").await.unwrap();
-        assert_eq!((i.exchange, i.leverage, i.usd), (None, Some(3), Some(10.0)), "no exchange named: the venue picks the default");
-        assert_eq!(r.intent(parse("long btc 10$ p"), "").await.unwrap().exchange, Some(Exchange::PopDex));
+        assert_eq!((i.exchange, i.leverage, i.usd), (None, Some(3), Some(10.0)));
+        assert_eq!(r.intent(parse("long btc 10$ pd"), "").await.unwrap().exchange, Some(Exchange::PopDex));
+        let i = r.intent(parse("l10b50"), "").await.unwrap();
+        assert_eq!((i.action, i.market, i.leverage, i.usd), (Action::Long, Market::new("BTC"), Some(10), Some(50.0)), "turbo");
     }
 }

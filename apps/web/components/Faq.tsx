@@ -18,6 +18,7 @@ function Item({ q, children }: { q: string; children: ReactNode }) {
   );
 }
 
+export function Faq({ fee, min }: { fee: string | null; min: number }) {
   return (
     <section id="faq" className="scroll-mt-24">
       <SectionTitle eyebrow="Questions" title="Before you connect." />
@@ -25,36 +26,46 @@ function Item({ q, children }: { q: string; children: ReactNode }) {
         <Item q="What does it cost?">
           {fee ? (
             <p>
-              One fee: {fee} of each trade&apos;s size, added by the exchange at the fill. On a ${min} trade that is about ${(Number.parseFloat(fee) / 100 * min).toFixed(3)}. Nothing else:
+              One fee: {fee} of each trade&apos;s size, added by PopDEX at the fill. On a ${min} trade that is about ${(Number.parseFloat(fee) / 100 * min).toFixed(3)}. Nothing else:
               no subscription, no referral.
             </p>
           ) : (
-            <p>makrtakr charges no fee on this server.</p>
+            <p>PINS charges no fee on this server.</p>
           )}
         </Item>
-        <Item q="Can makrtakr take my funds?">
+        <Item q="Can PINS take my funds?">
           <p>
-            No. Your wallet approves an access key that can only place and cancel orders and set leverage on your own account. Withdrawals and transfers need your
-            wallet&apos;s own signature, which makrtakr never has.
+            No. Your wallet approves an access key that can only place and cancel orders and set leverage on your own PopDEX account. Withdrawals and transfers need your
+            wallet&apos;s own signature, which PINS never has.
           </p>
           <p>The access expires on its own, and you can remove it here at any time.</p>
         </Item>
-        <Item q="Which exchanges and markets?">
-            <p>
-            </p>
-          ) : (
-            <p>PopDEX, for BTC, ETH, US500 and US100.</p>
-          )}
+        <Item q="Which markets?">
+          <p>
+            Every market PopDEX lists: crypto, stocks, indices and commodities. The best-known have a short code (<Code>b</Code> for BTC, <Code>na</Code> for NVDA); every
+            other one trades by its symbol (<Code>lsui50</Code>). A market PopDEX adds works the moment it lists it.
+          </p>
+        </Item>
+        <Item q="Is there a limit on size or leverage?">
+          <p>
+            PINS sets none: each market&apos;s own maximum on PopDEX applies. Without a leverage in the post, a size up to your available balance opens at 1x. A bigger one
+            opens at the largest whole multiple of your balance (<Code>$1,900</Code> on <Code>$200</Code> is 9x), and the size is cut to what that opens, with room for fees.
+          </p>
+        </Item>
+        <Item q="Cross or isolated margin?">
+          <p>
+            Cross: PopDEX does not offer isolated margin yet, so your whole available balance backs your positions. Keep on PopDEX only what you mean to trade with.
+          </p>
         </Item>
         <Item q="Why did the bot not reply to my post?">
           <p>
-            It answers only complete trades from accounts set up here: an action, a market and a size, mentioning the bot. A post with no size, one naming two
-            exchanges, and anything older than 10 minutes are skipped without a reply.
+            It answers only trades from accounts set up here: an action, a market and a size, mentioning the bot. A turbo token inside a sentence, a post with no size,
+            reposts, quote posts, edited posts and anything older than 10 minutes are skipped without a reply.
           </p>
         </Item>
         <Item q="Is the size my margin?">
           <p>
-            No, it is the whole position. <Code>20$ 10x</Code> opens a $20 position with $2 of margin.
+            No, it is the whole position. <Code>l10b20</Code> opens a $20 position with $2 of margin.
           </p>
         </Item>
       </div>

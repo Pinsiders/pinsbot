@@ -1,8 +1,9 @@
-//! `bot` (makrtakr): users link their X account and wallet on the site, and each trade posted on X
-//! `pd`, `popdex` or `*`) through their own agent, with makrtakr's Builder fee. Mentions come from the official X API only: by default the
-//! Filtered Stream, which delivers only trade-like posts from ready users (chatter is never
-//! read or billed), with a catch-up search after drops. Axum serves the site, its API and
-//! `GET /health`.
+//! `bot` (PINS): users link their X account and wallet on the site, and each trade posted on X
+//! runs on the poster's own PopDEX account through their own agent, with PINS's Builder fee.
+//! Mentions come from the official X API only: by default the Filtered Stream, which delivers
+//! every mention of the bot from ready users (strangers are never read or billed), with a
+//! catch-up search after drops. PopDEX is reached over REST and RPC only. Axum serves the
+//! site, its API and `GET /health`.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -114,21 +115,39 @@ fn spawn_follow_users(app: Arc<App>, x: Arc<XApi>, book: Option<Arc<RuleBook>>, 
             }
             let ready = app.accounts.sync(now_ms());
             let Some(book) = &book else { continue };
-            let authors = app.accounts.users.tradeable(now_ms(), &terms);
+            let mut authors = app.accounts.users.tradeable(now_ms(), &terms);
+            authors.retain(|a| app.onboarding.allowed(a));
             if rules_ok && authors == rules_for {
                 continue;
             }
             match book.refresh(&x, &authors).await {
-                Ok(n) => {
+                Ok((n, added)) => {
                     rules_ok = true;
                     rules_for = authors;
                     tracing::info!("{n} Filtered Stream rule(s), {ready} user(s) ready to trade");
+                    if !added.is_empty() {
+                        catch_up_new(app.clone(), book.clone(), added);
+                    }
                 }
                 Err(e) => {
                     rules_ok = false;
                     tracing::error!("could not update the Filtered Stream rules ({e}); retrying within a minute");
                 }
             }
+        }
+    });
+}
+
+/// One search for authors just added to the rules, once X can show their posts: a trade
+/// posted while X applied the new rule is not lost.
+fn catch_up_new(app: Arc<App>, book: Arc<RuleBook>, added: Vec<String>) {
+    let from = now_secs() - 60;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(filtered::SEARCH_LAG_SECS as u64 + 5)).await;
+        let queries = book.queries_for(&added);
+        match app.catch_up(&queries, from).await {
+            Ok(n) => tracing::info!("searched {} new user(s) once: {n} trade(s) found", added.len()),
+            Err(e) => tracing::warn!("search for new users failed ({e}); the stream covers them from now on"),
         }
     });
 }
@@ -229,19 +248,20 @@ const CATALOG_RETRY: Duration = Duration::from_secs(10);
     });
 }
 
-/// The same for PopDEX: every futures market it lists (symbols and leverage tiers).
+/// The same for PopDEX: every futures market it lists (symbols and every page of leverage
+/// tiers), and its tickers, polled into the price book once the list is known.
 fn spawn_popdex_markets(rest: RestClient, network: bot_popdex::Network, markets: Arc<Markets>, prices: PriceBook) {
     tokio::spawn(async move {
-        let mut following = false;
+        let mut polling = false;
         loop {
             let read = async { Ok::<_, String>((rest.symbols().await.map_err(|e| e.to_string())?, rest.futures_tiers().await.map_err(|e| e.to_string())?)) };
             let wait = match read.await.and_then(|(symbols, tiers)| Markets::parse(&symbols, &tiers)) {
                 Ok(list) => {
                     let n = markets.set(list);
                     tracing::info!("PopDEX {}: {n} market(s) listed", network.name());
-                    if !following {
-                        prices.follow_popdex(network, &markets.symbols_for(&Market::KNOWN));
-                        following = true;
+                    if !polling {
+                        prices.poll_popdex(rest.clone());
+                        polling = true;
                     }
                     CATALOG_EVERY
                 }
@@ -306,9 +326,9 @@ async fn main() -> Result<(), String> {
         bot_handle: cfg.bot_handle.clone(),
         bot_user_id: bot_user_id.clone(),
         max_age_secs: cfg.max_age_secs,
-        max_leverage: cfg.max_leverage,
+        fee_room: cfg.fee.as_ref().and_then(|f| f.rate.parse::<f64>().ok()).unwrap_or(0.0) + bot::resolve::TAKER_FEE_ROOM,
         x: x.clone(),
-        resolver: Resolver { model, max_trade_usd: cfg.max_trade_usd, max_leverage: cfg.max_leverage },
+        resolver: Resolver { model },
         accounts,
         onboarding: onboarding.clone(),
         replier: Replier::new(cfg.reply_mode, x.clone()),
@@ -326,6 +346,7 @@ async fn main() -> Result<(), String> {
         network: cfg.network.name(),
     });
     tracing::info!(
+        "PINS: @{} ({bot_user_id}) | mentions {} | exec {} on PopDEX {} | replies {} | fee {} | min ${} | {} user(s), {ready} ready | site {}",
         cfg.bot_handle,
         match cfg.source {
             Source::Filtered => "Filtered Stream + catch-up search".to_string(),
@@ -335,9 +356,7 @@ async fn main() -> Result<(), String> {
         shared.exec,
         shared.network,
         shared.reply,
-        format!(
-            cfg.fee.as_ref().map_or("none".to_string(), |f| format!("{} per fill", f.rate))
-        ),
+        cfg.fee.as_ref().map_or("none".to_string(), |f| format!("{} per fill", f.rate)),
         cfg.min_trade_usd,
         users.len(),
         cfg.public_url,
@@ -345,10 +364,9 @@ async fn main() -> Result<(), String> {
 
     match (cfg.source, cfg.x_bearer.as_ref().map(|b| b.0.clone())) {
         (Source::Filtered, Some(bearer)) => {
-            // with the local model on, a post missing its action or market is still read, for the model to fill
-            let need = if cfg.model_url.is_some() { filtered::Match::Either } else { filtered::Match::ActionAndMarket };
-            let book = Arc::new(RuleBook::new(&cfg.bot_handle, need));
-            let authors = users.tradeable(now_ms(), app.accounts.terms());
+            let book = Arc::new(RuleBook::new(&cfg.bot_handle));
+            let mut authors = users.tradeable(now_ms(), app.accounts.terms());
+            authors.retain(|a| app.onboarding.allowed(a));
             let rules_for = match book.refresh(&x, &authors).await {
                 Ok(_) => authors,
                 Err(e) => {
@@ -383,11 +401,11 @@ async fn main() -> Result<(), String> {
         "rpc": cfg.network.rpc_url(),
         "fee": cfg.fee.as_ref().map(|f| json!({"rate": f.rate, "builder": format!("{:#x}", f.builder)})),
         "min_trade_usd": cfg.min_trade_usd,
-        "max_trade_usd": cfg.max_trade_usd,
-        "max_leverage": cfg.max_leverage,
         "agent_days": cfg.agent_days,
         "exec": shared.exec,
         "default_venue": app.accounts.terms().default_venue().name(),
+        // the codes the parser reads, so the site's tables can never drift from it
+        "codes": bot::codes::site_tables(),
             "network": h.network.name(),
             "api": h.network.api_url(),
             "fee": h.fee.map(|f| json!({"rate": f.rate(), "builder": format!("{:#x}", f.address)})),

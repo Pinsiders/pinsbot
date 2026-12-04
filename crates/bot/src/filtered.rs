@@ -1,23 +1,20 @@
-//! Real-time trades through X's Filtered Stream, the default source. X applies the rules
-//! before delivery, so the only posts ever delivered, and so ever billed, are trades: posts
-//! that mention the bot, contain an action word (`long`, `short`, `close`) **and** a market
-//! the parser reads, and come from a user who can trade (`from:<id>`), minus reposts and
-//! quotes. Users link X on the site, so no other post is ever needed. With the local model
-//! on, an action word **or** a market is enough ([`Match::Either`]), so the model can fill the
-//! other.
+//! Real-time trades through X's Filtered Stream, the default source. X filters by *who*, the
+//! bot filters by *what*: the rule delivers every post that mentions the bot from a user who can
+//! trade (`from:<id>`), minus reposts and quotes, and the parser decides whether it is a trade.
+//! No keywords, so turbo tokens (`l10b50`), every market code and every new PopDEX market get
+//! through; strangers, reposts and quotes are never delivered and cost nothing. A registered
+//! user's mention that is not a trade is delivered ($0.005) and gets no reply.
 //!
-//! Chatter, questions, strangers and reposts are never read and cost nothing. The rules follow
-//! the users (`RuleBook`): someone who finishes setup is added, someone who leaves is removed,
-//! without a restart.
-//!
-//! - Rules are kept within 512 characters (X's limit for a recent search query on
-//!   self-serve; a rule may be 1,024), so the same text serves the catch-up search. About 10
-//!   authors fit in one rule; pay-per-use allows 1,000 rules.
-//! - The stream has no backfill on pay-per-use (Enterprise only). After a drop, and at
-//!   start, recent search (`GET /2/tweets/search/recent`) with the same rules covers the gap,
-//!   so chatter is not read there either. `Coverage` tracks the gap.
-//! - Delivery: `GET /2/tweets/search/stream` (`push.rs`), the app's Bearer token. X gives
-//!   its P99 delay as about 4 to 5 s.
+//! - Rules may be 1,024 characters on pay-per-use, and 1,000 rules are allowed: about 34
+//!   authors per rule (user ids, which never change), so about 34,000 users. The groups stay
+//!   stable (`regroup`): a sign-up joins the first rule with room and a leave edits only its
+//!   rule, so one change touches one rule. Users follow the rules (`RuleBook`) without a restart.
+//! - The stream has no backfill on pay-per-use (Enterprise only). After a drop, and at start,
+//!   recent search (`GET /2/tweets/search/recent`, 512 characters a query) covers the gap with
+//!   the same filter, each rule split into queries that fit (`Coverage`). Someone who was just
+//!   added gets one search of their own a little later, for posts made while X applied the rule.
+//! - Delivery: `GET /2/tweets/search/stream` (`push.rs`), the app's Bearer token. X gives its
+//!   P99 delay as about 4 to 5 s.
 
 use std::collections::HashSet;
 use std::sync::RwLock;
@@ -26,8 +23,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::command::ACTION_WORDS;
-use crate::markets::Market;
 use crate::mentions::MentionRef;
 use crate::push::{self, Feed, Link, Stop};
 use crate::xapi::{Includes, Post, XApi, XError};
@@ -35,51 +30,79 @@ use crate::xapi::{Includes, Post, XApi, XError};
 /// The tag on this bot's rules. Any rule whose tag starts with `TAG_PREFIX` is this bot's.
 pub const TAG_PREFIX: &str = "bot";
 pub const TAG: &str = "bot trades";
-/// The longest rule, so it also works as a recent search query on self-serve.
-pub const MAX_RULE: usize = 512;
+/// The longest Filtered Stream rule on pay-per-use.
+pub const MAX_RULE: usize = 1_024;
+/// The longest recent search query on pay-per-use (the catch-up search).
+pub const MAX_QUERY: usize = 512;
 
-/// What a post must contain to be delivered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Match {
-    /// An action word and a market: only posts that can run as written (the default).
-    ActionAndMarket,
-    /// An action word or a market: posts missing one of them too, for the local model to
-    /// fill (only when `BOT_MODEL_URL` is set).
-    Either,
+fn head(handle: &str) -> String {
+    format!("@{handle} -is:retweet -is:quote")
 }
 
-fn any_of(words: &[&str]) -> String {
-    let quoted: Vec<String> =
-        words.iter().map(|w| if w.chars().all(|c| c.is_ascii_alphanumeric() || c == '$') { w.to_string() } else { format!("\"{w}\"") }).collect();
-    format!("({})", quoted.join(" OR "))
+fn text(head: &str, ids: &[String]) -> String {
+    let from: Vec<String> = ids.iter().map(|id| format!("from:{id}")).collect();
+    format!("{head} ({})", from.join(" OR "))
 }
 
-/// The trade rules for `handle` and `authors`: one shared head, the authors split across as
-/// many rules as needed. No authors, no rules.
-pub fn rules(handle: &str, authors: &[String], need: Match) -> Result<Vec<String>, String> {
-    let words = match need {
-        Match::ActionAndMarket => format!("{} {}", any_of(&ACTION_WORDS), any_of(&Market::WORDS)),
-        Match::Either => any_of(&ACTION_WORDS.iter().chain(Market::WORDS.iter()).copied().collect::<Vec<_>>()),
-    };
-    let head = format!("@{handle} {words} -is:retweet -is:quote");
-    let rule = |from: &[String]| format!("{head} ({})", from.join(" OR "));
-    let mut ids: Vec<&String> = authors.iter().collect();
-    ids.sort();
-    let mut out = Vec::new();
-    let mut group: Vec<String> = Vec::new();
+/// `ids` split into groups whose text fits in `max` characters, in order.
+fn pack(head: &str, ids: &[String], max: usize) -> Result<Vec<Vec<String>>, String> {
+    let mut out: Vec<Vec<String>> = Vec::new();
     for id in ids {
-        group.push(format!("from:{id}"));
-        if rule(&group).len() > MAX_RULE {
-            let last = group.pop().unwrap_or_default();
-            if group.is_empty() {
-                return Err(format!("a Filtered Stream rule for {id} would be over {MAX_RULE} characters"));
+        if out.last_mut().is_some_and(|g| {
+            g.push(id.clone());
+            let fits = text(head, g).len() <= max;
+            if !fits {
+                g.pop();
             }
-            out.push(rule(&group));
-            group = vec![last];
+            fits
+        }) {
+            continue;
         }
+        if text(head, std::slice::from_ref(id)).len() > max {
+            return Err(format!("a rule for {id} would be over {max} characters"));
+        }
+        out.push(vec![id.clone()]);
     }
-    if !group.is_empty() {
-        out.push(rule(&group));
+    Ok(out)
+}
+
+/// The author groups for `authors`, keeping `current` stable: an author who stays keeps their
+/// group, a new one joins the first group with room (or a new group), empty groups go. So a
+/// sign-up or a leave changes one rule, not all of them.
+pub fn regroup(handle: &str, current: &[Vec<String>], authors: &[String]) -> Result<Vec<Vec<String>>, String> {
+    let wanted: HashSet<&String> = authors.iter().collect();
+    let mut groups: Vec<Vec<String>> = current.iter().map(|g| g.iter().filter(|id| wanted.contains(id)).cloned().collect()).collect();
+    let placed: HashSet<String> = groups.iter().flatten().cloned().collect();
+    let mut new: Vec<String> = authors.iter().filter(|id| !placed.contains(*id)).cloned().collect();
+    new.sort();
+    new.dedup();
+    let h = head(handle);
+    'next: for id in new {
+        for g in groups.iter_mut() {
+            g.push(id.clone());
+            if text(&h, g).len() <= MAX_RULE {
+                continue 'next;
+            }
+            g.pop();
+        }
+        groups.extend(pack(&h, std::slice::from_ref(&id), MAX_RULE)?);
+    }
+    groups.retain(|g| !g.is_empty());
+    Ok(groups)
+}
+
+/// The rule texts for `authors`, packed from scratch. No authors, no rules.
+pub fn rules(handle: &str, authors: &[String]) -> Result<Vec<String>, String> {
+    let h = head(handle);
+    Ok(regroup(handle, &[], authors)?.iter().map(|g| text(&h, g)).collect())
+}
+
+/// The catch-up queries for these groups: the same filter, each group split to fit a search.
+pub fn queries(handle: &str, groups: &[Vec<String>]) -> Result<Vec<String>, String> {
+    let h = head(handle);
+    let mut out = Vec::new();
+    for g in groups {
+        out.extend(pack(&h, g, MAX_QUERY)?.iter().map(|q| text(&h, q)));
     }
     Ok(out)
 }
@@ -113,33 +136,46 @@ pub async fn sync(x: &XApi, wanted: &[(String, String)]) -> Result<HashSet<Strin
 /// The rules this bot wants now, and the ids X gave them.
 pub struct RuleBook {
     handle: String,
-    need: Match,
+    groups: RwLock<Vec<Vec<String>>>,
     wanted: RwLock<Vec<(String, String)>>,
     ids: RwLock<HashSet<String>>,
 }
 
 impl RuleBook {
-    pub fn new(handle: &str, need: Match) -> Self {
-        Self { handle: handle.to_string(), need, wanted: RwLock::default(), ids: RwLock::default() }
+    pub fn new(handle: &str) -> Self {
+        Self { handle: handle.to_string(), groups: RwLock::default(), wanted: RwLock::default(), ids: RwLock::default() }
     }
 
-    /// The rule texts, for the catch-up search.
+    /// The catch-up queries for everyone (each rule split to fit a search).
     pub fn queries(&self) -> Vec<String> {
-        self.wanted.read().expect("rules lock").iter().map(|(v, _)| v.clone()).collect()
+        queries(&self.handle, &self.groups.read().expect("rules lock")).unwrap_or_default()
+    }
+
+    /// The catch-up queries for these authors only.
+    pub fn queries_for(&self, authors: &[String]) -> Vec<String> {
+        let mut ids = authors.to_vec();
+        ids.sort();
+        queries(&self.handle, &[ids]).unwrap_or_default()
     }
 
     pub fn is_ours(&self, rule_id: &str) -> bool {
         self.ids.read().expect("rules lock").contains(rule_id)
     }
 
-    /// Sets the rules for `authors` (everyone who can trade now). Nobody ready, no rules.
-    pub async fn refresh(&self, x: &XApi, authors: &[String]) -> Result<usize, String> {
-        let wanted: Vec<(String, String)> = rules(&self.handle, authors, self.need)?.into_iter().map(|r| (r, TAG.to_string())).collect();
+    /// Sets the rules for `authors` (everyone who can trade now), changing as few rules as
+    /// possible. Nobody ready, no rules. Returns how many rules there are and who was added.
+    pub async fn refresh(&self, x: &XApi, authors: &[String]) -> Result<(usize, Vec<String>), String> {
+        let before: HashSet<String> = self.groups.read().expect("rules lock").iter().flatten().cloned().collect();
+        let groups = regroup(&self.handle, &self.groups.read().expect("rules lock"), authors)?;
+        let h = head(&self.handle);
+        let wanted: Vec<(String, String)> = groups.iter().map(|g| (text(&h, g), TAG.to_string())).collect();
         let ids = sync(x, &wanted).await.map_err(|e| e.to_string())?;
+        let added: Vec<String> = groups.iter().flatten().filter(|id| !before.contains(*id)).cloned().collect();
         let n = wanted.len();
+        *self.groups.write().expect("rules lock") = groups;
         *self.wanted.write().expect("rules lock") = wanted;
         *self.ids.write().expect("rules lock") = ids;
-        Ok(n)
+        Ok((n, added))
     }
 
     /// For tests: rules as if X had them under these ids.
@@ -244,27 +280,50 @@ impl Coverage {
 mod tests {
     use super::*;
 
+    fn ids(range: std::ops::Range<u64>) -> Vec<String> {
+        range.map(|i| (1_900_000_000_000_000_000_u64 + i).to_string()).collect()
+    }
+
     #[test]
-    fn rules_fit_the_search_limit_and_cover_every_author() {
-        let authors: Vec<String> = (0..100).map(|i| format!("{}", 1_900_000_000_000_000_000_u64 + i)).collect();
-        let r = rules("PinBot", &authors, Match::ActionAndMarket).unwrap();
-        assert!(r.len() >= 5 && r.len() <= 10, "{} rules", r.len());
+    fn rules_carry_no_keywords_and_cover_every_author_once() {
+        let authors = ids(0..100);
+        let r = rules("PinBot", &authors).unwrap();
+        assert_eq!(r.len(), 3, "about 34 authors a rule");
         assert!(r.iter().all(|x| x.len() <= MAX_RULE));
         for a in &authors {
             assert_eq!(r.iter().filter(|x| x.contains(&format!("from:{a}"))).count(), 1, "{a} is in exactly one rule");
         }
-        let first = &r[0];
-        assert!(first.starts_with("@PinBot (long OR short OR close) (btc OR bitcoin OR "), "an action word and a market: {first}");
-        assert!(first.contains("\"s&p\"") && first.contains("$btc") && first.contains("-is:retweet -is:quote"), "{first}");
-        assert_eq!(rules("PinBot", &authors, Match::ActionAndMarket).unwrap(), r, "the same list gives the same rules, so a restart changes nothing");
-        assert!(rules("PinBot", &[], Match::ActionAndMarket).unwrap().is_empty(), "nobody ready, no rules");
-        let loose = rules("PinBot", &authors[..1], Match::Either).unwrap();
-        assert!(loose[0].starts_with("@PinBot (long OR short OR close OR btc OR "), "with the model, either is enough: {}", loose[0]);
+        assert!(r[0].starts_with("@PinBot -is:retweet -is:quote (from:"), "who, not what: {}", r[0]);
+        assert_eq!(rules("PinBot", &authors).unwrap(), r, "the same list gives the same rules, so a restart changes nothing");
+        assert!(rules("PinBot", &[]).unwrap().is_empty(), "nobody ready, no rules");
+    }
+
+    #[test]
+    fn a_sign_up_or_a_leave_changes_one_rule() {
+        let authors = ids(0..100);
+        let before = regroup("PinBot", &[], &authors).unwrap();
+        let mut more = authors.clone();
+        more.push(ids(500..501)[0].clone());
+        let after = regroup("PinBot", &before, &more).unwrap();
+        assert_eq!(after.iter().zip(&before).filter(|(a, b)| a != b).count() + after.len() - before.len(), 1, "one group changed or one added");
+        let mut fewer = authors.clone();
+        fewer.remove(5);
+        let after = regroup("PinBot", &before, &fewer).unwrap();
+        assert_eq!(after.iter().zip(&before).filter(|(a, b)| a != b).count(), 1, "only the leaver's group changed");
+    }
+
+    #[test]
+    fn catch_up_queries_fit_a_search() {
+        let groups = regroup("PinBot", &[], &ids(0..100)).unwrap();
+        let q = queries("PinBot", &groups).unwrap();
+        assert!(q.iter().all(|x| x.len() <= MAX_QUERY) && q.len() >= 6, "{} queries", q.len());
+        let all: usize = q.iter().map(|x| x.matches("from:").count()).sum();
+        assert_eq!(all, 100);
     }
 
     #[test]
     fn only_posts_our_rules_matched_are_read() {
-        let ours = RuleBook::new("PinBot", Match::ActionAndMarket);
+        let ours = RuleBook::new("PinBot");
         ours.set(vec![], ["r1".to_string()].into());
         let line = r#"{"data":{"id":"1900000000000000001","text":"@PinBot long btc 20$","author_id":"111","edit_history_tweet_ids":["1900000000000000001"]},
             "includes":{"users":[{"id":"111","username":"ana"}]},"matching_rules":[{"id":"r1","tag":"bot trades"}]}"#;

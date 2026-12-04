@@ -1,8 +1,8 @@
 //! The whole flow, per mention:
 //! mention (X's Filtered Stream with a catch-up search, or the Activity API stream with a
 //! poll of the mentions timeline) -> trade or not -> claim -> parse -> resolve -> execute
-//! `p`, `pd`, `popdex` or `*`) -> reply (X API). X is the only source and the only
-//! destination. Anything that is not a trade gets no reply, and X accounts nobody linked on
+//! (the author's own PopDEX account) -> reply (X API, never mentioning anyone). X is the only
+//! source and the only destination. Reposts, quote posts and edited versions are never traded. Anything that is not a trade gets no reply, and X accounts nobody linked on
 //! the site are ignored.
 //!
 //! Built for speed:
@@ -21,11 +21,11 @@ use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::accounts::Accounts;
-use crate::command::{Action, Exchange, parse};
+use crate::command::{Action, parse};
 use crate::mentions::MentionRef;
 use crate::onboarding::Onboarding;
 use crate::reply::Replier;
-use crate::resolve::{Resolver, leverage};
+use crate::resolve::{Resolver, sizing};
 use crate::state::ClaimLog;
 use crate::venues::Fill;
 use crate::xapi::{Since, XApi, XError};
@@ -53,7 +53,9 @@ pub struct App {
     /// commands.
     pub bot_user_id: String,
     pub max_age_secs: i64,
-    pub max_leverage: u32,
+    /// The share of a position's value its fees take (the Builder fee plus PopDEX's taker
+    /// fee), kept free when a size is fitted to the balance.
+    pub fee_room: f64,
     pub x: Arc<XApi>,
     pub resolver: Resolver,
     /// Each ready user's own venues, by X user id.
@@ -108,7 +110,7 @@ impl App {
     /// no queue and no reply.
     pub fn dispatch(self: &Arc<Self>, m: MentionRef) -> oneshot::Receiver<Option<String>> {
         let (done, rx) = oneshot::channel();
-        if !self.accounts.has_venue(&m.author_id) && self.accounts.users.by_x(&m.author_id).is_none() {
+        if !self.onboarding.allowed(&m.author_id) || (!self.accounts.has_venue(&m.author_id) && self.accounts.users.by_x(&m.author_id).is_none()) {
             let _ = done.send(None);
             return rx;
         }
@@ -207,14 +209,16 @@ impl App {
     pub async fn handle(&self, m: &MentionRef) -> Option<String> {
         let started = Instant::now();
         let own = self.bot_user_id == m.author_id || (!m.author_handle.is_empty() && m.author_handle.eq_ignore_ascii_case(&self.bot_handle));
-        if own || m.repost {
+        // reposts, quote posts and edited versions are never commands (an edit has a new id,
+        // so trading it would trade the same command twice)
+        if own || m.repost || m.quote || m.edited {
             return None;
         }
         // Anything that is not a trade (or a try at one), any post naming two exchanges, and a
         // whole post that opens with no size get no reply, no second read and no model call.
         // They are not claimed either, so a full-text copy from another source can still be
         // handled.
-        let parsed = parse(&m.text);
+        let parsed = parse(&m.text, self.accounts.catalog());
         if !parsed.is_trade() {
             tracing::info!("mention {} is not a trade; no reply", m.id);
             return None;
@@ -223,8 +227,9 @@ impl App {
             tracing::info!("mention {} opens with no size; no reply", m.id);
             return None;
         }
-        // Only linked X accounts trade, each on its own accounts; the rest get no reply.
-        if !self.accounts.has_venue(&m.author_id) && self.accounts.users.by_x(&m.author_id).is_none() {
+        // Only linked X accounts still on the allowlist trade, each on its own account; the
+        // rest get no reply.
+        if !self.onboarding.allowed(&m.author_id) || (!self.accounts.has_venue(&m.author_id) && self.accounts.users.by_x(&m.author_id).is_none()) {
             return None;
         }
         match self.claims.lock().expect("claims lock").claim(&m.id) {
@@ -262,7 +267,7 @@ impl App {
         // the full text names two exchanges, or opens with no size: nothing is executed and
         // nothing is answered
         if !fast {
-            let full = parse(&text);
+            let full = parse(&text, self.accounts.catalog());
             if full.exchange_conflict || full.missing_size() {
                 tracing::info!("mention {} names two exchanges or no size; no reply", m.id);
                 return Some(String::new());
@@ -276,7 +281,8 @@ impl App {
         // a linked account that cannot trade on the venue it asked for gets the reason
         let reply = self.execute(&m.author_id, &text).await;
         let executed = started.elapsed();
-        match self.replier.reply(&m.id, &reply).await {
+        let exclude: Vec<String> = m.others.iter().filter(|id| **id != self.bot_user_id).cloned().collect();
+        match self.replier.reply(&m.id, &reply, &exclude).await {
             Ok(Some(id)) => tracing::info!("replied to {} with {id}", m.id),
             Ok(None) => {}
             Err(e) => tracing::warn!("reply to {} failed: {e}", m.id),
@@ -297,7 +303,7 @@ impl App {
 
     /// Parse, resolve and execute on the author's venue for it; always returns the reply text.
     pub async fn execute(&self, author_id: &str, text: &str) -> String {
-        let parsed = parse(text);
+        let parsed = parse(text, self.accounts.catalog());
         let intent = match self.resolver.intent(parsed, text).await {
             Ok(i) => i,
             Err(why) => return format!("Not executed: {why}. Try: long btc 10$ 2x"),
@@ -311,10 +317,6 @@ impl App {
         };
         let spec = match venue.spec(&intent.market) {
             Ok(s) => s,
-            // not on the default venue, but on PopDEX: say how to trade it there
-            Err(why) if intent.exchange.is_none() && venue.exchange() != Exchange::PopDex && self.accounts.listed(Exchange::PopDex, &intent.market) => {
-                return format!("Not executed: {why}; add p to trade it on PopDEX.");
-            }
             Err(why) => return format!("Not executed: {why}."),
         };
         let label = venue.label();
@@ -334,18 +336,26 @@ impl App {
                         Err(e) => return format!("Not executed: could not read the balance ({e})."),
                     }
                 };
-                let (lev, implied) = match leverage(usd, intent.leverage, available, spec.max_leverage, self.max_leverage) {
-                    Ok(l) => l,
+                let s = match sizing(usd, intent.leverage, available, spec.max_leverage, self.fee_room) {
+                    Ok(s) => s,
                     Err(why) => return format!("Not executed: {why}."),
                 };
                 let side: i8 = if side_action == Action::Long { 1 } else { -1 };
-                let what = format!(
-                    "{} {name} ${usd:.2} at {lev}x{}",
-                    if side > 0 { "Long" } else { "Short" },
-                    if implied { " (implied by size over balance)" } else { "" }
-                );
-                match venue.open(&intent.market, side, usd, lev).await {
-                    Ok(f) => filled(&f, label, &what),
+                let note = if s.shrunk {
+                    format!(" (cut from ${usd:.2} to fit your ${available:.2} balance)")
+                } else if s.implied {
+                    " (size over balance)".to_string()
+                } else {
+                    String::new()
+                };
+                match venue.open(&intent.market, side, s.usd, s.leverage).await {
+                    Ok(f) => {
+                        let lev = match f.leverage {
+                            Some(kept) if kept != s.leverage => format!("{kept}x (kept: an open position)"),
+                            _ => format!("{}x", s.leverage),
+                        };
+                        filled(&f, label, &format!("{} {name} ${:.2} at {lev}{note}", if side > 0 { "Long" } else { "Short" }, s.usd))
+                    }
                     Err(e) => format!("Not executed: {e}."),
                 }
             }
@@ -362,7 +372,7 @@ mod tests {
         assert_eq!(price_words(61_240.4), "61,240");
         assert_eq!(price_words(123.456), "123.46");
         assert_eq!(qty_words(-0.0049), "0.0049");
-        let f = Fill { qty: 0.0049, px: 60_010.0, tx: None, confirmed: true };
+        let f = Fill { qty: 0.0049, px: 60_010.0, tx: None, confirmed: true, leverage: None };
         assert_eq!(filled(&f, "PopDEX paper", "Long BTC $300.00 at 5x"), "Long BTC $300.00 at 5x on PopDEX paper: bought 0.0049 at ~60,010.");
     }
 }

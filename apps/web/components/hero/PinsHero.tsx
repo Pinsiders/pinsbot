@@ -10,9 +10,10 @@ import { Stage } from '../kit/stage'
 import { Bar } from '../kit/window'
 import './rh.css'
 
-// makrtakr, the landing hero: trade the tweet. A big account posts market-moving
+// PINS, the landing hero: trade the tweet. A big account posts market-moving
 // news; a clock on the post counts the seconds since; you reply right under it,
-// "@makrtakrbot long btc 50$ 10x", and makrtakr answers with the fill at 0:03 while
+// "@pinsbot l10b50", and PINS answers with the fill at 0:03 while
+// your PopDEX position comes forward beside the thread. Plays once in view;
 // the poster is that final frame.
 //
 // What makes it read:
@@ -23,9 +24,9 @@ import './rh.css'
 //   stamped with the second it landed. The position card says the other half:
 //   it is your own account.
 // - One lit color per meaning: X blue for mentions, green for fills, brand red
-//   only for the live clock and makrtakr's own avatar.
+//   only for the live clock and PINS's own avatar.
 //
-// Real strings: the big post, your reply and makrtakr's answer, the clock, the
+// Real strings: the big post, your reply and PINS's answer, the clock, the
 // position (BTC, long 10x, $50.00, entry, margin). The rest is placeholder.
 
 type S = { t: number; mine: boolean; fill: boolean; card: boolean }
@@ -131,8 +132,8 @@ function Reply({
   )
 }
 
-export default function MakrTakrHero({ bot = 'makrtakrbot', avatar = '/brand/avatar.png' }: { bot?: string; avatar?: string }) {
-  const botAvatar = <Avatar src={avatar} name="makrtakr" size={40} className="rh-bot" />
+export default function PinsHero({ bot = 'pinsbot', avatar = '/brand/avatar.png' }: { bot?: string; avatar?: string }) {
+  const botAvatar = <Avatar src={avatar} name="PINS" size={40} className="rh-bot" />
   return (
     <Stage<S>
       width={960}
@@ -180,13 +181,14 @@ export default function MakrTakrHero({ bot = 'makrtakrbot', avatar = '/brand/ava
                   <Collapse open={s.mine} reveal="drop">
                     <Reply avatar={<Avatar name="You" size={40} tone="accent" />} name="You" handle="you" when="now" thread>
                       <div className="rh-text">
-                        <span className="rh-at">@{bot}</span> long btc 50$ 10x
+                        <span className="rh-at">@{bot}</span> l10b50
                       </div>
                     </Reply>
                   </Collapse>
 
                   <Collapse open={s.fill} reveal="drop">
-                    <Reply avatar={botAvatar} name="makrtakr bot" handle={bot} when="now" answers>
+                    <Reply avatar={botAvatar} name="PINS" handle={bot} when="now" answers>
+                      <div className="rh-text">Long BTC $50.00 at 10x on PopDEX: bought 0.0008 at ~61,240.</div>
                       <Badge tone="success" dot className="rh-filled">
                         Filled at 0:03
                       </Badge>
@@ -232,6 +234,7 @@ export default function MakrTakrHero({ bot = 'makrtakrbot', avatar = '/brand/ava
             {compact ? null : (
               <section className="rh-card" data-on={s.card || undefined}>
                 <div className="rh-card__top">
+                  <span className="rh-card__venue">Your PopDEX account</span>
                 </div>
                 <div className="rh-card__row">
                   <span className="rh-market">BTC</span>

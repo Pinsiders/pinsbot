@@ -1,4 +1,4 @@
-//! Calldata for the calls makrtakr makes. Agent-signed: batch place (post-only), batch
+//! Calldata for the calls PINS makes. Agent-signed: batch place (post-only), batch
 //! cancel, cancel all, market orders (with an optional Builder fee), leverage. Wallet-signed
 //! setup calls (approve, revoke and rotate agents; authorize and revoke the Builder fee) are
 //! built here too but never go through the agent signer.
@@ -143,6 +143,26 @@ pub fn market_order(account: Address, m: &MarketRef, client_id: B256, side_: i8,
     Ok(Call { to: precompile::ORDER, data: data.into() })
 }
 
+/// A market order sized in USD (`marketUnit` = quote): PopDEX turns `usd` into a quantity at
+/// its own price, so the order needs no price from here. `usd` is rounded to the cent.
+pub fn market_order_usd(account: Address, m: &MarketRef, client_id: B256, side_: i8, usd: f64, slippage: &str, fee: Option<BuilderFee>) -> Result<Call> {
+    let (builder, builder_fee_rate) = builder_args(fee);
+    let params = OrderParams { market_unit: crate::order_params::market_unit::QUOTE, ..OrderParams::market(side_byte(side_)?) };
+    let data = IOrder::placeOrderCall {
+        account,
+        clientOrderId: client_id,
+        symbolId: m.symbol_id,
+        orderParams: params.pack(Function::PlaceOrder)?.into(),
+        price: U256::ZERO,
+        qty: f64_to_u256((usd * 100.0).floor() / 100.0, 2)?,
+        slippage: dec_to_u256(slippage)?,
+        builder,
+        builderFeeRate: builder_fee_rate,
+    }
+    .abi_encode();
+    Ok(Call { to: precompile::ORDER, data: data.into() })
+}
+
 /// Emergency exit: reduce-only market order with a slippage cap (e.g. "0.01" = 1%),
 /// STP CancelMaker so it cancels our own resting quote instead of trading with it.
 pub fn reduce_only_market(account: Address, m: &MarketRef, client_id: B256, side_: i8, qty: f64, slippage: &str, fee: Option<BuilderFee>) -> Result<Call> {
@@ -194,7 +214,7 @@ pub fn update_agent_expiration(agent: Address, new_expires_at_ms: u64) -> Call {
 }
 
 /// Wallet-signed: let `builder` charge at most `futures_max_fee_rate` (18-decimal fraction)
-/// on this account's futures orders. The spot cap is 0: makrtakr places no spot orders.
+/// on this account's futures orders. The spot cap is 0: PINS places no spot orders.
 pub fn authorize_builder(builder: Address, futures_max_fee_rate: U256) -> Call {
     let data = IBuilder::authorizeBuilderCall { builder, spotMaxFeeRate: U256::ZERO, futuresMaxFeeRate: futures_max_fee_rate }.abi_encode();
     Call { to: precompile::BUILDER, data: data.into() }

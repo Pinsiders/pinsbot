@@ -1,4 +1,4 @@
-"""Optional local decision model for makrtakr's smart resolution.
+"""Optional local decision model for PINS's smart resolution.
 
 Serves POST /decide on 127.0.0.1:8090 with GLiNER2.5-Decide (Fastino, Apache 2.0, runs on CPU).
 

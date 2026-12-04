@@ -1,17 +1,19 @@
-//! PopDEX), and per venue the trading agent this server holds for that wallet (its key sealed,
-//! see `crypto.rs`) and the Builder fee cap the wallet granted.
+//! Linked users: an X account, the wallet it trades, and the PopDEX trading agent this server
+//! holds for that wallet (its key sealed, see `crypto.rs`) and the Builder fee cap the wallet
 //!
-//! - One JSON file, rewritten atomically (temp file, fsync, rename) with owner-only
-//!   permissions. Thousands of users fit; a database is not needed for this MVP.
+//! - Everyone is in memory, indexed by wallet and by X id; every change is saved first in an
+//!   embedded database (redb, `BOT_USERS_FILE`, owner-only permissions), one row per user,
+//!   writing only the users that changed.
 //! - An append-only audit log records every change, without secrets.
 //! - A user trades on a venue only when everything is in place: X connected on the site, the
 //!   venue's agent active and not about to expire, and its Builder fee authorized at our rate.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -69,7 +71,7 @@ impl Terms {
     /// A new agent handed out for approval (a first one, or a renewal). The current one keeps
     #[serde(default)]
     pub next: Option<Agent>,
-    /// The Builder fee the wallet approved for makrtakr, in tenths of a basis point.
+    /// The Builder fee the wallet approved for PINS, in tenths of a basis point.
     pub fee_cap: Option<u64>,
 }
 
@@ -110,15 +112,15 @@ impl User {
                 if let Some(why) = agent_blocked(
                     &self.agent,
                     now_ms,
-                    "your PopDEX access has expired; renew it on the makrtakr site",
-                    "PopDEX access is not approved; approve it on the makrtakr site",
+                    "your PopDEX access has expired; renew it on the PINS site",
+                    "PopDEX access is not approved; approve it on the PINS site",
                 ) {
                     return Some(why);
                 }
                 if let Some(rate) = t.popdex_fee {
                     let cap = self.builder_cap.as_deref().and_then(|c| c.parse::<f64>().ok()).unwrap_or(0.0);
                     if cap + 1e-12 < rate {
-                        return Some("the makrtakr fee on PopDEX is not authorized; authorize it on the makrtakr site");
+                        return Some("the PINS fee on PopDEX is not authorized; authorize it on the PINS site");
                     }
                 }
                 None
@@ -149,96 +151,135 @@ impl User {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct File {
-    version: u32,
+/// Every user, by wallet (lowercase), as one JSON value per row.
+const USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
+
+#[derive(Default)]
+struct Store {
     users: BTreeMap<String, User>,
+    /// Confirmed X user id -> wallet.
+    by_x: HashMap<String, String>,
 }
 
+impl Store {
+    fn new(users: BTreeMap<String, User>) -> Self {
+        let by_x = users.iter().filter_map(|(w, u)| u.x.as_ref().map(|x| (x.user_id.clone(), w.clone()))).collect();
+        Self { users, by_x }
+    }
+}
+
+/// The user store: everyone in memory, every change in an embedded database (redb) that only
+/// this process opens. A change writes only the users it changed, in one transaction that is
+/// on disk before the change is visible; trades read memory only.
 pub struct Users {
-    path: PathBuf,
+    db: Database,
     audit: PathBuf,
-    state: Mutex<BTreeMap<String, User>>,
+    state: Mutex<Store>,
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
+/// Creates `path` empty with owner-only permissions when it does not exist yet (redb then
+/// starts a database in it), so the store is never readable by anyone else.
+fn create_private(path: &Path) -> std::io::Result<()> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
     }
-    std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        // the rename itself must reach the disk
-        std::fs::File::open(dir)?.sync_all()?;
+    match o.open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
     }
-    Ok(())
 }
 
 impl Users {
     pub fn open(path: &Path, audit: &Path) -> Result<Self, String> {
-        let users = match std::fs::read(path) {
-            Ok(b) => serde_json::from_slice::<File>(&b).map_err(|e| format!("{}: {e}", path.display()))?.users,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        };
-        Ok(Self { path: path.to_path_buf(), audit: audit.to_path_buf(), state: Mutex::new(users) })
+        let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        create_private(path).map_err(|e| at(&e))?;
+        let db = Database::create(path).map_err(|e| at(&e))?;
+        let w = db.begin_write().map_err(|e| at(&e))?;
+        w.open_table(USERS).map_err(|e| at(&e))?;
+        w.commit().map_err(|e| at(&e))?;
+        let mut users = BTreeMap::new();
+        {
+            let r = db.begin_read().map_err(|e| at(&e))?;
+            let t = r.open_table(USERS).map_err(|e| at(&e))?;
+            for row in t.iter().map_err(|e| at(&e))? {
+                let (k, v) = row.map_err(|e| at(&e))?;
+                let u: User = serde_json::from_slice(v.value()).map_err(|e| at(&format!("user {}: {e}", k.value())))?;
+                users.insert(k.value().to_string(), u);
+            }
+        }
+        Ok(Self { db, audit: audit.to_path_buf(), state: Mutex::new(Store::new(users)) })
     }
 
     pub fn get(&self, wallet: &str) -> Option<User> {
-        self.state.lock().expect("users lock").get(&wallet.to_lowercase()).cloned()
+        self.state.lock().expect("users lock").users.get(&wallet.to_lowercase()).cloned()
     }
 
-    /// The user whose confirmed X account is `x_user_id`.
+    /// The user whose confirmed X account is `x_user_id` (an index, not a scan).
     pub fn by_x(&self, x_user_id: &str) -> Option<User> {
-        self.state.lock().expect("users lock").values().find(|u| u.x.as_ref().is_some_and(|x| x.user_id == x_user_id)).cloned()
+        let s = self.state.lock().expect("users lock");
+        s.by_x.get(x_user_id).and_then(|w| s.users.get(w)).cloned()
     }
 
     /// X ids of everyone who can trade now, on at least one venue.
     pub fn tradeable(&self, now_ms: i64, t: &Terms) -> Vec<String> {
         let s = self.state.lock().expect("users lock");
-        let mut ids: Vec<String> = s.values().filter(|u| u.blocked(now_ms, t).is_none()).filter_map(|u| u.x.as_ref().map(|x| x.user_id.clone())).collect();
+        let mut ids: Vec<String> =
+            s.users.values().filter(|u| u.blocked(now_ms, t).is_none()).filter_map(|u| u.x.as_ref().map(|x| x.user_id.clone())).collect();
         ids.sort();
         ids
     }
 
     /// Every user, as they are now.
     pub fn all(&self) -> Vec<User> {
-        self.state.lock().expect("users lock").values().cloned().collect()
+        self.state.lock().expect("users lock").users.values().cloned().collect()
     }
 
     pub fn len(&self) -> usize {
-        self.state.lock().expect("users lock").len()
+        self.state.lock().expect("users lock").users.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Applies `f` to every user and writes the file once, only when `f` succeeds. The user for
-    /// `wallet` is created first if missing. Returns that user as it ends up.
+    /// Applies `f` to every user and saves what it changed, only when `f` succeeds. The user
+    /// for `wallet` is created first if missing. Users `f` left as they were are not written
+    /// (a sign-in that changes nothing writes nothing). Returns that user as it ends up.
     pub fn update<T>(&self, wallet: &str, now_ms: i64, f: impl FnOnce(&mut BTreeMap<String, User>, &str) -> Result<T, String>) -> Result<(T, User), String> {
         let wallet = wallet.to_lowercase();
         let mut s = self.state.lock().expect("users lock");
-        let mut next = s.clone();
+        let mut next = s.users.clone();
         next.entry(wallet.clone()).or_insert_with(|| User::new(&wallet, now_ms));
         let out = f(&mut next, &wallet)?;
-        if let Some(u) = next.get_mut(&wallet) {
-            u.updated_ms = now_ms;
+        let changed: Vec<String> = next.iter().filter(|(k, u)| s.users.get(*k) != Some(*u)).map(|(k, _)| k.clone()).collect();
+        let removed: Vec<String> = s.users.keys().filter(|k| !next.contains_key(*k)).cloned().collect();
+        for k in &changed {
+            if let Some(u) = next.get_mut(k) {
+                u.updated_ms = now_ms;
+            }
         }
-        let file = File { version: 1, users: next.clone() };
-        let bytes = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
-        write_private(&self.path, &bytes).map_err(|e| format!("could not save users: {e}"))?;
+        if !changed.is_empty() || !removed.is_empty() {
+            let save = |e: &dyn std::fmt::Display| format!("could not save users: {e}");
+            let w = self.db.begin_write().map_err(|e| save(&e))?;
+            {
+                let mut t = w.open_table(USERS).map_err(|e| save(&e))?;
+                for k in &changed {
+                    let bytes = serde_json::to_vec(&next[k]).map_err(|e| save(&e))?;
+                    t.insert(k.as_str(), bytes.as_slice()).map_err(|e| save(&e))?;
+                }
+                for k in &removed {
+                    t.remove(k.as_str()).map_err(|e| save(&e))?;
+                }
+            }
+            w.commit().map_err(|e| save(&e))?;
+        }
         let user = next.get(&wallet).cloned().ok_or("user vanished")?;
-        *s = next;
+        *s = Store::new(next);
         Ok((out, user))
     }
 
@@ -264,7 +305,7 @@ mod tests {
 
     fn temp(name: &str) -> (PathBuf, PathBuf) {
         let d = std::env::temp_dir();
-        let p = (d.join(format!("bot-users-{name}-{}.json", std::process::id())), d.join(format!("bot-audit-{name}-{}.log", std::process::id())));
+        let p = (d.join(format!("bot-users-{name}-{}.redb", std::process::id())), d.join(format!("bot-audit-{name}-{}.log", std::process::id())));
         let _ = std::fs::remove_file(&p.0);
         let _ = std::fs::remove_file(&p.1);
         p
@@ -316,6 +357,8 @@ mod tests {
         let users = Users::open(&p, &a).unwrap();
         users.update("0xABC", now, ready_user(now)).unwrap();
         users.audit(now, "0xabc", "test", json!({}));
+        assert!(Users::open(&p, &a).err().unwrap().contains("already open"), "one process owns the store");
+        drop(users);
         let again = Users::open(&p, &a).unwrap();
         let u = again.get("0xabc").unwrap();
         assert_eq!(u.blocked(now, &terms(Some(0.001))), None);
@@ -331,6 +374,19 @@ mod tests {
         // a failed update changes nothing, in memory or on disk
         assert!(again.update("0xabc", now, |_, _| Err::<(), _>("no".to_string())).is_err());
         assert!(again.get("0xabc").unwrap().x.is_some());
+        // an update that changes nothing writes nothing, and keeps the time of the last change
+        let (_, u) = again.update("0xabc", now + 5, |_, _| Ok(())).unwrap();
+        assert_eq!(u.updated_ms, now, "nothing changed");
+        // the X index follows the users
+        again
+            .update("0xabc", now + 6, |all, w| {
+                all.get_mut(w).unwrap().x = None;
+                Ok(())
+            })
+            .unwrap();
+        assert!(again.by_x("111").is_none() && again.tradeable(now, &terms(Some(0.001))).is_empty());
+        drop(again);
+        assert!(Users::open(&p, &a).unwrap().by_x("111").is_none(), "and so does the store");
         let _ = (std::fs::remove_file(&p), std::fs::remove_file(&a));
     }
 }

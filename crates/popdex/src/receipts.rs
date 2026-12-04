@@ -26,6 +26,17 @@ pub enum OrderEvent {
     Other { topic0: Option<B256> },
 }
 
+/// The Order precompile's events in a receipt (as `eth_getTransactionReceipt` returns it),
+/// decoded in order; other logs are skipped.
+pub fn order_events(receipt: &serde_json::Value) -> Vec<OrderEvent> {
+    let logs: Vec<RawLog> = serde_json::from_value(receipt["logs"].clone()).unwrap_or_default();
+    logs.iter()
+        .filter(|l| l.address == crate::config::precompile::ORDER)
+        .filter_map(|l| decode(l).ok())
+        .filter(|e| !matches!(e, OrderEvent::Other { .. }))
+        .collect()
+}
+
 pub fn decode(log: &RawLog) -> Result<OrderEvent> {
     let t0 = log.topics.first().copied();
     let ev = match t0 {
@@ -76,4 +87,49 @@ pub fn decode(log: &RawLog) -> Result<OrderEvent> {
         other => OrderEvent::Other { topic0: other },
     };
     Ok(ev)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{B256, I256, address};
+    use serde_json::json;
+
+    use super::*;
+
+    fn receipt_with(succeeded: bool, code: u32) -> serde_json::Value {
+        let ev = IOrder::OrderCreate {
+            account: address!("0x00000000000000000000000000000000000000aa"),
+            symbol: 20000,
+            orderId: 42,
+            clientOid: B256::ZERO,
+            price: I256::ZERO,
+            qty: I256::ZERO,
+            borrowAmount: I256::ZERO,
+            status: 0,
+            succeeded,
+            code,
+        };
+        let data = ev.encode_log_data();
+        let topics: Vec<String> = data.topics().iter().map(|t| format!("{t}")).collect();
+        json!({"status": "0x1", "logs": [
+            {"address": "0x0000000000000000000000000000000000000001", "topics": [format!("{}", B256::ZERO)], "data": "0x"},
+            {"address": format!("{}", crate::config::precompile::ORDER), "topics": topics, "data": format!("0x{}", hex_of(&data.data))}
+        ]})
+    }
+
+    fn hex_of(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn a_receipt_says_whether_the_order_was_taken() {
+        let ok = order_events(&receipt_with(true, 0));
+        assert!(matches!(ok[..], [OrderEvent::Created { order_id: 42, succeeded: true, .. }]), "{ok:?}");
+        let refused = order_events(&receipt_with(false, 3010));
+        assert!(
+            matches!(refused[..], [OrderEvent::Created { succeeded: false, code: 3010, .. }]),
+            "a mined transaction can still be a refused order: {refused:?}"
+        );
+        assert!(order_events(&json!({"status": "0x1"})).is_empty());
+    }
 }

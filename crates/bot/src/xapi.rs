@@ -88,12 +88,29 @@ pub(crate) struct Post {
     referenced_tweets: Vec<Ref>,
     #[serde(alias = "note_post")]
     note_tweet: Option<Note>,
+    /// Every version of the post, oldest first: an edit's first id is not its own.
+    #[serde(default, alias = "edit_history_post_ids")]
+    edit_history_tweet_ids: Vec<String>,
+    in_reply_to_user_id: Option<String>,
+    #[serde(default)]
+    entities: Entities,
 }
 
 #[derive(Debug, Deserialize)]
 struct Ref {
     #[serde(rename = "type")]
     kind: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Entities {
+    #[serde(default)]
+    mentions: Vec<Mention>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Mention {
+    id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,8 +137,15 @@ impl Post {
     pub(crate) fn into_mention(self, includes: &Includes, asked_for_notes: bool) -> MentionRef {
         let author_id = self.author_id.unwrap_or_default();
         let author_handle = includes.users.iter().find(|u| u.id.as_deref() == Some(author_id.as_str())).map(|u| u.username.clone()).unwrap_or_default();
+        let mut others: Vec<String> = self.entities.mentions.iter().filter_map(|m| m.id.clone()).chain(self.in_reply_to_user_id.clone()).collect();
+        others.retain(|id| !id.is_empty() && *id != author_id);
+        others.sort();
+        others.dedup();
         MentionRef {
             repost: self.referenced_tweets.iter().any(|r| r.kind == "retweeted") || self.text.starts_with("RT @"),
+            quote: self.referenced_tweets.iter().any(|r| r.kind == "quoted"),
+            edited: self.edit_history_tweet_ids.first().is_some_and(|first| *first != self.id),
+            others,
             full_text: asked_for_notes || self.note_tweet.is_some(),
             created_secs: snowflake_secs(&self.id).or_else(|| self.created_at.as_deref().and_then(parse_time)),
             text: self.note_tweet.map_or(self.text, |n| n.text),
@@ -248,9 +272,9 @@ impl XApi {
 
     fn post_fields(post_names: bool) -> Vec<(String, String)> {
         let (fields, list) = if post_names {
-            ("post.fields", "created_at,author_id,referenced_posts,note_post")
+            ("post.fields", "created_at,author_id,referenced_posts,note_post,edit_history_post_ids,in_reply_to_user_id,entities")
         } else {
-            ("tweet.fields", "created_at,author_id,referenced_tweets,note_tweet")
+            ("tweet.fields", "created_at,author_id,referenced_tweets,note_tweet,edit_history_tweet_ids,in_reply_to_user_id,entities")
         };
         vec![(fields.into(), list.into()), ("expansions".into(), "author_id".into()), ("user.fields".into(), "username".into())]
     }
@@ -361,9 +385,10 @@ impl XApi {
     }
 
     /// Replies to `to_post`; returns the new post's id. Never retried: X would show a retry
-    /// as a second reply.
-    pub async fn reply(&self, to_post: &str, text: &str) -> Result<String, XError> {
-        let body = json!({"text": text, "reply": {"in_reply_to_tweet_id": to_post}});
+    /// as a second reply. The text goes through [`reply_body`], so it never mentions anyone,
+    /// and `exclude` (everyone in the thread but the author) keeps them out of "Replying to".
+    pub async fn reply(&self, to_post: &str, text: &str, exclude: &[String]) -> Result<String, XError> {
+        let body = reply_body(to_post, text, exclude);
         let v = self.call(Method::POST, "/2/tweets", &[], Some(&body), Auth::User).await?;
         v["data"]["id"].as_str().map(str::to_string).ok_or_else(|| XError::Decode("no post id".into()))
     }
@@ -386,9 +411,73 @@ impl XApi {
     }
 }
 
+/// Whether X would turn this word into a link: a scheme, `www.`, or a domain such as
+/// `api.popdex.xyz` (X links bare domains too).
+fn looks_like_link(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    if lower.contains("://") || lower.contains("www.") {
+        return true;
+    }
+    let t = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let host = t.split('/').next().unwrap_or("");
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        && labels.last().is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+/// The reply text with nothing X would turn into a mention or a link. Every `@` is dropped,
+/// with the full-width `＠` X also reads as one, so a reply never mentions anyone, whatever a
+/// parser problem or a venue error put in it. Anything that looks like a link is replaced: a
+/// reply with a link is billed as a post with a URL ($0.20 instead of $0.01).
+pub fn reply_text(text: &str) -> String {
+    let no_at: String = text.chars().filter(|c| !matches!(c, '@' | '\u{FF20}')).collect();
+    no_at.split(' ').map(|w| if looks_like_link(w) { "(link removed)" } else { w }).collect::<Vec<_>>().join(" ")
+}
+
+/// The body of a reply to `to_post`: the text through [`reply_text`], and `exclude` (the
+/// user ids X would otherwise add to "Replying to") when there are any.
+pub fn reply_body(to_post: &str, text: &str, exclude: &[String]) -> Value {
+    let mut reply = json!({"in_reply_to_tweet_id": to_post});
+    if !exclude.is_empty() {
+        reply["exclude_reply_user_ids"] = json!(exclude);
+    }
+    json!({"text": reply_text(text), "reply": reply})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_never_mentions_anyone_or_carries_a_link() {
+        let t = reply_text(
+            "Not executed: request failed (https://api.popdex.xyz/v1/x). @bob ＠eve x@y see bot.pinsider.org. Long BTC $300.00 at 5x: bought 0.0049 at ~60,010. e.g. U.S.",
+        );
+        assert!(!t.contains('@') && !t.contains('\u{FF20}'), "{t}");
+        assert!(!t.contains("popdex.xyz") && !t.contains("pinsider.org") && !t.contains("http"), "{t}");
+        assert!(t.contains("$300.00 at 5x: bought 0.0049 at ~60,010.") && t.contains("e.g. U.S."), "numbers and abbreviations stay: {t}");
+        let b = reply_body("190", "@ana long btc", &["7".into(), "8".into()]);
+        assert_eq!(b, json!({"text": "ana long btc", "reply": {"in_reply_to_tweet_id": "190", "exclude_reply_user_ids": ["7", "8"]}}));
+        assert_eq!(reply_body("190", "ok", &[]), json!({"text": "ok", "reply": {"in_reply_to_tweet_id": "190"}}), "no empty exclude list");
+    }
+
+    #[test]
+    fn quotes_edits_and_the_rest_of_the_thread_are_read() {
+        let p: Post = serde_json::from_value(json!({"id": "1900000000000000009", "text": "@bigaccount @pinsbot lb50", "author_id": "111",
+            "in_reply_to_user_id": "555", "edit_history_tweet_ids": ["1900000000000000001", "1900000000000000009"],
+            "entities": {"mentions": [{"username": "bigaccount", "id": "555"}, {"username": "pinsbot", "id": "999"}, {"username": "ana", "id": "111"}]},
+            "referenced_tweets": [{"type": "quoted", "id": "5"}]}))
+        .unwrap();
+        let m = p.into_mention(&Includes::default(), false);
+        assert!(m.quote && m.edited);
+        assert_eq!(m.others, ["555", "999"], "everyone but the author, once each");
+        let p: Post =
+            serde_json::from_value(json!({"id": "1900000000000000001", "text": "x", "author_id": "111", "edit_history_tweet_ids": ["1900000000000000001"]}))
+                .unwrap();
+        let m = p.into_mention(&Includes::default(), false);
+        assert!(!m.edited && !m.quote && m.others.is_empty(), "an original post");
+    }
 
     #[test]
     fn error_details_come_from_the_body() {

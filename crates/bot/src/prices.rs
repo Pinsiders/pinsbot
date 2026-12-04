@@ -1,14 +1,19 @@
-//! The latest touch per market, one book per venue, kept in memory from the venue's public
-//! feed, so sizing an order costs no request at trade time.
+//! The latest touch per market, one book per venue, kept in memory so a trade reads no price.
 //!
-//! - PopDEX: the book channel of each symbol.
-//!   quotes fresh (`bbo` pushes only on a change).
+//! - PopDEX: every market's ticker in one REST request (`GET /api/v1/market/tickers`, weight 2)
+//!   every 2 s, about 5% of PopDEX's 1,200 weight a minute per IP. No WebSocket: PopDEX allows
+//!   10 connections per IP. Orders are sized in USD and need no price; the book serves paper
+//!   trading, the minimum after lot rounding and the estimate in a reply.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use bot_popdex::Network;
-use bot_popdex::feeds::{MarketEvent, spawn_market_feeds};
+use std::time::Duration;
+
+use bot_popdex::rest::{RestClient, Ticker};
+
+/// How often PopDEX's tickers are read.
+pub const POPDEX_TICKERS_EVERY: Duration = Duration::from_secs(2);
 
 /// A quote older than this is not used: an order is refused rather than sized on a stale price.
 pub const MAX_QUOTE_AGE_MS: i64 = 15_000;
@@ -49,22 +54,45 @@ impl PriceBook {
         Self { venue, quotes: Arc::default() }
     }
 
-    /// Follows PopDEX's public book feed of each symbol in the background, into this book.
-    pub fn follow_popdex(&self, network: Network, symbols: &[String]) {
-        let mut rx = spawn_market_feeds(network, symbols);
+    /// Reads PopDEX's tickers for every market every [`POPDEX_TICKERS_EVERY`] in the
+    /// background, into this book. A failed read keeps the last quotes, which age out.
+    pub fn poll_popdex(&self, rest: RestClient) {
         let b = self.clone();
         tokio::spawn(async move {
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    MarketEvent::Book { market, recv_ms, best_bid, best_ask, .. } if best_bid > 0.0 && best_ask >= best_bid => {
-                        b.set(&market, best_bid, best_ask, recv_ms)
+            let mut tick = tokio::time::interval(POPDEX_TICKERS_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut failing = false;
+            loop {
+                tick.tick().await;
+                match rest.tickers().await {
+                    Ok(list) => {
+                        let n = b.set_tickers(&list, bot_popdex::ws::now_ms());
+                        if failing {
+                            tracing::info!("PopDEX tickers are back ({n} markets)");
+                        }
+                        failing = false;
                     }
-                    MarketEvent::Trade { market, recv_ms, .. } | MarketEvent::Ticker { market, recv_ms, .. } => b.heard(&market, recv_ms),
-                    MarketEvent::Status { market, connected: false, detail } => tracing::warn!("price feed {market} disconnected: {detail}"),
-                    _ => {}
+                    Err(e) if !failing => {
+                        failing = true;
+                        tracing::warn!("could not read PopDEX's tickers ({e}); keeping the last quotes");
+                    }
+                    Err(_) => {}
                 }
             }
         });
+    }
+
+    /// Takes every ticker with a two-sided book. Returns how many were taken.
+    pub fn set_tickers(&self, list: &[Ticker], at_ms: i64) -> usize {
+        let mut n = 0;
+        for t in list {
+            let (bid, ask) = (t.bid1_price.parse::<f64>().unwrap_or(0.0), t.ask1_price.parse::<f64>().unwrap_or(0.0));
+            if bid > 0.0 && ask >= bid {
+                self.set(&t.symbol, bid, ask, at_ms);
+                n += 1;
+            }
+        }
+        n
     }
 
     /// into this book.
@@ -85,12 +113,6 @@ impl PriceBook {
         self.quotes.write().expect("prices lock").insert(key.to_string(), Quote { bid, ask, heard_ms: at_ms });
     }
 
-    fn heard(&self, key: &str, at_ms: i64) {
-        if let Some(q) = self.quotes.write().expect("prices lock").get_mut(key) {
-            q.heard_ms = q.heard_ms.max(at_ms);
-        }
-    }
-
     /// The feed of every market in this book is alive at `at_ms`.
     pub fn heard_all(&self, at_ms: i64) {
         for q in self.quotes.write().expect("prices lock").values_mut() {
@@ -101,7 +123,7 @@ impl PriceBook {
     pub fn quote(&self, key: &str, now_ms: i64) -> Result<Quote, String> {
         let q = self.quotes.read().expect("prices lock").get(key).copied().ok_or_else(|| format!("no {} price for this market yet", self.venue))?;
         if now_ms - q.heard_ms > MAX_QUOTE_AGE_MS {
-            return Err(format!("the {} price feed for this market is stale", self.venue));
+            return Err(format!("the {} price for this market is stale", self.venue));
         }
         Ok(q)
     }

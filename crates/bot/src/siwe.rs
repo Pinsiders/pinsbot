@@ -60,6 +60,11 @@ pub fn verify(msg: &str, signature_hex: &str, expected_domain: &str, now_ms: i64
     if m.version != "1" {
         return Err("unsupported SIWE version".into());
     }
+    // the URI must be this site too, so a message signed for another page is never accepted
+    let uri_host = m.uri.strip_prefix("https://").or_else(|| m.uri.strip_prefix("http://")).map(|r| r.split(['/', '?', '#']).next().unwrap_or(""));
+    if uri_host != Some(expected_domain) {
+        return Err(format!("the message's URI {:?} is not this site", m.uri));
+    }
     if m.issued_at_ms > now_ms + CLOCK_SKEW_MS || now_ms - m.issued_at_ms > NONCE_MAX_AGE_MS {
         return Err("the message is too old or from the future".into());
     }
@@ -108,7 +113,7 @@ pub(crate) mod tests {
 
     pub fn message(domain: &str, address: &str, nonce: &str, issued: &str) -> String {
         format!(
-            "{domain} wants you to sign in with your Ethereum account:\n{address}\n\nSign in to makrtakr.\n\nURI: http://{domain}\nVersion: 1\nChain ID: 1\nNonce: {nonce}\nIssued At: {issued}"
+            "{domain} wants you to sign in with your Ethereum account:\n{address}\n\nSign in to PINS.\n\nURI: http://{domain}\nVersion: 1\nChain ID: 1\nNonce: {nonce}\nIssued At: {issued}"
         )
     }
 
@@ -133,6 +138,12 @@ pub(crate) mod tests {
         let other = PrivateKeySigner::random();
         let forged = hex::encode(other.sign_message_sync(msg.as_bytes()).unwrap().as_bytes());
         assert!(verify(&msg, &forged, "pin.example", now).is_err(), "signed by someone else");
+        let elsewhere = msg.replace("URI: http://pin.example", "URI: https://evil.example/login");
+        let sig = hex::encode(key.sign_message_sync(elsewhere.as_bytes()).unwrap().as_bytes());
+        assert!(verify(&elsewhere, &sig, "pin.example", now).unwrap_err().contains("not this site"), "the URI must be this site too");
+        let https = msg.replace("URI: http://pin.example", "URI: https://pin.example/");
+        let sig = hex::encode(key.sign_message_sync(https.as_bytes()).unwrap().as_bytes());
+        assert!(verify(&https, &sig, "pin.example", now).is_ok());
     }
 
     #[test]

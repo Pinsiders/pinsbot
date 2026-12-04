@@ -27,6 +27,16 @@
         "NEXT_TELEMETRY_DISABLED": "1"
       },
       "port": 3100
+    },
+    {
+      "name": "mock-api",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-I",
+        ".claude/mock-api.py",
+        "8080"
+      ],
+      "port": 8080
     }
   ]
 }

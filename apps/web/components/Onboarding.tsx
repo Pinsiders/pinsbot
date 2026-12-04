@@ -2,17 +2,19 @@
 
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 
+import { ApiError, api, type Me, type SiteConfig, type Step, type VenueStatus } from '@/lib/api';
+import { confirmUntil, declined, provider, sendSetupCall, signIn } from '@/lib/wallet';
 
 import { Commands } from './Commands';
 import { Faq } from './Faq';
-import MakrTakrHero from './hero/MakrTakrHero';
+import PinsHero from './hero/PinsHero';
 import { Speed } from './Speed';
 import { Template } from './Template';
 import { Avatar, Button, Check, Code, Eyebrow, LinkButton, Pill, SectionTitle } from './ui';
 
 /** Replies people post under market-moving posts, sliding by under the hero. */
 function Marquee({ bot }: { bot: string }) {
-  const lines = ['long btc 50$ 10x', 'short eth 30$', 'long btc 100$ 5x', 'close btc', 'long spx 25$ p', 'short btc 40$ 3x', 'long eth 60$ 4x', 'close eth'];
+  const lines = ['l10b50', 'long btc 50$ 10x', 'se30', 's5na250', 'cb', 'lsui1k', 'long gold 40$ 3x', 'l20e60', 'close eth'];
   const row = (copy: boolean) =>
     lines.map((l) => (
       <span
@@ -40,7 +42,7 @@ type Notice = { text: string; kind: 'info' | 'error' | 'good' } | null;
 const X_OUTCOMES: Record<string, Notice> = {
   linked: { text: 'Your X account is connected.', kind: 'good' },
   denied: { text: 'X connection cancelled. Nothing was shared.', kind: 'info' },
-  not_allowed: { text: 'This X account is not on the list of accounts that may use makrtakr yet.', kind: 'error' },
+  not_allowed: { text: 'This X account is not on the list of accounts that may use PINS yet.', kind: 'error' },
   failed: { text: 'The X connection did not go through. Try again.', kind: 'error' },
 };
 
@@ -122,7 +124,7 @@ function Task({ done, title, children }: { done: boolean; title: string; childre
   );
 }
 
-function VenueCard({ name, tag, status, children }: { name: string; tag: ReactNode; status: VenueStatus | null | undefined; children: ReactNode }) {
+function VenueCard({ name, tag, status, children }: { name: string; tag?: ReactNode; status: VenueStatus | null | undefined; children: ReactNode }) {
   return (
     <section className={`flex flex-col rounded-2xl border p-4 ${status?.ready ? 'border-good/40 bg-good/[0.04]' : 'border-line bg-ink/60'}`}>
       <div className="mb-4 flex flex-wrap items-center gap-2">
@@ -219,14 +221,18 @@ export function Onboarding() {
   const signed = Boolean(me?.wallet);
   const linked = Boolean(me?.x);
   const ready = Boolean(me?.ready);
+  // PopDEX is the only venue: nothing here depends on the config to say so, so nothing else
+  // can show while it loads
   const pd = me?.popdex;
   const pdAgentOk = pd?.agent?.status === 'active';
   const pdFeeOk = Boolean(pd && (!pd.fee || pd.fee.authorized));
-  const bot = cfg?.bot ?? 'makrtakrbot';
+  const bot = cfg?.bot ?? 'pinsbot';
   const min = cfg?.min_trade_usd ?? 15;
   // before the config arrives, the usual 0.1%, so the hero's text (and the demo under it) never reflows
+  const feeRate = cfg ? (cfg.fee?.rate ?? null) : '0.001';
   const say = (label: string) => (p: string) => setNotice({ text: `${label}: ${p}...`, kind: 'info' });
-  const firstTrade = `@${bot} long btc ${min * 2}$ 10x`;
+  const firstTrade = `@${bot} l10b${min * 2}`;
+  const networks = cfg?.network;
   const stepsDone = [signed, linked, ready].filter(Boolean).length;
 
   const connect = () =>
@@ -245,18 +251,6 @@ export function Onboarding() {
       await api('/auth/sign-out', {});
       setMe(null);
       setNotice(null);
-    });
-
-
-      if (!eth || !me) return;
-      setMe(next);
-    });
-
-      if (!eth || !me) return;
-      setMe(next);
-    });
-
-      if (!eth || !me) return;
     });
 
   // -- PopDEX: EIP-712 UserAction transactions this page sends to PopDEX's RPC ----------------
@@ -281,16 +275,16 @@ export function Onboarding() {
       await pdSetup(step, 'PopDEX fee');
       const { me: next, ok } = await confirmUntil((m) => !m.popdex.fee || m.popdex.fee.authorized);
       setMe(next);
-      setNotice(ok ? { text: 'PopDEX is ready. Add p to a post to trade there.', kind: 'good' } : { text: 'PopDEX does not show the fee authorization yet. Try again in a minute.', kind: 'error' });
+      setNotice(ok ? { text: 'PopDEX is ready. Post a trade on X.', kind: 'good' } : { text: 'PopDEX does not show the fee authorization yet. Try again in a minute.', kind: 'error' });
     });
 
   const pdLeave = () =>
     run('pd-leave', async () => {
-      if (!window.confirm("Remove makrtakr's PopDEX trading access and fee authorization?")) return;
+      if (!window.confirm("Remove PINS's PopDEX trading access and fee authorization?")) return;
       const { calls } = await api<{ calls: Step[] }>('/leave/prepare', {});
       for (const c of calls) await pdSetup(c, c.kind === 'revoke_agent' ? 'Removing PopDEX access' : 'Removing the PopDEX fee');
       setMe((await confirmUntil((m) => m.popdex.agent?.status !== 'active')).me);
-      setNotice({ text: "makrtakr's PopDEX access is removed.", kind: 'info' });
+      setNotice({ text: "PINS's PopDEX access is removed.", kind: 'info' });
     });
 
   const stepState = (done: boolean, open: boolean): StepState => (done ? 'done' : open ? 'current' : 'locked');
@@ -320,7 +314,7 @@ export function Onboarding() {
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-3 px-5">
           <a href="#top" className="flex items-center gap-2.5">
             <Avatar size={32} />
-            <span className="text-[17px] font-extrabold tracking-tight text-white">makrtakr</span>
+            <span className="text-[17px] font-extrabold tracking-tight text-white">PINS</span>
           </a>
           <nav className="hidden items-center gap-6 text-[14px] font-semibold text-muted md:flex" aria-label="Sections">
             <a href="#template" className="hover:text-fg">
@@ -331,6 +325,9 @@ export function Onboarding() {
             </a>
             <a href="#setup" className="hover:text-fg">
               Set up
+            </a>
+            <a href="#commands" className="hover:text-fg">
+              Commands
             </a>
             <a href="#faq" className="hover:text-fg">
               FAQ
@@ -371,9 +368,9 @@ export function Onboarding() {
           <p className="rh-rise mx-auto mt-6 max-w-2xl text-[17px] leading-relaxed text-muted sm:text-[19px]" style={{ '--d': 2 } as CSSProperties}>
             When a big account posts and the market moves, reply right under it with{' '}
             <span className="whitespace-nowrap font-mono text-[0.9em] text-bone">
-              <span className="text-[#1d9bf0]">@{bot}</span> long btc 50$ 10x
+              <span className="text-[#1d9bf0]">@{bot}</span> l10b50
             </span>
-            . makrtakr places it on your own {home} account. No app, no site, no seconds lost.
+            . PINS places it on your own PopDEX account. No app, no site, no seconds lost.
           </p>
           <div className="rh-rise mt-9 flex flex-wrap justify-center gap-3" style={{ '--d': 3 } as CSSProperties}>
             {heroCta}
@@ -393,7 +390,7 @@ export function Onboarding() {
             </li>
           </ul>
           <div className="rh-fade mx-auto mt-12 max-w-[960px] text-left" style={{ '--d': 5, '--rh-ground': 'transparent' } as CSSProperties}>
-            <MakrTakrHero bot={bot} />
+            <PinsHero bot={bot} />
           </div>
         </section>
 
@@ -402,10 +399,11 @@ export function Onboarding() {
         </div>
 
         <div className="pb-24">
+          <Template bot={bot} min={min} />
         </div>
 
         <div className="pb-24">
-          <Speed bot={bot} home={home} />
+          <Speed bot={bot} />
         </div>
 
         {/* -- how it works -------------------------------------------------------------- */}
@@ -413,9 +411,9 @@ export function Onboarding() {
           <SectionTitle eyebrow="How it works" title="Set up once. Trade from your timeline." />
           <ol className="grid gap-4 sm:grid-cols-3">
             {[
-              { t: 'Connect', d: 'Sign in with your wallet and connect X on its own page. makrtakr only learns which account is yours.' },
-              { t: 'Approve', d: `Two signatures per exchange: a trading key for your account only, and the ${feeRate ? percent(feeRate) : ''} fee. Nothing can be withdrawn.` },
-              { t: 'Post', d: `Write @${bot} long btc ${min * 2}$ 10x. makrtakr places it on your account and replies with the fill.` },
+              { t: 'Connect', d: 'Sign in with your wallet and connect X on its own page. PINS only learns which account is yours.' },
+              { t: 'Approve', d: `Two signatures on PopDEX: a trading key for your account only${feeRate ? `, and the ${percent(feeRate)} fee` : ''}. Nothing can be withdrawn.` },
+              { t: 'Post', d: `Write @${bot} l10b${min * 2}. PINS places it on your account and replies with the fill.` },
             ].map((s, i) => (
               <li key={s.t} className="rounded-2xl border border-line bg-surface p-5">
                 <span className="mb-4 grid size-9 place-items-center rounded-full bg-brand/15 font-extrabold text-brand-bright">{i + 1}</span>
@@ -477,7 +475,7 @@ export function Onboarding() {
                 )
               }
             >
-              <p className="text-muted">X shows its own page to confirm the account. makrtakr reads only its name; it cannot post, follow or read your messages, and keeps no access afterwards.</p>
+              <p className="text-muted">X shows its own page to confirm the account. PINS reads only its name; it cannot post, follow or read your messages, and keeps no access afterwards.</p>
               <Button
                 variant="light"
                 loading={active === 'xconnect'}
@@ -495,8 +493,10 @@ export function Onboarding() {
 
             <SetupStep
               n={3}
-              title="Give makrtakr trading access"
+              title="Give PINS trading access"
               state={stepState(ready, linked)}
+              summary={ready ? `PopDEX ready${renewSoon(pd) ? ', renewal due' : ''}` : undefined}
+              expanded={manage || renewSoon(pd)}
               action={
                 ready && (
                   <Button variant="outline" size="sm" onClick={() => setManage((m) => !m)}>
@@ -506,77 +506,46 @@ export function Onboarding() {
               }
             >
               <p className="text-muted">
-                Set up the exchange you trade on: two wallet signatures each. The access places and cancels orders and sets leverage on your account only. It cannot
-                withdraw or move funds, and it expires in {cfg?.agent_days ?? 30} days.
+                Two wallet signatures. The access places and cancels orders and sets leverage on your PopDEX account only. It cannot withdraw or move funds, and it
+                expires in {cfg?.agent_days ?? 30} days.
               </p>
-              <div className="grid gap-3 md:grid-cols-2">
-                      </Button>
-                    </Task>
-                          <>
-                            <p className="text-[13px] text-muted">
-                            </p>
-                              Approve in wallet
-                            </Button>
-                          </>
-                        ) : (
-                          <p className="text-[13px] text-muted">After the access.</p>
-                        )}
-                      </Task>
-                    )}
-                    <div className="mt-auto space-y-2">
-                        </button>
-                      )}
-                    </div>
-                  </VenueCard>
-                )}
-                <VenueCard
-                  name="PopDEX"
-                  tag={
-                      <Pill>
-                        add <span className="font-mono">p</span>
-                      </Pill>
+              <VenueCard name="PopDEX" status={pd}>
+                <Task done={pdAgentOk && !renewSoon(pd)} title={renewSoon(pd) ? 'Renew trading access' : 'Approve trading access'}>
+                  <p className="text-[13px] text-muted">A PopDEX agent for your account only. Your PopDEX account needs a deposit first.</p>
+                  <Button size="sm" onClick={pdApprove} loading={active === 'pd-agent'} disabled={busy || !eth}>
+                    {renewSoon(pd) ? 'Renew in wallet' : 'Approve in wallet'}
+                  </Button>
+                </Task>
+                {cfg?.fee && (
+                  <Task done={pdAgentOk && pdFeeOk} title="Authorize the PINS fee">
+                    {pdAgentOk ? (
+                      <>
+                        <p className="text-[13px] text-muted">
+                          {percent(cfg.fee.rate)} of each trade&apos;s size, futures only (spot is 0): ${(Number.parseFloat(cfg.fee.rate) * min).toFixed(3)} on a ${min} trade.
+                        </p>
+                        <Button size="sm" onClick={pdAuthorize} loading={active === 'pd-fee'} disabled={busy || !eth}>
+                          Authorize in wallet
+                        </Button>
+                      </>
                     ) : (
-                      <Pill tone="brand">Default</Pill>
-                    )
-                  }
-                  status={pd}
-                >
-                  <Task done={pdAgentOk && !renewSoon(pd)} title={renewSoon(pd) ? 'Renew trading access' : 'Approve trading access'}>
-                    <p className="text-[13px] text-muted">A PopDEX agent for your account only. Your PopDEX account needs a deposit first.</p>
-                    <Button size="sm" onClick={pdApprove} loading={active === 'pd-agent'} disabled={busy || !eth}>
-                      {renewSoon(pd) ? 'Renew in wallet' : 'Approve in wallet'}
-                    </Button>
-                  </Task>
-                  {cfg?.fee && (
-                    <Task done={pdAgentOk && pdFeeOk} title="Authorize the makrtakr fee">
-                      {pdAgentOk ? (
-                        <>
-                          <p className="text-[13px] text-muted">
-                            {percent(cfg.fee.rate)} of each trade&apos;s size, futures only (spot is 0): ${(Number.parseFloat(cfg.fee.rate) * min).toFixed(3)} on a ${min} trade.
-                          </p>
-                          <Button size="sm" onClick={pdAuthorize} loading={active === 'pd-fee'} disabled={busy || !eth}>
-                            Authorize in wallet
-                          </Button>
-                        </>
-                      ) : (
-                        <p className="text-[13px] text-muted">After the access.</p>
-                      )}
-                    </Task>
-                  )}
-                  <div className="mt-auto space-y-2">
-                    {agentLine(pd)}
-                    {(pd?.agent || pd?.fee?.authorized) && (
-                      <button type="button" onClick={pdLeave} disabled={busy || !eth} className="text-[13px] font-semibold text-bad hover:underline disabled:opacity-50">
-                        Remove PopDEX access
-                      </button>
+                      <p className="text-[13px] text-muted">After the access.</p>
                     )}
-                  </div>
-                </VenueCard>
-              </div>
+                  </Task>
+                )}
+                <div className="mt-auto space-y-2">
+                  {agentLine(pd)}
+                  {(pd?.agent || pd?.fee?.authorized) && (
+                    <button type="button" onClick={pdLeave} disabled={busy || !eth} className="text-[13px] font-semibold text-bad hover:underline disabled:opacity-50">
+                      Remove PopDEX access
+                    </button>
+                  )}
+                </div>
+              </VenueCard>
             </SetupStep>
 
             <SetupStep n={0} title="Post your first trade" state={ready ? 'current' : 'locked'}>
               <p className="text-muted">
+                Mention the bot from <span className="font-semibold text-fg">@{me?.x?.handle ?? 'your account'}</span>, under any post or on its own.
               </p>
               <div className="flex flex-wrap items-center gap-3">
                 <a
@@ -594,9 +563,11 @@ export function Onboarding() {
         </section>
 
         <div className="pb-20">
+          <Commands bot={bot} min={min} codes={cfg?.codes ?? null} />
         </div>
 
         <div className="pb-24">
+          <Faq fee={feeRate ? percent(feeRate) : null} min={min} />
         </div>
       </main>
 
@@ -605,8 +576,8 @@ export function Onboarding() {
           <div className="flex items-center gap-3">
             <Avatar size={36} />
             <div>
-              <p className="text-[12px] font-semibold uppercase tracking-brand text-fg">makrtakr</p>
-              <p className="text-[13px] text-muted">Traders bot. Official X API only; access keys stored encrypted, for your own accounts only.</p>
+              <p className="text-[12px] font-semibold uppercase tracking-brand text-fg">PINS</p>
+              <p className="text-[13px] text-muted">Trade the tweet on PopDEX. Official X API only; access keys stored encrypted, for your own account only.</p>
             </div>
           </div>
           <nav className="flex gap-5 text-[14px] font-semibold text-muted" aria-label="Footer">

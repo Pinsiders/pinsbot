@@ -39,7 +39,7 @@ fn signer_signs_only_trading_calls_for_its_own_user() {
     let err = s.sign(&calls::cancel_all(STRANGER, 0), 4, GAS).unwrap_err();
     assert!(matches!(err, Error::SignerRefused(m) if m.contains("different account")));
     // wallet-only setup calls are never agent-signed
-    let approve = calls::approve_agent(s.agent(), USER, "MAKRTAKR", 0, 1).unwrap();
+    let approve = calls::approve_agent(s.agent(), USER, "PINS", 0, 1).unwrap();
     assert!(matches!(s.sign(&approve, 5, GAS), Err(Error::SignerRefused(_))));
     // any other contract (Vault, Token transfers, the bridge) is refused
     for to in [precompile::VAULT, precompile::TOKEN, precompile::TOKEN_BRIDGE, precompile::BUILDER] {

@@ -1,4 +1,4 @@
-// The makrtakr site. It talks to the Rust server only through /api, proxied below, so the
+// The PINS site. It talks to the Rust server only through /api, proxied below, so the
 // session cookie, the same-origin check and the wallet sign-in all live on this site's own
 // address (BOT_PUBLIC_URL on the server). The wallet's setup actions go straight from the
 
@@ -19,6 +19,7 @@ const csp = [
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data:",
   "font-src 'self'",
+  `connect-src 'self' ${popdexRpc.join(' ')}${dev ? ' ws: wss:' : ''}`,
   "object-src 'none'",
   "base-uri 'none'",
   "form-action 'none'",

@@ -1,4 +1,4 @@
-// The makrtakr API, through this site's /api proxy. Every write carries the x-bot
+// The PINS API, through this site's /api proxy. Every write carries the x-bot
 // header the server requires (a cross-site page cannot send it without CORS).
 
 export interface Call {
@@ -35,12 +35,21 @@ export interface SiteConfig {
   chain_id: number;
   rpc: string;
   fee: Fee | null;
-  /** where a post that names no exchange trades */
+  /** always PopDEX on PINS */
+  /** the market codes the parser reads (the server's own table) */
+  codes: Codes;
   min_trade_usd: number;
-  max_trade_usd: number;
-  max_leverage: number;
   agent_days: number;
   exec: 'paper' | 'live';
+}
+
+export interface Codes {
+  /** [code, market] */
+  ctc: [string, string][];
+  /** [code, market, group] */
+  ttc: [string, string, string][];
+  /** [letter, what it is kept for] */
+  reserved: [string, string][];
 }
 
 export interface XAccount {

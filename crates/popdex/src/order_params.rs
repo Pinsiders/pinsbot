@@ -33,6 +33,11 @@ pub mod stp {
     pub const CANCEL_BOTH: u8 = 3;
     pub const DECREMENT: u8 = 4;
 }
+/// What `qty` counts (byte 4): base units, or the quote token (USDT) for an order sized in USD.
+pub mod market_unit {
+    pub const BASE: u8 = 0;
+    pub const QUOTE: u8 = 1;
+}
 pub mod trigger_price {
     pub const LAST: u8 = 0;
     pub const MARK: u8 = 1;

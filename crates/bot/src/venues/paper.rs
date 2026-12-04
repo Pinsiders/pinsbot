@@ -96,7 +96,7 @@ impl Venue for Paper {
             }
         }
         b.available += released + pnl - new_margin;
-        Ok(Fill { qty: s * qty, px, tx: None, confirmed: true })
+        Ok(Fill { qty: s * qty, px, tx: None, confirmed: true, leverage: None })
     }
 
     async fn close(&self, m: &Market) -> Result<Fill, String> {
@@ -110,7 +110,7 @@ impl Venue for Paper {
         let px = self.touch(&spec, side)?;
         b.available += pos.margin + pos.qty * (px - pos.entry);
         b.positions.remove(m);
-        Ok(Fill { qty: -pos.qty, px, tx: None, confirmed: true })
+        Ok(Fill { qty: -pos.qty, px, tx: None, confirmed: true, leverage: None })
     }
 }
 

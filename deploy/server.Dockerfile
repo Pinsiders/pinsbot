@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# The makrtakr server: the bot (mentions -> trades -> replies) and the site's API.
+# The PINS server: the bot (mentions -> trades -> replies) and the site's API.
 
 FROM rust:1-bookworm AS build
 WORKDIR /src

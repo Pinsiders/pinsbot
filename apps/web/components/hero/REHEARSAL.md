@@ -1,4 +1,4 @@
-# Rehearsal: MakrTakr hero ("Trade the tweet")
+# Rehearsal: PINS hero ("Trade the tweet")
 
 Built with the Stageshow skill. The source of truth is `.claude/skills/stageshow/examples/redart-hero`
 (filmed there with `?capture=redart-hero`); this folder is its copy for the site, importing the
@@ -8,15 +8,16 @@ Started from: `examples/pinmaker-x` (this project's earlier X hero, itself from 
 a post page whole across with a gutter, fading at its foot, the `fade-crop` recipe, and a card in
 front over the page's side column). Replies arrive with `Collapse reveal="drop"` as in `ai-chat`.
 
-Changed: the product is makrtakr. X's black ("Lights out") with its line and gray tokens, brand red
-only for the live clock and makrtakr's avatar (the logo), X blue for mentions, green for fills.
+Changed: the product is PINS (formerly makrtakr; the film was made under that name). X's black ("Lights out") with its line and gray tokens, brand red
+only for the live clock and the bot's avatar (the logo), X blue for mentions, green for fills.
 Story: a big account (generic, not a real person or company) posts market-moving news; a clock on
-the post counts the seconds since; you reply right under it with `@makrtakrbot long btc 50$ 10x`;
+the post counts the seconds since; you reply right under it with `@pinsbot l10b50`;
+PINS answers with the fill, stamped "Filled at 0:03"; your PopDEX position comes forward
 over the side column. The second reply of an earlier draft was cut: it pushed the payoff into the
 fade (the calmer frame wins).
 
 Beats: open on the big post (0 s); clock 0:01, your reply drops (1.3 s); clock 0:02 (2 s); clock
-0:03 and makrtakr's reply drops, the clock's dot turns green (3 s); the position card comes forward
+0:03 and the bot's reply drops, the clock's dot turns green (3 s); the position card comes forward
 (3.6 s); hold. Plays once in view, about 6.4 s; the poster is the final frame.
 
 Captured:
@@ -45,9 +46,13 @@ Still reported on the site, judged false positives:
   normal load has none.
 - `401` on `/api/me`: the page asks whether a wallet is signed in; signed out is the answer.
 
-Assumptions: the reply text is makrtakr's real fill reply; the price and size are illustrative and
-consistent ($50 at ~61,240 floors to 0.00081 BTC). "2.4M views" only tells the viewer the account
+Assumptions: the reply text is the bot's real fill reply; the price and size are illustrative and
+consistent ($50 at ~61,240 floors to 0.0008 BTC on PopDEX's 0.0001 lot). "2.4M views" only tells the viewer the account
 is big.
 
 Not checked: Safari and Firefox (Chrome only), Windows forced colors, a fresh-eye review by a
 second reviewer.
+
+Update 2026-12-02: the words changed for PINS (handle, turbo token, PopDEX in the reply and the
+card). The film was not re-run after this change; the strings are about the same width, but
+`--gate` should be run again before the next release.

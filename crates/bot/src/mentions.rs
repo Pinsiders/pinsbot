@@ -3,7 +3,7 @@
 //! mention carries: its post id and its `created_at`.
 
 /// A post that mentions the bot (or replies to it).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MentionRef {
     pub id: String,
     pub author_id: String,
@@ -14,6 +14,14 @@ pub struct MentionRef {
     pub created_secs: Option<i64>,
     /// A repost of someone else's post: never a command from this author.
     pub repost: bool,
+    /// A quote post: never a command (the Filtered Stream rule leaves them out too).
+    pub quote: bool,
+    /// An edited version of an earlier post (X gives it a new id): never traded, or an edit
+    /// would trade a second time.
+    pub edited: bool,
+    /// Everyone else X would put in the reply's "Replying to" list (people the post mentions
+    /// or replies to). The reply excludes them, so it reaches only the author.
+    pub others: Vec<String>,
     /// The text is known to be the whole post: X sent a long post's note text, or the
     /// request asked for it (`tweet.fields=note_tweet`). When false and the text is not a
     /// complete command, the pipeline reads the post once by id before giving up on it.

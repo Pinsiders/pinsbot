@@ -139,6 +139,25 @@ pub struct AuthorizedBuilder {
     pub futures_max_fee_rate: String,
 }
 
+/// One market's ticker (`GET /api/v1/market/tickers`): the touch and the mark.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ticker {
+    pub symbol: String,
+    #[serde(default)]
+    pub bid1_price: String,
+    #[serde(default)]
+    pub ask1_price: String,
+    #[serde(default)]
+    pub mark_price: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+fn cursor_of(body: &Value, key: &str) -> Option<String> {
+    body.get(key).and_then(|c| c.as_str().map(str::to_string).or_else(|| c.as_u64().map(|v| v.to_string())))
+}
+
 impl RestClient {
     pub fn new(network: Network, budget: SharedBudget) -> Result<Self> {
         Self::with_base(network.rest_url(), budget)
@@ -197,9 +216,48 @@ impl RestClient {
         self.data("/api/v1/config/symbols", &[("category", "Futures".into())], false).await
     }
 
-    /// Every futures market's leverage tiers.
+    /// Every page of a list endpoint, `limit` rows at a time (PopDEX pages with `cursor`).
+    pub async fn pages<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)], limit: usize, optional: bool) -> Result<Vec<T>> {
+        let mut out: Vec<T> = Vec::new();
+        let mut cursor = "0".to_string();
+        for _ in 0..50 {
+            let mut q = query.to_vec();
+            q.push(("cursor", cursor.clone()));
+            q.push(("limit", limit.to_string()));
+            let body = self.get(path, &q, optional).await?;
+            let page: Vec<T> = serde_json::from_value(body.get("data").cloned().unwrap_or(Value::Null))?;
+            let n = page.len();
+            out.extend(page);
+            let next = cursor_of(&body, "cursor").unwrap_or_default();
+            let total = cursor_of(&body, "total").and_then(|t| t.parse::<usize>().ok());
+            if n == 0 || next.is_empty() || next == cursor || total.is_some_and(|t| out.len() >= t) || (total.is_none() && n < limit) {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(out)
+    }
+
+    /// Every futures market's leverage tiers, all pages (PopDEX sends 20 at a time).
     pub async fn futures_tiers(&self) -> Result<Vec<FuturesTier>> {
-        self.data("/api/v1/config/futures-tier", &[], false).await
+        self.pages("/api/v1/config/futures-tier", &[], 100, false).await
+    }
+
+    /// Every futures market's ticker, all pages (one request for up to 100 markets, weight 2).
+    pub async fn tickers(&self) -> Result<Vec<Ticker>> {
+        self.pages("/api/v1/market/tickers", &[("category", "Futures".into())], 100, true).await
+    }
+
+    /// The leverage `wallet` has set on `symbol` (weight 1); None when it never set one.
+    pub async fn futures_leverage(&self, wallet: Address, symbol: &str) -> Result<Option<u32>> {
+        let rows: Vec<Value> = self.data(&format!("/api/v1/account/{wallet}/settings/futures-leverage"), &[("symbol", symbol.into())], false).await?;
+        Ok(rows.iter().find(|r| r["symbol"].as_str() == Some(symbol)).and_then(|r| r["leverage"].as_str()).and_then(|l| l.parse().ok()))
+    }
+
+    /// One order of `wallet` by id, from the last 30 seconds (weight 5): status, filled size,
+    /// average fill price, fees.
+    pub async fn order(&self, wallet: Address, order_id: u128) -> Result<Value> {
+        self.data(&format!("/api/v1/account/{wallet}/order"), &[("orderId", order_id.to_string())], false).await
     }
 
     pub async fn fee_rates(&self, symbol: &str) -> Result<Value> {
@@ -212,22 +270,7 @@ impl RestClient {
 
     /// Every Builder `wallet` authorized, all pages.
     pub async fn authorized_builders(&self, wallet: Address) -> Result<Vec<AuthorizedBuilder>> {
-        let mut out: Vec<AuthorizedBuilder> = Vec::new();
-        let mut cursor = "0".to_string();
-        for _ in 0..50 {
-            let body =
-                self.get(&format!("/api/v1/account/{wallet}/authorized-builders"), &[("cursor", cursor.clone()), ("limit", "100".into())], false).await?;
-            let page: Vec<AuthorizedBuilder> = serde_json::from_value(body.get("data").cloned().unwrap_or(Value::Null))?;
-            let n = page.len();
-            out.extend(page);
-            let next = body.get("cursor").and_then(|c| c.as_str().map(str::to_string).or_else(|| c.as_u64().map(|v| v.to_string()))).unwrap_or_default();
-            let total = body.get("total").and_then(|t| t.as_str().and_then(|s| s.parse::<usize>().ok()).or_else(|| t.as_u64().map(|v| v as usize)));
-            if n < 100 || next.is_empty() || next == cursor || total.is_some_and(|t| out.len() >= t) {
-                break;
-            }
-            cursor = next;
-        }
-        Ok(out)
+        self.pages(&format!("/api/v1/account/{wallet}/authorized-builders"), &[], 100, false).await
     }
 
     pub async fn usdt_balance(&self, wallet: Address) -> Result<Value> {

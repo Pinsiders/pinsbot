@@ -10,7 +10,7 @@
 //!   scopes, the token revoked right after reading the account's id and handle. No post and
 //!   no bot are involved.
 //! - **The agent:** a fresh key per approval, sealed at once (`crypto.rs`). It is approved as
-//!   `MAKRTAKR` on the user's own account only (`isGlobal = false`), using one of the
+//!   `PINS` on the user's own account only (`isGlobal = false`), using one of the
 //!   account's 10 agent slots, and rotated with `replaceAgent`, never re-approved. PopDEX
 //!   agents can trade and cancel but cannot withdraw or transfer.
 //! - **The fee:** `authorizeBuilder(ours, spot 0, futures = our rate)`, exactly our rate and
@@ -34,8 +34,8 @@ use crate::crypto::{MasterKey, agent_aad, random_bytes};
 use crate::siwe;
 use crate::users::{Agent, AgentStatus, Terms, User, Users, XLink};
 
-/// The one agent name makrtakr uses on every account.
-pub const AGENT_NAME: &str = "MAKRTAKR";
+/// The one agent name PINS uses on every account.
+pub const AGENT_NAME: &str = "PINS";
 pub const ROLE: &str = "trading";
 /// PopDEX accepts an initial nonce up to an hour old; a pending agent is replaced before that.
 const PENDING_AGENT_TTL_MS: i64 = 50 * 60_000;
@@ -61,7 +61,7 @@ impl Linkers {
     }
 }
 
-/// makrtakr's Builder fee.
+/// PINS's Builder fee.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fee {
     pub builder: Address,
@@ -167,6 +167,12 @@ impl Onboarding {
     }
 
     /// What each venue asks of a user on this server.
+    /// Whether this X account may use PINS (`BOT_ALLOWED_AUTHORS`): checked when it links and
+    /// again on every trade, so taking someone off the list stops them at once.
+    pub fn allowed(&self, x_user_id: &str) -> bool {
+        self.linkers.allows(x_user_id)
+    }
+
     pub fn terms(&self) -> Terms {
         Terms {
             popdex_fee: self.fee.as_ref().map(Fee::rate_f64),
@@ -238,7 +244,7 @@ impl Onboarding {
     pub fn link_x(&self, wallet: &str, x_user_id: &str, handle: &str, now_ms: i64) -> Res<Value> {
         if !self.linkers.allows(x_user_id) {
             self.users.audit(now_ms, wallet, "x.refused", json!({"x_user_id": x_user_id, "handle": handle}));
-            return Err(Fail { status: 403, msg: "this X account is not on the list of accounts that may use makrtakr yet".into() });
+            return Err(Fail { status: 403, msg: "this X account is not on the list of accounts that may use PINS yet".into() });
         }
         let link = XLink { user_id: x_user_id.to_string(), handle: handle.to_string(), at_ms: now_ms };
         self.users
@@ -328,7 +334,7 @@ impl Onboarding {
         let (agent, sealed) = fresh_sealed_key(&self.master, wallet, ROLE)?;
         let new = addr(&agent)?;
         let call = match &ours_on_popdex {
-            // PopDEX names are unique per account: an old MAKRTAKR agent is rotated, never approved twice
+            // PopDEX names are unique per account: an old PINS agent is rotated, never approved twice
             Some(old) => calls::replace_agent(addr(old)?, new, expires as u64, now_ms as u64),
             None => calls::approve_agent(new, owner, AGENT_NAME, expires as u64, now_ms as u64).map_err(|e| Fail::internal(e.to_string()))?,
         };
@@ -429,7 +435,7 @@ impl Onboarding {
         Ok(self.status(wallet, now_ms))
     }
 
-    /// The calls that end makrtakr's access for this wallet: revoke the agent and the fee.
+    /// The calls that end PINS's access for this wallet: revoke the agent and the fee.
     /// A pending agent PopDEX never saw is dropped here at once.
     pub async fn prepare_leave(&self, wallet: &str, now_ms: i64) -> Res<Value> {
         let listed = self.rest.agents(addr(wallet)?).await.map_err(|e| Fail::upstream(format!("PopDEX: {e}")))?;

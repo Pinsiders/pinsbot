@@ -151,7 +151,7 @@ impl FromRequestParts<Arc<Site>> for SameSite {
         if let Some(o) = parts.headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
             && o != site.origin
         {
-            return Err(Fail { status: 403, msg: "this request did not come from the makrtakr site".into() });
+            return Err(Fail { status: 403, msg: "this request did not come from the PINS site".into() });
         }
         Ok(SameSite)
     }
@@ -261,6 +261,7 @@ async fn x_callback(State(site): S, ci: ConnectInfo<SocketAddr>, h: HeaderMap, Q
 }
 
 async fn link_remove(State(site): S, _: SameSite, Wallet(w): Wallet) -> Result<Json<Value>, Fail> {
+    site.limit(&w, "link_remove", 20, 3_600_000)?;
     Ok(Json(site.ob.unlink(&w, now_ms())?))
 }
 
@@ -311,10 +312,12 @@ struct Tx {
 }
 
 async fn typed_data(State(site): S, _: SameSite, Wallet(w): Wallet, Json(b): Json<Tx>) -> Result<Json<Value>, Fail> {
+    site.limit(&w, "sign", 120, 3_600_000)?;
     Ok(Json(site.ob.typed_data(&w, b.to, &b.data, b.nonce, b.signature_chain_id, now_ms())?))
 }
 
 async fn encode(State(site): S, _: SameSite, Wallet(w): Wallet, Json(b): Json<Tx>) -> Result<Json<Value>, Fail> {
+    site.limit(&w, "sign", 120, 3_600_000)?;
     let sig = b.signature.as_deref().ok_or_else(|| Fail::bad("the signature is missing"))?;
     Ok(Json(site.ob.encode(&w, b.to, &b.data, b.nonce, b.signature_chain_id, sig, now_ms())?))
 }

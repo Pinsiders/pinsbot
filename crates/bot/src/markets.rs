@@ -1,9 +1,9 @@
 //! Markets: a canonical ticker per market, and PopDEX's catalog of every market it lists,
 //!
-//! - A [`Market`] is a canonical uppercase ticker ("BTC", "US500", "TSLA"). Both exchanges'
-//!   catalogs are keyed by it, so a market named in a post is looked up the same way on each.
-//! - The words a post may use for a market are a fixed table for now ([`Market::from_word`]).
-//!   Every market an exchange lists is already in its catalog, with the specs an order needs.
+//! - A [`Market`] is a canonical uppercase ticker, PopDEX's base token ("BTC", "TECH100",
+//!   "KPEPE"). The catalog is keyed by it.
+//! - The words a post may use for a market are the codes in `codes.rs` plus every ticker the
+//!   catalog lists ([`Catalog`]), so a new PopDEX market works by its symbol at once.
 //! - PopDEX's catalog comes from `GET /api/v1/config/symbols` (tick, lot, minimums) and
 //!   `GET /api/v1/config/futures-tier` (the first tier's leverage is the maximum). It is
 //!   loaded at start and refreshed every hour; a failed refresh keeps the last good list.
@@ -21,41 +21,21 @@ use crate::venues::{self, Specs};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Market(Arc<str>);
 
-/// Exchange names that differ from makrtakr's canonical ticker for the same market.
-const RENAMES: [(&str, &str); 1] = [("TECH100", "US100")];
+/// What the parser asks the catalog: whether PopDEX lists a ticker (uppercase).
+pub trait Catalog {
+    fn lists(&self, ticker: &str) -> bool;
+}
 
 impl Market {
     pub fn new(ticker: &str) -> Self {
-        let up = ticker.trim().to_uppercase();
-        let canon = RENAMES.iter().find(|(from, _)| *from == up).map_or(up.as_str(), |(_, to)| to);
-        Self(Arc::from(canon))
+        Self(Arc::from(ticker.trim().to_uppercase().as_str()))
     }
 
     pub fn name(&self) -> &str {
         &self.0
     }
 
-    /// The tickers the words below can name.
     pub const KNOWN: [&str; 4] = ["BTC", "ETH", "US500", "US100"];
-
-    /// Every word `from_word` reads, for the Filtered Stream rule.
-    pub const WORDS: [&str; 18] = [
-        "btc", "bitcoin", "xbt", "eth", "ether", "ethereum", "us500", "spx", "sp500", "s&p", "s&p500", "us100", "ndx", "nasdaq", "nas100", "tech100",
-        // cashtags are their own token on X, so they are matched as cashtags too
-        "$btc", "$eth",
-    ];
-
-    /// The words a post may use for it (lowercase, without a leading `$`).
-    pub fn from_word(w: &str) -> Option<Market> {
-        let ticker = match w {
-            "btc" | "bitcoin" | "xbt" => "BTC",
-            "eth" | "ether" | "ethereum" => "ETH",
-            "us500" | "spx" | "sp500" | "s&p" | "s&p500" => "US500",
-            "us100" | "ndx" | "nasdaq" | "nas100" | "tech100" => "US100",
-            _ => return None,
-        };
-        Some(Self::new(ticker))
-    }
 }
 
 impl fmt::Display for Market {
@@ -77,6 +57,8 @@ pub struct MarketInfo {
     /// PopDEX's own minimum position value.
     pub min_notional: f64,
     pub max_leverage: u32,
+    /// The leverage an account has on this market until it sets one.
+    pub default_leverage: u32,
 }
 
 impl MarketInfo {
@@ -135,6 +117,7 @@ impl Markets {
                 min_qty: num(&s.min_qty, "minimum quantity", &s.symbol)?,
                 min_notional: num(&s.min_notional, "minimum notional", &s.symbol)?,
                 max_leverage: max_lev.get(s.symbol.as_str()).copied().unwrap_or(default_lev).max(1),
+                default_leverage: default_lev.max(1),
             });
         }
         if out.is_empty() {
@@ -174,6 +157,12 @@ impl Markets {
     }
 }
 
+impl Catalog for Markets {
+    fn lists(&self, ticker: &str) -> bool {
+        self.by_market.read().expect("markets lock").contains_key(&Market::new(ticker))
+    }
+}
+
 impl Specs for Markets {
     fn spec(&self, m: &Market) -> Result<venues::Spec, String> {
         let i = self.get(m)?;
@@ -191,7 +180,16 @@ impl Specs for Markets {
 pub(crate) mod tests {
     use super::*;
 
-    /// PopDEX's answers, trimmed to the fields makrtakr reads (testnet, 2026-11-28).
+    /// A catalog that lists exactly these tickers.
+    pub(crate) struct Listed(pub &'static [&'static str]);
+
+    impl Catalog for Listed {
+        fn lists(&self, ticker: &str) -> bool {
+            self.0.iter().any(|t| t.eq_ignore_ascii_case(ticker))
+        }
+    }
+
+    /// PopDEX's answers, trimmed to the fields PINS reads (testnet, 2026-11-28).
     pub(crate) const SYMBOLS: &str = r#"[
         {"symbolId": "20000", "symbol": "BTCUSDT", "baseToken": "BTC", "status": "Trading", "tickSize": "1", "lotSize": "0.0001", "minQty": "0.0001", "minNotional": "10", "defaultLeverage": "20", "fundingInterval": "1", "assetClass": "Crypto"},
         {"symbolId": "20001", "symbol": "ETHUSDT", "baseToken": "ETH", "status": "Trading", "tickSize": "0.1", "lotSize": "0.001", "minQty": "0.001", "minNotional": "10", "defaultLeverage": "20", "fundingInterval": "1", "assetClass": "Crypto"},
@@ -224,23 +222,16 @@ pub(crate) mod tests {
         let btc = m.get(&Market::new("btc")).unwrap();
         assert_eq!((btc.symbol.as_str(), btc.symbol_id, btc.max_leverage), ("BTCUSDT", 20000, 100), "the first tier's leverage is the maximum");
         assert_eq!(btc.market_ref(), MarketRef { symbol_id: 20000, price_decimals: 0, qty_decimals: 4 });
-        let us100 = m.get(&Market::new("US100")).unwrap();
-        assert_eq!((us100.symbol.as_str(), us100.max_leverage), ("TECH100USDT", 20), "PopDEX's TECH100 is makrtakr's US100");
+        let tech = m.get(&Market::new("TECH100")).unwrap();
+        assert_eq!((tech.symbol.as_str(), tech.max_leverage), ("TECH100USDT", 20));
+        assert!(m.lists("tech100") && m.lists("KPEPE") && !m.lists("SOL"), "the parser's catalog");
         let pepe = m.get(&Market::new("KPEPE")).unwrap();
         assert_eq!((pepe.min_qty, pepe.max_leverage), (1000.0, 20), "no tiers listed: PopDEX's default leverage");
         assert_eq!(m.get(&Market::new("TSLA")).unwrap().lot, 0.01);
         assert_eq!(m.get(&Market::new("SOL")).unwrap_err(), "SOL is not traded on PopDEX");
         let s = m.spec(&Market::new("ETH")).unwrap();
         assert_eq!((s.quote_key.as_str(), s.min_notional), ("ETHUSDT", 15.0), "PopDEX's $10 minimum raised to BOT_MIN_TRADE_USD");
-        assert_eq!(m.symbols_for(&Market::KNOWN), ["BTCUSDT", "ETHUSDT", "US500USDT", "TECH100USDT"]);
+        assert_eq!(m.symbols_for(&["BTC", "ETH", "US500", "TECH100"]), ["BTCUSDT", "ETHUSDT", "US500USDT", "TECH100USDT"]);
         assert!(Markets::new(15.0).get(&Market::new("BTC")).unwrap_err().contains("not loaded yet"));
-    }
-
-    #[test]
-    fn words_name_canonical_tickers() {
-        assert_eq!(Market::from_word("nasdaq"), Some(Market::new("US100")));
-        assert_eq!(Market::from_word("spx").unwrap().name(), "US500");
-        assert_eq!(Market::new(" kPepe ").name(), "KPEPE");
-        assert_eq!(Market::from_word("sol"), None, "the words a post may use are still the fixed table");
     }
 }

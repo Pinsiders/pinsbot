@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# The makrtakr site (apps/web, Next.js), as a standalone Node server.
+# The PINS site (apps/web, Next.js), as a standalone Node server.
 
 FROM node:22-bookworm-slim AS build
 ENV NEXT_TELEMETRY_DISABLED=1
@@ -14,7 +14,7 @@ COPY apps/web apps/web
 ARG BOT_API_URL=http://server:8080
 ENV BOT_API_URL=$BOT_API_URL
 # the site's own address, for the absolute links in its social card
-ARG BOT_SITE_URL=https://mt.pinsider.org
+ARG BOT_SITE_URL=https://bot.pinsider.org
 ENV BOT_SITE_URL=$BOT_SITE_URL
 RUN pnpm --filter @bot/web build
 
