@@ -2,16 +2,6 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "web",
-      "runtimeExecutable": "pnpm",
-      "runtimeArgs": [
-        "--dir",
-        "apps/web",
-        "dev"
-      ],
-      "port": 3100
-    },
-    {
       "name": "stageshow",
       "runtimeExecutable": "node",
       "runtimeArgs": [
@@ -24,19 +14,6 @@
         "--strictPort"
       ],
       "port": 5174
-    },
-    {
-      "name": "api",
-      "runtimeExecutable": "target/debug/pinmaker",
-      "runtimeArgs": [
-        "serve",
-        "--network",
-        "mainnet",
-        "--x",
-        "sim"
-      ],
-      "port": 8787,
-      "url": "http://127.0.0.1:8787"
     }
   ]
 }

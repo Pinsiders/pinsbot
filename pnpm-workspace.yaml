@@ -1,4 +1,3 @@
+# Only the calldata cross-check tool remains (tools/xcheck checks PopDEX transactions against viem).
 packages:
-  - "apps/*"
-  - "services/*"
   - "tools/*"
