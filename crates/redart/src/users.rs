@@ -1,12 +1,11 @@
-//! Linked users: an X account, the PopDEX wallet it trades, the trading agent this server holds
-//! for that wallet (its key sealed, see `crypto.rs`), and the Builder fee cap the wallet
-//! granted.
+//! PopDEX), and per venue the trading agent this server holds for that wallet (its key sealed,
+//! see `crypto.rs`) and the Builder fee cap the wallet granted.
 //!
 //! - One JSON file, rewritten atomically (temp file, fsync, rename) with owner-only
 //!   permissions. Thousands of users fit; a database is not needed for this MVP.
 //! - An append-only audit log records every change, without secrets.
-//! - A user trades only when everything is in place: X confirmed by the wallet, the agent
-//!   active on PopDEX and not about to expire, and the Builder fee authorized at our rate.
+//! - A user trades on a venue only when everything is in place: X connected on the site, the
+//!   venue's agent active and not about to expire, and its Builder fee authorized at our rate.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -16,6 +15,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::command::Exchange;
 use crate::crypto::Sealed;
 
 /// The agent must stay valid at least this long past a trade.
@@ -52,45 +52,100 @@ pub struct XLink {
     pub at_ms: i64,
 }
 
+/// What each venue asks of a user before trading, on this server.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Terms {
+    /// PopDEX's Builder fee rate (a fraction, 0.001 = 0.1%), when one is charged.
+    pub popdex_fee: Option<f64>,
+}
+
+impl Terms {
+    pub fn default_venue(&self) -> Exchange {
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub agent: Option<Agent>,
+    /// A new agent handed out for approval (a first one, or a renewal). The current one keeps
+    #[serde(default)]
+    pub next: Option<Agent>,
+    /// The Builder fee the wallet approved for redart, in tenths of a basis point.
+    pub fee_cap: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
-    /// Lowercase 0x address of the PopDEX main wallet.
+    /// Lowercase 0x address of the main wallet (the same account on both venues).
     pub wallet: String,
     pub created_ms: i64,
     pub updated_ms: i64,
-    /// The X account whose mentions trade this wallet, confirmed by the wallet.
+    /// The X account whose mentions trade this wallet, proved by "Connect X" on the site.
     pub x: Option<XLink>,
-    /// An X account that posted this wallet's link code, waiting for the wallet to confirm it
-    /// on the site (so a guessed code can never link someone else's X account).
-    pub x_pending: Option<XLink>,
+    /// The PopDEX agent.
     pub agent: Option<Agent>,
     /// The futures Builder fee cap PopDEX shows for us on this wallet, as a decimal.
     pub builder_cap: Option<String>,
+    #[serde(default)]
+}
+
+fn agent_blocked(agent: &Option<Agent>, now_ms: i64, expired: &'static str, missing: &'static str) -> Option<&'static str> {
+    match agent {
+        Some(a) if a.status == AgentStatus::Active && a.sealed.is_some() && a.expires_at_ms - now_ms > AGENT_MIN_LEFT_MS => None,
+        Some(a) if a.status == AgentStatus::Active || a.status == AgentStatus::Expired => Some(expired),
+        _ => Some(missing),
+    }
 }
 
 impl User {
     fn new(wallet: &str, now_ms: i64) -> Self {
-        Self { wallet: wallet.to_string(), created_ms: now_ms, updated_ms: now_ms, x: None, x_pending: None, agent: None, builder_cap: None }
     }
 
-    /// Why this user cannot trade right now, or None when they can. `fee_rate` is our Builder
-    /// fee (None when no fee is charged).
-    pub fn blocked(&self, now_ms: i64, fee_rate: Option<f64>) -> Option<&'static str> {
+    /// Why this user cannot trade on `e` right now, or None when they can.
+    pub fn blocked_on(&self, e: Exchange, now_ms: i64, t: &Terms) -> Option<&'static str> {
         if self.x.is_none() {
             return Some("no X account is linked");
         }
-        match &self.agent {
-            Some(a) if a.status == AgentStatus::Active && a.sealed.is_some() && a.expires_at_ms - now_ms > AGENT_MIN_LEFT_MS => {}
-            Some(a) if a.status == AgentStatus::Active => return Some("your PopDEX access has expired; renew it on the redart site"),
-            _ => return Some("PopDEX access is not approved; approve it on the redart site"),
-        }
-        if let Some(rate) = fee_rate {
-            let cap = self.builder_cap.as_deref().and_then(|c| c.parse::<f64>().ok()).unwrap_or(0.0);
-            if cap + 1e-12 < rate {
-                return Some("the redart fee is not authorized; authorize it on the redart site");
+        match e {
+            Exchange::PopDex => {
+                if let Some(why) = agent_blocked(
+                    &self.agent,
+                    now_ms,
+                    "your PopDEX access has expired; renew it on the redart site",
+                    "PopDEX access is not approved; approve it on the redart site",
+                ) {
+                    return Some(why);
+                }
+                if let Some(rate) = t.popdex_fee {
+                    let cap = self.builder_cap.as_deref().and_then(|c| c.parse::<f64>().ok()).unwrap_or(0.0);
+                    if cap + 1e-12 < rate {
+                        return Some("the redart fee on PopDEX is not authorized; authorize it on the redart site");
+                    }
+                }
+                None
+            }
+                }
+                if let Some(why) = agent_blocked(
+                    now_ms,
+                ) {
+                    return Some(why);
+                }
+                {
+                }
+                None
             }
         }
-        None
+    }
+
+    pub fn ready_on(&self, e: Exchange, now_ms: i64, t: &Terms) -> bool {
+        self.blocked_on(e, now_ms, t).is_none()
+    }
+
+    /// Why this user cannot trade anywhere, or None when at least one venue is ready. The
+    /// reason is the one for the venue they started setting up, else the default venue.
+    pub fn blocked(&self, now_ms: i64, t: &Terms) -> Option<&'static str> {
+            return None;
+        }
+        self.blocked_on(e, now_ms, t)
     }
 }
 
@@ -147,13 +202,17 @@ impl Users {
         self.state.lock().expect("users lock").values().find(|u| u.x.as_ref().is_some_and(|x| x.user_id == x_user_id)).cloned()
     }
 
-    /// X ids of everyone who can trade now.
-    pub fn tradeable(&self, now_ms: i64, fee_rate: Option<f64>) -> Vec<String> {
+    /// X ids of everyone who can trade now, on at least one venue.
+    pub fn tradeable(&self, now_ms: i64, t: &Terms) -> Vec<String> {
         let s = self.state.lock().expect("users lock");
-        let mut ids: Vec<String> =
-            s.values().filter(|u| u.blocked(now_ms, fee_rate).is_none()).filter_map(|u| u.x.as_ref().map(|x| x.user_id.clone())).collect();
+        let mut ids: Vec<String> = s.values().filter(|u| u.blocked(now_ms, t).is_none()).filter_map(|u| u.x.as_ref().map(|x| x.user_id.clone())).collect();
         ids.sort();
         ids
+    }
+
+    /// Every user, as they are now.
+    pub fn all(&self) -> Vec<User> {
+        self.state.lock().expect("users lock").values().cloned().collect()
     }
 
     pub fn len(&self) -> usize {
@@ -228,6 +287,28 @@ mod tests {
         }
     }
 
+    fn terms(popdex_fee: Option<f64>) -> Terms {
+    }
+
+    #[test]
+    fn each_venue_is_ready_on_its_own() {
+        let now = 1_000_000;
+        let mut u = User::new("0xabc", now);
+        let t = terms(Some(0.001));
+        assert_eq!(u.blocked(now, &t), Some("no X account is linked"));
+        u.x = Some(XLink { user_id: "1".into(), handle: "a".into(), at_ms: now });
+            address: "0xhl".into(),
+            sealed: Some(Sealed { kek_id: "k".into(), wrapped_dek: vec![1], ciphertext: vec![2] }),
+            status: AgentStatus::Active,
+            created_ms: now,
+            expires_at_ms: now + 86_400_000,
+            replaces: None,
+        });
+        assert!(u.blocked(now, &t).is_some(), "a cap below 0.1% is not enough");
+        assert_eq!(u.blocked(now, &t), None);
+        let old = r#"{"wallet":"0x1","created_ms":1,"updated_ms":1,"x":null,"agent":null,"builder_cap":null}"#;
+    }
+
     #[test]
     fn users_survive_a_restart_and_trade_only_when_complete() {
         let (p, a) = temp("restart");
@@ -237,11 +318,11 @@ mod tests {
         users.audit(now, "0xabc", "test", json!({}));
         let again = Users::open(&p, &a).unwrap();
         let u = again.get("0xabc").unwrap();
-        assert_eq!(u.blocked(now, Some(0.001)), None);
-        assert_eq!(again.tradeable(now, Some(0.001)), ["111"]);
+        assert_eq!(u.blocked(now, &terms(Some(0.001))), None);
+        assert_eq!(again.tradeable(now, &terms(Some(0.001))), ["111"]);
         assert_eq!(again.by_x("111").unwrap().wallet, "0xabc");
-        assert!(u.blocked(now, Some(0.002)).unwrap().contains("fee"), "a cap below our rate blocks trading");
-        assert!(u.blocked(now + 86_400_000, None).unwrap().contains("expired"));
+        assert!(u.blocked(now, &terms(Some(0.002))).unwrap().contains("fee on PopDEX"), "a cap below our rate blocks trading");
+        assert!(u.blocked(now + 86_400_000, &terms(None)).unwrap().contains("PopDEX access has expired"), "set up on PopDEX only: its reason");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

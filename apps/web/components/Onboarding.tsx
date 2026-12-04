@@ -1,15 +1,51 @@
 'use client';
 
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { type CSSProperties, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 
-import { ApiError, api, type Me, type SiteConfig, type Step } from '@/lib/api';
-import { confirmUntil, declined, provider, sendSetupCall, signIn } from '@/lib/wallet';
+
+import { Commands } from './Commands';
+import { Faq } from './Faq';
+import RedartHero from './hero/RedartHero';
+import { Speed } from './Speed';
+import { Template } from './Template';
+import { Avatar, Button, Check, Code, Eyebrow, LinkButton, Pill, SectionTitle } from './ui';
+
+/** Replies people post under market-moving posts, sliding by under the hero. */
+function Marquee({ bot }: { bot: string }) {
+  const lines = ['long btc 50$ 10x', 'short eth 30$', 'long btc 100$ 5x', 'close btc', 'long spx 25$ p', 'short btc 40$ 3x', 'long eth 60$ 4x', 'close eth'];
+  const row = (copy: boolean) =>
+    lines.map((l) => (
+      <span
+        key={`${l}-${copy}`}
+        aria-hidden={copy || undefined}
+        className="inline-flex shrink-0 items-center gap-2 rounded-full border border-line bg-surface px-4 py-2 font-mono text-[14px] text-bone"
+      >
+        <span className="text-[#1d9bf0]">@{bot}</span> {l}
+      </span>
+    ));
+  return (
+    <div className="rh-marquee overflow-hidden" aria-label="Example replies">
+      <div className="rh-marquee__track flex w-max gap-3">
+        {row(false)}
+        {row(true)}
+      </div>
+    </div>
+  );
+}
 
 type StepState = 'done' | 'current' | 'locked';
-type Notice = { text: string; kind: 'info' | 'error' } | null;
-type LinkCode = { code: string; text: string; expires_ms: number };
+type Notice = { text: string; kind: 'info' | 'error' | 'good' } | null;
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** What X's redirect back to the page reports in `?x=`. */
+const X_OUTCOMES: Record<string, Notice> = {
+  linked: { text: 'Your X account is connected.', kind: 'good' },
+  denied: { text: 'X connection cancelled. Nothing was shared.', kind: 'info' },
+  not_allowed: { text: 'This X account is not on the list of accounts that may use redart yet.', kind: 'error' },
+  failed: { text: 'The X connection did not go through. Try again.', kind: 'error' },
+};
+
+/** An agent this close to expiring is offered a renewal (the server's rule too). */
+const RENEW_BEFORE_MS = 7 * 86_400_000;
 
 function percent(rate: string): string {
   return `${Number.parseFloat((Number.parseFloat(rate) * 100).toFixed(4))}%`;
@@ -19,78 +55,146 @@ function short(addr: string): string {
   return `${addr.slice(0, 6)}...${addr.slice(-4)}`;
 }
 
-function Button({ children, onClick, disabled, variant = 'primary', small }: { children: ReactNode; onClick: () => void; disabled?: boolean; variant?: 'primary' | 'ghost' | 'danger'; small?: boolean }) {
-  const look = {
-    primary: 'bg-accent text-white hover:bg-accent-strong',
-    ghost: 'border border-white/10 text-slate-100 hover:bg-white/[0.07]',
-    danger: 'border border-bad/40 text-red-200 hover:bg-bad/10',
-  }[variant];
+const renewSoon = (status: VenueStatus | null | undefined) =>
+  status?.agent?.status === 'active' && status.agent.expires_at_ms - Date.now() < RENEW_BEFORE_MS;
+
+function agentLine(status: VenueStatus | null | undefined): ReactNode {
+  const a = status?.agent;
+  if (!a) return null;
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      className={`${small ? 'px-3 py-1.5 text-[13px]' : 'px-4 py-2.5'} inline-flex items-center rounded-[10px] font-semibold transition disabled:cursor-progress disabled:opacity-60 ${look}`}
-    >
-      {children}
-    </button>
+    <p className="text-[13px] text-muted">
+      Access key {a.address.slice(0, 10)}... is {a.status}
+      {a.status === 'active' ? `, valid until ${new Date(a.expires_at_ms).toLocaleDateString()}` : ''}.
+    </p>
   );
 }
 
-function Code({ children }: { children: ReactNode }) {
-  return <code className="rounded-md border border-white/10 bg-white/[0.07] px-1.5 py-0.5 font-mono text-[13px]">{children}</code>;
-}
+// -- layout pieces -----------------------------------------------------------------------------
 
-function Card({ n, title, state, children }: { n: number; title: string; state: StepState; children: ReactNode }) {
-  const ring = state === 'current' ? 'border-accent/55 bg-white/[0.07]' : 'border-white/10 bg-white/[0.04]';
-  const num =
-    state === 'done' ? 'border-good bg-good text-[#06140f]' : state === 'current' ? 'border-accent text-slate-100' : 'border-white/10 text-slate-400';
+function SetupStep({
+  n,
+  title,
+  state,
+  summary,
+  action,
+  expanded,
+  children,
+}: {
+  n: number;
+  title: string;
+  state: StepState;
+  summary?: ReactNode;
+  action?: ReactNode;
+  /** Shows a done step's content too (to manage it). */
+  expanded?: boolean;
+  children?: ReactNode;
+}) {
+  const ring = state === 'current' ? 'border-brand/60 bg-surface-2 shadow-glow' : 'border-line bg-surface';
   return (
-    <li className={`rounded-2xl border p-4 backdrop-blur-md sm:p-5 ${ring} ${state === 'locked' ? 'opacity-45' : ''}`}>
+    <li className={`rounded-2xl border p-4 transition sm:p-5 ${ring} ${state === 'locked' ? 'opacity-50' : ''}`} aria-current={state === 'current' ? 'step' : undefined}>
       <div className="flex items-center gap-3">
-        <span className={`grid size-[26px] shrink-0 place-items-center rounded-full border text-[13px] ${num}`}>{n}</span>
-        <h2 className="flex-1 text-base font-semibold">{title}</h2>
-        {state === 'done' && <span className="text-xs text-good">Done</span>}
+        {state === 'done' ? (
+          <Check done />
+        ) : (
+          <span className={`grid size-6 shrink-0 place-items-center rounded-full text-[12px] font-bold ${state === 'current' ? 'bg-brand text-white' : 'border border-line text-muted'}`}>{n || '↗'}</span>
+        )}
+        <div className="min-w-0 flex-1">
+          <h3 className="font-bold text-fg">{title}</h3>
+          {state === 'done' && summary && <div className="truncate text-[13px] text-muted">{summary}</div>}
+          {state === 'locked' && <p className="text-[13px] text-muted">Finish the step above first.</p>}
+        </div>
+        {action}
       </div>
-      {state !== 'locked' && <div className="mt-3 space-y-3 sm:ml-[38px]">{children}</div>}
+      {(state === 'current' || (state === 'done' && expanded)) && children && <div className="mt-4 space-y-4 sm:pl-9">{children}</div>}
     </li>
   );
 }
 
-function Muted({ children }: { children: ReactNode }) {
-  return <p className="text-[13px] text-slate-400">{children}</p>;
+function Task({ done, title, children }: { done: boolean; title: string; children?: ReactNode }) {
+  return (
+    <div className="flex gap-3">
+      <Check done={done} />
+      <div className="min-w-0 flex-1 space-y-2.5">
+        <p className={done ? 'text-muted line-through decoration-line' : 'font-semibold text-fg'}>{title}</p>
+        {!done && children}
+      </div>
+    </div>
+  );
 }
+
+function VenueCard({ name, tag, status, children }: { name: string; tag: ReactNode; status: VenueStatus | null | undefined; children: ReactNode }) {
+  return (
+    <section className={`flex flex-col rounded-2xl border p-4 ${status?.ready ? 'border-good/40 bg-good/[0.04]' : 'border-line bg-ink/60'}`}>
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        <h4 className="text-[17px] font-extrabold text-white">{name}</h4>
+        {tag}
+        <span className="ml-auto">{status?.ready ? <Pill tone="good">Ready</Pill> : <Pill>Not set up</Pill>}</span>
+      </div>
+      <div className="flex flex-1 flex-col gap-4">{children}</div>
+    </section>
+  );
+}
+
+function NoticeBar({ notice, onClose }: { notice: Notice; onClose: () => void }) {
+  if (!notice) return null;
+  const look = {
+    info: 'border-line bg-surface-2 text-fg',
+    good: 'border-good/40 bg-good/10 text-fg',
+    error: 'border-bad/50 bg-bad/10 text-[#ffd6d6]',
+  }[notice.kind];
+  return (
+    <div role={notice.kind === 'error' ? 'alert' : 'status'} className={`mb-4 flex items-start gap-3 rounded-2xl border px-4 py-3 ${look}`}>
+      <p className="flex-1">{notice.text}</p>
+      <button type="button" onClick={onClose} className="text-muted hover:text-fg" aria-label="Dismiss">
+        ✕
+      </button>
+    </div>
+  );
+}
+
+// -- the page ----------------------------------------------------------------------------------
 
 export function Onboarding() {
   const [cfg, setCfg] = useState<SiteConfig | null>(null);
   const [me, setMe] = useState<Me | null>(null);
+  const [loaded, setLoaded] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
-  const [busy, setBusy] = useState(false);
-  const [code, setCode] = useState<LinkCode | null>(null);
+  const [active, setActive] = useState<string | null>(null);
   const [hasWallet, setHasWallet] = useState(true);
+  const [manage, setManage] = useState(false);
   const meRef = useRef<Me | null>(null);
   meRef.current = me;
 
-  const run = useCallback(async (fn: () => Promise<void>) => {
-    setBusy(true);
+  const run = useCallback(async (key: string, fn: () => Promise<void>) => {
+    setActive(key);
     try {
       await fn();
     } catch (e) {
       if (declined(e)) setNotice({ text: 'Cancelled in your wallet.', kind: 'info' });
       else setNotice({ text: e instanceof Error ? e.message : 'Something went wrong.', kind: 'error' });
     } finally {
-      setBusy(false);
+      setActive(null);
     }
   }, []);
 
   useEffect(() => {
     setHasWallet(Boolean(provider()));
-    run(async () => {
-      setCfg(await api<SiteConfig>('/config'));
+    // back from X's consent page: show the outcome once, then tidy the address bar
+    const outcome = new URLSearchParams(window.location.search).get('x');
+    if (outcome) {
+      setNotice(X_OUTCOMES[outcome] ?? X_OUTCOMES.failed ?? null);
+      window.history.replaceState(null, '', `${window.location.pathname}#setup`);
+    }
+    run('load', async () => {
       try {
-        setMe(await api<Me>('/me'));
-      } catch (e) {
-        if (!(e instanceof ApiError && e.status === 401)) throw e;
+        setCfg(await api<SiteConfig>('/config'));
+        try {
+          setMe(await api<Me>('/me'));
+        } catch (e) {
+          if (!(e instanceof ApiError && e.status === 401)) throw e;
+        }
+      } finally {
+        setLoaded(true);
       }
     });
   }, [run]);
@@ -103,288 +207,420 @@ export function Onboarding() {
       const accounts = (args[0] as string[] | undefined) ?? [];
       const current = meRef.current;
       if (current && accounts[0]?.toLowerCase() !== current.wallet) {
-        api('/auth/sign-out', {}).finally(() => {
-          setMe(null);
-          setCode(null);
-        });
+        api('/auth/sign-out', {}).finally(() => setMe(null));
       }
     };
     eth.on('accountsChanged', onAccounts);
     return () => eth.removeListener?.('accountsChanged', onAccounts);
   }, []);
 
-  // after a code is shown, wait for the post to arrive
-  useEffect(() => {
-    if (!code) return;
-    let stop = false;
-    (async () => {
-      while (!stop && Date.now() < code.expires_ms) {
-        await sleep(3000);
-        if (stop) return;
-        try {
-          const next = await api<Me>('/me');
-          if (next.x_pending || next.x) {
-            setMe(next);
-            setCode(null);
-            return;
-          }
-        } catch {
-          // a missed poll is retried on the next tick
-        }
-      }
-      if (!stop) {
-        setCode(null);
-        setNotice({ text: 'The code expired. Get a new one.', kind: 'error' });
-      }
-    })();
-    return () => {
-      stop = true;
-    };
-  }, [code]);
-
   const eth = provider();
+  const busy = active !== null;
   const signed = Boolean(me?.wallet);
   const linked = Boolean(me?.x);
-  const agentOk = me?.agent?.status === 'active';
-  const feeOk = Boolean(me && (!me.fee || me.fee.authorized));
-  const bot = cfg?.bot ?? 'bot';
+  const ready = Boolean(me?.ready);
+  const pd = me?.popdex;
+  const pdAgentOk = pd?.agent?.status === 'active';
+  const pdFeeOk = Boolean(pd && (!pd.fee || pd.fee.authorized));
+  const bot = cfg?.bot ?? 'redartbot';
   const min = cfg?.min_trade_usd ?? 15;
-  const rate = cfg?.fee?.rate ?? '0';
-
-  const setup = async (step: Step | null, label: string) => {
-    if (!step || !eth || !me) return;
-    await sendSetupCall(eth, cfg?.rpc ?? '', me.wallet, step.call, (p) => setNotice({ text: `${label}: ${p}...`, kind: 'info' }));
-  };
+  // before the config arrives, the usual 0.1%, so the hero's text (and the demo under it) never reflows
+  const say = (label: string) => (p: string) => setNotice({ text: `${label}: ${p}...`, kind: 'info' });
+  const firstTrade = `@${bot} long btc ${min * 2}$ 10x`;
+  const stepsDone = [signed, linked, ready].filter(Boolean).length;
 
   const connect = () =>
-    run(async () => {
+    run('connect', async () => {
       if (!eth) {
         setHasWallet(false);
+        document.getElementById('setup')?.scrollIntoView();
         return;
       }
       setMe(await signIn(eth));
       setNotice(null);
     });
 
-  const approve = () =>
-    run(async () => {
+  const signOut = () =>
+    run('signout', async () => {
+      await api('/auth/sign-out', {});
+      setMe(null);
+      setNotice(null);
+    });
+
+
+      if (!eth || !me) return;
+      setMe(next);
+    });
+
+      if (!eth || !me) return;
+      setMe(next);
+    });
+
+      if (!eth || !me) return;
+    });
+
+  // -- PopDEX: EIP-712 UserAction transactions this page sends to PopDEX's RPC ----------------
+
+  const pdSetup = async (step: Step | null, label: string) => {
+    if (!step || !eth || !me) return;
+    await sendSetupCall(eth, cfg?.rpc ?? '', me.wallet, step.call, say(label));
+  };
+
+  const pdApprove = () =>
+    run('pd-agent', async () => {
       const { step } = await api<{ step: Step | null }>('/agent/prepare', {});
-      await setup(step, step?.kind === 'renew_agent' ? 'Renewing access' : 'Trading access');
-      const { me: next, ok } = await confirmUntil((m) => m.agent?.status === 'active');
+      await pdSetup(step, step?.kind === 'renew_agent' ? 'Renewing PopDEX access' : 'PopDEX access');
+      const { me: next, ok } = await confirmUntil((m) => m.popdex.agent?.status === 'active');
       setMe(next);
       setNotice(ok ? null : { text: 'PopDEX does not show the access yet. If your PopDEX account has no deposit, deposit first, then try again.', kind: 'error' });
     });
 
-  const authorize = () =>
-    run(async () => {
+  const pdAuthorize = () =>
+    run('pd-fee', async () => {
       const { step } = await api<{ step: Step | null }>('/fee/prepare', {});
-      await setup(step, 'Fee authorization');
-      const { me: next, ok } = await confirmUntil((m) => !m.fee || m.fee.authorized);
+      await pdSetup(step, 'PopDEX fee');
+      const { me: next, ok } = await confirmUntil((m) => !m.popdex.fee || m.popdex.fee.authorized);
       setMe(next);
-      setNotice(ok ? null : { text: 'PopDEX does not show the fee authorization yet. Try again in a minute.', kind: 'error' });
+      setNotice(ok ? { text: 'PopDEX is ready. Add p to a post to trade there.', kind: 'good' } : { text: 'PopDEX does not show the fee authorization yet. Try again in a minute.', kind: 'error' });
     });
 
-  const leave = () =>
-    run(async () => {
-      if (!window.confirm("Remove redart's trading access and fee authorization, and unlink your X account?")) return;
+  const pdLeave = () =>
+    run('pd-leave', async () => {
+      if (!window.confirm("Remove redart's PopDEX trading access and fee authorization?")) return;
       const { calls } = await api<{ calls: Step[] }>('/leave/prepare', {});
-      for (const c of calls) await setup(c, c.kind === 'revoke_agent' ? 'Removing trading access' : 'Removing the fee');
-      await confirmUntil((m) => m.agent?.status !== 'active');
-      setMe(await api<Me>('/link/remove', {}));
-      setNotice({ text: "redart's access is removed.", kind: 'info' });
+      for (const c of calls) await pdSetup(c, c.kind === 'revoke_agent' ? 'Removing PopDEX access' : 'Removing the PopDEX fee');
+      setMe((await confirmUntil((m) => m.popdex.agent?.status !== 'active')).me);
+      setNotice({ text: "redart's PopDEX access is removed.", kind: 'info' });
     });
 
   const stepState = (done: boolean, open: boolean): StepState => (done ? 'done' : open ? 'current' : 'locked');
 
+  const heroCta = !signed ? (
+    <Button size="lg" onClick={connect} loading={active === 'connect'} disabled={busy}>
+      Get started
+    </Button>
+  ) : ready ? (
+    <a
+      href={`https://x.com/intent/post?text=${encodeURIComponent(firstTrade)}`}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="inline-flex h-12 items-center justify-center rounded-full bg-brand px-6 text-base font-bold text-white shadow-glow transition hover:bg-brand-bright"
+    >
+      Post a trade on X
+    </a>
+  ) : (
+    <a href="#setup" className="inline-flex h-12 items-center justify-center rounded-full bg-brand px-6 text-base font-bold text-white shadow-glow transition hover:bg-brand-bright">
+      Continue setup
+    </a>
+  );
+
   return (
     <>
-      <header className="mx-auto flex max-w-3xl items-center justify-between px-5 pt-5">
-        <div className="flex items-center gap-2.5 font-bold tracking-wide">
-          <span className="size-[22px] rounded-[7px] bg-gradient-to-br from-accent to-accent-soft shadow-[0_0_18px_rgba(123,114,255,0.5)]" aria-hidden />
-          redart
-        </div>
-        <div className="flex items-center gap-2">
-          {cfg && (
-            <span className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs text-slate-400">
-              {cfg.exec === 'paper' ? `${cfg.network}, paper trading` : cfg.network}
-            </span>
-          )}
-          {signed && me && (
-            <>
-              <span className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 font-mono text-xs">{short(me.wallet)}</span>
-              <Button
-                variant="ghost"
-                small
-                disabled={busy}
-                onClick={() =>
-                  run(async () => {
-                    await api('/auth/sign-out', {});
-                    setMe(null);
-                    setCode(null);
-                    setNotice(null);
-                  })
-                }
-              >
-                Sign out
+      <header className="sticky top-0 z-30 border-b border-line/70 bg-ink/70 backdrop-blur-xl">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-3 px-5">
+          <a href="#top" className="flex items-center gap-2.5">
+            <Avatar size={32} />
+            <span className="text-[17px] font-extrabold tracking-tight text-white">redart</span>
+          </a>
+          <nav className="hidden items-center gap-6 text-[14px] font-semibold text-muted md:flex" aria-label="Sections">
+            <a href="#template" className="hover:text-fg">
+              Template
+            </a>
+            <a href="#why" className="hover:text-fg">
+              Why reply
+            </a>
+            <a href="#setup" className="hover:text-fg">
+              Set up
+            </a>
+            <a href="#faq" className="hover:text-fg">
+              FAQ
+            </a>
+          </nav>
+          <div className="flex items-center gap-2">
+            {cfg && (
+              <span className="hidden rounded-full border border-line px-2.5 py-1 text-xs text-muted sm:inline">{cfg.exec === 'paper' ? `${networks}, paper` : networks}</span>
+            )}
+            {signed && me ? (
+              <>
+                <span className="rounded-full border border-line bg-surface px-3 py-1 font-mono text-xs text-fg">{short(me.wallet)}</span>
+                <Button variant="outline" size="sm" onClick={signOut} loading={active === 'signout'} disabled={busy}>
+                  Sign out
+                </Button>
+              </>
+            ) : (
+              <Button size="sm" onClick={connect} loading={active === 'connect'} disabled={busy || !loaded}>
+                Connect wallet
               </Button>
-            </>
-          )}
+            )}
+          </div>
         </div>
       </header>
 
-      <main className="mx-auto max-w-3xl px-5 pb-10 pt-6">
-        <section>
-          <h1 className="mb-2.5 mt-4 text-[26px] font-bold leading-tight tracking-tight sm:text-3xl">Trade on PopDEX by posting on X</h1>
-          <p className="mb-3.5 text-slate-400">
-            Link your X account and your PopDEX wallet once. Then post <Code>{`@${bot} long btc ${min}$ 10x`}</Code> and redart places the order on your own account.
+      <main id="top" className="mx-auto max-w-6xl px-5">
+        {/* -- hero ---------------------------------------------------------------------- */}
+        <section className="relative pb-16 pt-16 text-center sm:pt-24">
+          <div className="pointer-events-none absolute inset-x-0 top-0 -z-10 flex h-[520px] justify-center" aria-hidden>
+            <div className="rh-glow h-full w-[820px] max-w-full rounded-full bg-[radial-gradient(closest-side,rgba(255,26,31,0.28),transparent)] blur-2xl" />
+          </div>
+          <div className="rh-rise mx-auto flex w-fit" style={{ '--d': 0 } as CSSProperties}>
+            <Eyebrow>Traders bot on X</Eyebrow>
+          </div>
+          <h1 className="rh-rise mx-auto max-w-4xl text-[56px] font-extrabold leading-[0.98] tracking-[-0.035em] text-white sm:text-[88px]" style={{ '--d': 1 } as CSSProperties}>
+            Trade the <span className="bg-gradient-to-r from-brand-bright to-[#ff6a5c] bg-clip-text text-transparent">tweet.</span>
+          </h1>
+          <p className="rh-rise mx-auto mt-6 max-w-2xl text-[17px] leading-relaxed text-muted sm:text-[19px]" style={{ '--d': 2 } as CSSProperties}>
+            When a big account posts and the market moves, reply right under it with{' '}
+            <span className="whitespace-nowrap font-mono text-[0.9em] text-bone">
+              <span className="text-[#1d9bf0]">@{bot}</span> long btc 50$ 10x
+            </span>
+            . redart places it on your own {home} account. No app, no site, no seconds lost.
           </p>
-          <ul className="mb-6 grid gap-1.5 text-slate-400">
-            <li>Your funds stay in your PopDEX account. redart&apos;s access can trade, never withdraw.</li>
-            {cfg?.fee && (
-              <li>
-                One fee: <strong className="text-slate-100">{percent(rate)}</strong> of each trade&apos;s size, charged by PopDEX at the fill.
-              </li>
-            )}
-            <li>You can remove the access at any time from this page.</li>
+          <div className="rh-rise mt-9 flex flex-wrap justify-center gap-3" style={{ '--d': 3 } as CSSProperties}>
+            {heroCta}
+            <LinkButton href={`https://x.com/${bot}`} size="lg">
+              Follow @{bot}
+            </LinkButton>
+          </div>
+          <ul className="rh-rise mt-7 flex flex-wrap justify-center gap-x-6 gap-y-2.5 text-[14px] text-muted" style={{ '--d': 4 } as CSSProperties}>
+            <li className="flex items-center gap-2 whitespace-nowrap">
+              <Check done /> Your account, your funds
+            </li>
+            <li className="flex items-center gap-2 whitespace-nowrap">
+              <Check done /> Trades, never withdraws
+            </li>
+            <li className="flex items-center gap-2 whitespace-nowrap">
+              <Check done /> {feeRate ? `${percent(feeRate)} per fill, nothing else` : 'No subscription'}
+            </li>
           </ul>
+          <div className="rh-fade mx-auto mt-12 max-w-[960px] text-left" style={{ '--d': 5, '--rh-ground': 'transparent' } as CSSProperties}>
+            <RedartHero bot={bot} />
+          </div>
         </section>
 
-        {notice && (
-          <p role="alert" className={`mb-4 rounded-[10px] border bg-white/[0.07] px-3.5 py-3 ${notice.kind === 'error' ? 'border-bad/45 text-red-200' : 'border-white/10'}`}>
-            {notice.text}
-          </p>
-        )}
+        <div className="-mx-5 pb-20">
+          <Marquee bot={bot} />
+        </div>
 
-        <ol className="grid gap-3">
-          <Card n={1} title="Sign in with your wallet" state={stepState(signed, true)}>
-            {!signed && (
-              <>
-                <p>Your wallet signs a sign-in message. It costs nothing and sends no transaction.</p>
-                <Button onClick={connect} disabled={busy}>
-                  Connect wallet
-                </Button>
-                {!hasWallet && <Muted>No wallet found in this browser. Install a wallet such as MetaMask or Rabby, then reload this page.</Muted>}
-              </>
-            )}
-          </Card>
+        <div className="pb-24">
+        </div>
 
-          <Card n={2} title="Link your X account" state={stepState(linked, signed)}>
-            {linked && me?.x && (
-              <div className="flex flex-wrap items-center gap-3">
-                <p>
-                  Linked to <strong>@{me.x.handle}</strong>.
-                </p>
-                <Button variant="ghost" small disabled={busy} onClick={() => run(async () => setMe(await api<Me>('/link/remove', {})))}>
-                  Unlink
-                </Button>
+        <div className="pb-24">
+          <Speed bot={bot} home={home} />
+        </div>
+
+        {/* -- how it works -------------------------------------------------------------- */}
+        <section id="how" className="scroll-mt-24 pb-20">
+          <SectionTitle eyebrow="How it works" title="Set up once. Trade from your timeline." />
+          <ol className="grid gap-4 sm:grid-cols-3">
+            {[
+              { t: 'Connect', d: 'Sign in with your wallet and connect X on its own page. redart only learns which account is yours.' },
+              { t: 'Approve', d: `Two signatures per exchange: a trading key for your account only, and the ${feeRate ? percent(feeRate) : ''} fee. Nothing can be withdrawn.` },
+              { t: 'Post', d: `Write @${bot} long btc ${min * 2}$ 10x. redart places it on your account and replies with the fill.` },
+            ].map((s, i) => (
+              <li key={s.t} className="rounded-2xl border border-line bg-surface p-5">
+                <span className="mb-4 grid size-9 place-items-center rounded-full bg-brand/15 font-extrabold text-brand-bright">{i + 1}</span>
+                <h3 className="mb-1.5 text-[17px] font-bold text-white">{s.t}</h3>
+                <p className="text-[14px] text-muted">{s.d}</p>
+              </li>
+            ))}
+          </ol>
+        </section>
+
+        {/* -- setup --------------------------------------------------------------------- */}
+        <section id="setup" className="scroll-mt-24 pb-20">
+          <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
+            <SectionTitle eyebrow="Set up" title={ready ? 'You are ready to trade.' : 'Get set up in a few minutes.'} />
+            <div className="mb-8 w-full max-w-xs">
+              <div className="mb-1.5 flex justify-between text-[13px] text-muted">
+                <span>Setup</span>
+                <span>{stepsDone === 3 ? 'Done' : `${stepsDone} of 3 steps`}</span>
               </div>
-            )}
-            {!linked && me?.x_pending && (
-              <>
-                <p>
-                  Your code was posted by <strong>@{me.x_pending.handle}</strong>. Is this your account?
+              <div className="h-1.5 overflow-hidden rounded-full bg-surface-3" role="progressbar" aria-valuemin={0} aria-valuemax={3} aria-valuenow={stepsDone}>
+                <div className="h-full rounded-full bg-brand transition-all duration-500" style={{ width: `${(stepsDone / 3) * 100}%` }} />
+              </div>
+            </div>
+          </div>
+
+          <NoticeBar notice={notice} onClose={() => setNotice(null)} />
+
+          <ol className="grid gap-3">
+            <SetupStep n={1} title="Sign in with your wallet" state={stepState(signed, loaded)} summary={me && <span className="font-mono">{short(me.wallet)}</span>}>
+              <p className="text-muted">Your wallet signs a sign-in message. It costs nothing and sends no transaction.</p>
+              <Button onClick={connect} loading={active === 'connect'} disabled={busy}>
+                Connect wallet
+              </Button>
+              {!hasWallet && (
+                <p className="text-[13px] text-muted">
+                  No wallet found in this browser. Install{' '}
+                  <a className="text-fg underline decoration-line underline-offset-4 hover:decoration-fg" href="https://rabby.io" target="_blank" rel="noopener noreferrer">
+                    Rabby
+                  </a>{' '}
+                  or{' '}
+                  <a className="text-fg underline decoration-line underline-offset-4 hover:decoration-fg" href="https://metamask.io" target="_blank" rel="noopener noreferrer">
+                    MetaMask
+                  </a>
+                  , then reload this page.
                 </p>
-                <div className="flex flex-wrap gap-2">
-                  <Button disabled={busy} onClick={() => run(async () => setMe(await api<Me>('/link/confirm', {})))}>
-                    Yes, link it
+              )}
+            </SetupStep>
+
+            <SetupStep
+              n={2}
+              title="Connect your X account"
+              state={stepState(linked, signed)}
+              summary={me?.x && `@${me.x.handle}`}
+              action={
+                linked && (
+                  <Button variant="outline" size="sm" disabled={busy} loading={active === 'unlink'} onClick={() => run('unlink', async () => setMe(await api<Me>('/link/remove', {})))}>
+                    Unlink
                   </Button>
-                  <Button variant="ghost" disabled={busy} onClick={() => run(async () => setMe(await api<Me>('/link/remove', {})))}>
-                    No
+                )
+              }
+            >
+              <p className="text-muted">X shows its own page to confirm the account. redart reads only its name; it cannot post, follow or read your messages, and keeps no access afterwards.</p>
+              <Button
+                variant="light"
+                loading={active === 'xconnect'}
+                disabled={busy}
+                onClick={() =>
+                  run('xconnect', async () => {
+                    const { url } = await api<{ url: string }>('/x/connect', {});
+                    window.location.assign(url);
+                  })
+                }
+              >
+                Connect X
+              </Button>
+            </SetupStep>
+
+            <SetupStep
+              n={3}
+              title="Give redart trading access"
+              state={stepState(ready, linked)}
+              action={
+                ready && (
+                  <Button variant="outline" size="sm" onClick={() => setManage((m) => !m)}>
+                    {manage ? 'Done' : 'Manage'}
                   </Button>
-                </div>
-              </>
-            )}
-            {!linked && !me?.x_pending && !code && (
-              <>
-                <p>Post a one-time code from your X account. The post proves the account is yours; nothing on X is shared with redart.</p>
-                <Button disabled={busy} onClick={() => run(async () => setCode(await api<LinkCode>('/link/code', {})))}>
-                  Get my code
-                </Button>
-              </>
-            )}
-            {!linked && !me?.x_pending && code && (
-              <>
-                <p>Post exactly this from your X account:</p>
-                <div className="flex flex-wrap items-center gap-2">
-                  <code className="rounded-md border border-white/10 bg-white/[0.07] px-2.5 py-2 font-mono text-sm">{code.text}</code>
-                  <Button variant="ghost" small onClick={() => navigator.clipboard?.writeText(code.text)}>
-                    Copy
-                  </Button>
-                </div>
+                )
+              }
+            >
+              <p className="text-muted">
+                Set up the exchange you trade on: two wallet signatures each. The access places and cancels orders and sets leverage on your account only. It cannot
+                withdraw or move funds, and it expires in {cfg?.agent_days ?? 30} days.
+              </p>
+              <div className="grid gap-3 md:grid-cols-2">
+                      </Button>
+                    </Task>
+                          <>
+                            <p className="text-[13px] text-muted">
+                            </p>
+                              Approve in wallet
+                            </Button>
+                          </>
+                        ) : (
+                          <p className="text-[13px] text-muted">After the access.</p>
+                        )}
+                      </Task>
+                    )}
+                    <div className="mt-auto space-y-2">
+                        </button>
+                      )}
+                    </div>
+                  </VenueCard>
+                )}
+                <VenueCard
+                  name="PopDEX"
+                  tag={
+                      <Pill>
+                        add <span className="font-mono">p</span>
+                      </Pill>
+                    ) : (
+                      <Pill tone="brand">Default</Pill>
+                    )
+                  }
+                  status={pd}
+                >
+                  <Task done={pdAgentOk && !renewSoon(pd)} title={renewSoon(pd) ? 'Renew trading access' : 'Approve trading access'}>
+                    <p className="text-[13px] text-muted">A PopDEX agent for your account only. Your PopDEX account needs a deposit first.</p>
+                    <Button size="sm" onClick={pdApprove} loading={active === 'pd-agent'} disabled={busy || !eth}>
+                      {renewSoon(pd) ? 'Renew in wallet' : 'Approve in wallet'}
+                    </Button>
+                  </Task>
+                  {cfg?.fee && (
+                    <Task done={pdAgentOk && pdFeeOk} title="Authorize the redart fee">
+                      {pdAgentOk ? (
+                        <>
+                          <p className="text-[13px] text-muted">
+                            {percent(cfg.fee.rate)} of each trade&apos;s size, futures only (spot is 0): ${(Number.parseFloat(cfg.fee.rate) * min).toFixed(3)} on a ${min} trade.
+                          </p>
+                          <Button size="sm" onClick={pdAuthorize} loading={active === 'pd-fee'} disabled={busy || !eth}>
+                            Authorize in wallet
+                          </Button>
+                        </>
+                      ) : (
+                        <p className="text-[13px] text-muted">After the access.</p>
+                      )}
+                    </Task>
+                  )}
+                  <div className="mt-auto space-y-2">
+                    {agentLine(pd)}
+                    {(pd?.agent || pd?.fee?.authorized) && (
+                      <button type="button" onClick={pdLeave} disabled={busy || !eth} className="text-[13px] font-semibold text-bad hover:underline disabled:opacity-50">
+                        Remove PopDEX access
+                      </button>
+                    )}
+                  </div>
+                </VenueCard>
+              </div>
+            </SetupStep>
+
+            <SetupStep n={0} title="Post your first trade" state={ready ? 'current' : 'locked'}>
+              <p className="text-muted">
+              </p>
+              <div className="flex flex-wrap items-center gap-3">
                 <a
-                  className="inline-flex rounded-[10px] bg-accent px-4 py-2.5 font-semibold text-white hover:bg-accent-strong"
-                  href={`https://x.com/intent/post?text=${encodeURIComponent(code.text)}`}
+                  href={`https://x.com/intent/post?text=${encodeURIComponent(firstTrade)}`}
                   target="_blank"
                   rel="noopener noreferrer"
+                  className="inline-flex h-10 items-center rounded-full bg-brand px-5 font-bold text-white shadow-glow transition hover:bg-brand-bright"
                 >
                   Post on X
                 </a>
-                <Muted>Waiting for your post. The code works for 15 minutes.</Muted>
-              </>
-            )}
-          </Card>
+                <Code>{firstTrade}</Code>
+              </div>
+            </SetupStep>
+          </ol>
+        </section>
 
-          <Card n={3} title="Give redart trading access" state={stepState(agentOk, linked)}>
-            {!agentOk && (
-              <>
-                <p>
-                  Your wallet approves a PopDEX agent for your account only. It can place and cancel orders and set leverage. It cannot withdraw or move your funds. It
-                  expires in {cfg?.agent_days ?? 30} days.
-                </p>
-                <Muted>Your PopDEX account needs a deposit first.</Muted>
-                <Button onClick={approve} disabled={busy || !eth}>
-                  Approve in wallet
-                </Button>
-              </>
-            )}
-            {me?.agent && (
-              <Muted>
-                Agent {me.agent.address.slice(0, 10)}... is {me.agent.status}
-                {me.agent.status === 'active' ? `, valid until ${new Date(me.agent.expires_at_ms).toLocaleDateString()}` : ''}.
-              </Muted>
-            )}
-          </Card>
+        <div className="pb-20">
+        </div>
 
-          {cfg?.fee && (
-            <Card n={4} title="Authorize the redart fee" state={stepState(agentOk && feeOk, agentOk)}>
-              {!feeOk && (
-                <>
-                  <p>
-                    PopDEX charges redart&apos;s fee on each fill: <strong>{percent(rate)}</strong> of the trade&apos;s size, on futures only (spot is set to 0). On a ${min}{' '}
-                    trade that is ${(Number.parseFloat(rate) * min).toFixed(3)}.
-                  </p>
-                  <Button onClick={authorize} disabled={busy || !eth}>
-                    Authorize in wallet
-                  </Button>
-                </>
-              )}
-            </Card>
-          )}
-
-          <Card n={cfg?.fee ? 5 : 4} title="Post your trades on X" state={me?.ready ? 'current' : 'locked'}>
-            <ul className="grid gap-2">
-              <li>
-                <Code>{`@${bot} long btc ${min}$ 10x`}</Code>
-              </li>
-              <li>
-                <Code>{`@${bot} short eth 50$`}</Code>
-              </li>
-              <li>
-                <Code>{`@${bot} close btc`}</Code>
-              </li>
-            </ul>
-            <Muted>
-              Smallest trade ${min}, largest ${cfg?.max_trade_usd ?? 100}, leverage up to {cfg?.max_leverage ?? 20}x. Posts that are not trades get no reply.
-            </Muted>
-            <Button variant="danger" onClick={leave} disabled={busy || !eth}>
-              Remove redart&apos;s access
-            </Button>
-          </Card>
-        </ol>
+        <div className="pb-24">
+        </div>
       </main>
 
-      <footer className="mx-auto max-w-3xl px-5 pb-8 text-[13px] text-slate-400">
-        <p>redart uses only the official X API. Your agent key is stored encrypted and can only trade your own account.</p>
+      <footer className="border-t border-line">
+        <div className="mx-auto flex max-w-6xl flex-col gap-6 px-5 py-10 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-3">
+            <Avatar size={36} />
+            <div>
+              <p className="text-[12px] font-semibold uppercase tracking-brand text-fg">redart</p>
+              <p className="text-[13px] text-muted">Traders bot. Official X API only; access keys stored encrypted, for your own accounts only.</p>
+            </div>
+          </div>
+          <nav className="flex gap-5 text-[14px] font-semibold text-muted" aria-label="Footer">
+            <a href={`https://x.com/${bot}`} target="_blank" rel="noopener noreferrer" className="hover:text-fg">
+              @{bot} on X
+            </a>
+            <a href="#commands" className="hover:text-fg">
+              Commands
+            </a>
+            <a href="#faq" className="hover:text-fg">
+              FAQ
+            </a>
+          </nav>
+        </div>
       </footer>
     </>
   );

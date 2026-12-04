@@ -1,7 +1,6 @@
 // The redart site. It talks to the Rust server only through /api, proxied below, so the
 // session cookie, the same-origin check and the wallet sign-in all live on this site's own
-// address (REDART_PUBLIC_URL on the server). The wallet's setup transactions go straight from
-// the browser to PopDEX's RPC.
+// address (REDART_PUBLIC_URL on the server). The wallet's setup actions go straight from the
 
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,7 +19,6 @@ const csp = [
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data:",
   "font-src 'self'",
-  `connect-src 'self' ${popdexRpc.join(' ')}${dev ? ' ws: wss:' : ''}`,
   "object-src 'none'",
   "base-uri 'none'",
   "form-action 'none'",

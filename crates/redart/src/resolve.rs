@@ -21,7 +21,7 @@ use crate::markets::Market;
 /// A command with every field the venue needs, except leverage for an open.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Intent {
-    pub exchange: Exchange,
+    pub exchange: Option<Exchange>,
     pub market: Market,
     pub action: Action,
     pub usd: Option<f64>,
@@ -128,7 +128,7 @@ impl Resolver {
                 return Err(format!("${usd:.2} is above the ${:.0} limit per trade", self.max_trade_usd));
             }
         }
-        Ok(Intent { exchange: p.exchange.unwrap_or(Exchange::PopDex), market, action, usd: p.usd, leverage: p.leverage, from_model })
+        Ok(Intent { exchange: p.exchange, market, action, usd: p.usd, leverage: p.leverage, from_model })
     }
 }
 
@@ -185,6 +185,7 @@ mod tests {
         assert!(r.intent(parse("long btc 500"), "").await.unwrap_err().contains("above the $100 limit"));
         assert!(r.intent(parse("long btc eth 5"), "").await.unwrap_err().contains("two markets"));
         let i = r.intent(parse("long btc 10$ 3x"), "").await.unwrap();
-        assert_eq!((i.exchange, i.leverage, i.usd), (Exchange::PopDex, Some(3), Some(10.0)), "PopDEX is the default");
+        assert_eq!((i.exchange, i.leverage, i.usd), (None, Some(3), Some(10.0)), "no exchange named: the venue picks the default");
+        assert_eq!(r.intent(parse("long btc 10$ p"), "").await.unwrap().exchange, Some(Exchange::PopDex));
     }
 }

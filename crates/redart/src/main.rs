@@ -1,6 +1,5 @@
-//! `redart`: users link their X account and PopDEX wallet on the site, and each trade
-//! posted on X runs on the poster's own PopDEX account through their own agent, with
-//! redart's Builder fee. Mentions come from the official X API only: by default the
+//! `redart`: users link their X account and wallet on the site, and each trade posted on X
+//! `pd`, `popdex` or `*`) through their own agent, with redart's Builder fee. Mentions come from the official X API only: by default the
 //! Filtered Stream, which delivers only trade-like posts from ready users (chatter is never
 //! read or billed), with a catch-up search after drops. Axum serves the site, its API and
 //! `GET /health`.
@@ -12,7 +11,6 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
-use redart::accounts::Accounts;
 use redart::activity;
 use redart::config::{Config, ExecMode, ReplyMode, Source};
 use redart::crypto::{MasterKey, random_bytes};
@@ -29,6 +27,7 @@ use redart::state::ClaimLog;
 use redart::users::Users;
 use redart::web::{self, Site};
 use redart::xapi::{Since, XApi};
+use redart::xlogin::{self, XLogin};
 use redart_popdex::calls::BuilderFee;
 use redart_popdex::rest::{RestClient, shared_budget};
 use serde_json::{Value, json};
@@ -43,7 +42,6 @@ struct Shared {
 async fn health(State(s): State<Arc<Shared>>) -> Json<Value> {
     let h: Health = s.app.health.lock().expect("health lock").clone();
     Json(json!({
-        "ok": h.last_error.is_none(), "exec": s.exec, "reply": s.reply, "network": s.network,
         "stream_connected": h.stream_connected, "last_poll_ms": h.last_poll_ms, "last_error": h.last_error,
         "handled": h.handled, "last_handle_ms": h.last_handle_ms,
         "users": s.app.accounts.users.len(), "ready_users": s.app.accounts.ready(),
@@ -106,7 +104,7 @@ fn dispatcher(app: Arc<App>) -> tokio::sync::mpsc::Sender<MentionRef> {
 fn spawn_follow_users(app: Arc<App>, x: Arc<XApi>, book: Option<Arc<RuleBook>>, mut rules_for: Vec<String>) {
     tokio::spawn(async move {
         let changed = app.onboarding.changed.clone();
-        let fee_rate = app.onboarding.fee.as_ref().map(|f| f.rate_f64());
+        let terms = *app.accounts.terms();
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         let mut rules_ok = true;
         loop {
@@ -116,7 +114,7 @@ fn spawn_follow_users(app: Arc<App>, x: Arc<XApi>, book: Option<Arc<RuleBook>>, 
             }
             let ready = app.accounts.sync(now_ms());
             let Some(book) = &book else { continue };
-            let authors = app.accounts.users.tradeable(now_ms(), fee_rate);
+            let authors = app.accounts.users.tradeable(now_ms(), &terms);
             if rules_ok && authors == rules_for {
                 continue;
             }
@@ -202,28 +200,104 @@ fn spawn_poll(app: Arc<App>, every: Duration) {
     });
 }
 
+/// How often each exchange's market list is read again (a listing change needs no restart).
+const CATALOG_EVERY: Duration = Duration::from_secs(3_600);
+/// The wait before trying again after a failed read.
+const CATALOG_RETRY: Duration = Duration::from_secs(10);
+
+/// retrying every 10 s until it works, then again every hour; a failed refresh keeps the last
+/// good list. After the first load, the price feed follows the markets a post can name.
+    tokio::spawn(async move {
+        let mut following = false;
+        loop {
+            let wait = match client.meta().await {
+                Ok(universe) if markets.load(&universe) > 0 => {
+                    if !following {
+                        following = true;
+                    }
+                    CATALOG_EVERY
+                }
+                Ok(_) => {
+                    CATALOG_RETRY
+                }
+                Err(e) => {
+                    CATALOG_RETRY
+                }
+            };
+            tokio::time::sleep(wait).await;
+        }
+    });
+}
+
+/// The same for PopDEX: every futures market it lists (symbols and leverage tiers).
+fn spawn_popdex_markets(rest: RestClient, network: redart_popdex::Network, markets: Arc<Markets>, prices: PriceBook) {
+    tokio::spawn(async move {
+        let mut following = false;
+        loop {
+            let read = async { Ok::<_, String>((rest.symbols().await.map_err(|e| e.to_string())?, rest.futures_tiers().await.map_err(|e| e.to_string())?)) };
+            let wait = match read.await.and_then(|(symbols, tiers)| Markets::parse(&symbols, &tiers)) {
+                Ok(list) => {
+                    let n = markets.set(list);
+                    tracing::info!("PopDEX {}: {n} market(s) listed", network.name());
+                    if !following {
+                        prices.follow_popdex(network, &markets.symbols_for(&Market::KNOWN));
+                        following = true;
+                    }
+                    CATALOG_EVERY
+                }
+                Err(e) => {
+                    tracing::warn!("could not read PopDEX's markets ({e}); keeping the last list, retrying in 10 s");
+                    CATALOG_RETRY
+                }
+            };
+            tokio::time::sleep(wait).await;
+        }
+    });
+}
+
+/// USDC of perps account value in it).
+    let who = builder.unwrap_or(alloy_primitives::Address::ZERO);
+    tokio::spawn(async move {
+        if let (Some(b), Some(state)) = (builder, client.warm(who, 2).await) {
+            if state.account_value < 100.0 {
+                tracing::warn!(
+                    state.account_value
+                );
+            } else {
+            }
+        }
+        client.keep_warm(who, 2, Duration::from_secs(20)).await.ok();
+    });
+}
+
 #[tokio::main]
 async fn main() -> Result<(), String> {
     // plain text when the output is a file or `docker logs`, colors on a terminal
     let colors = std::io::IsTerminal::is_terminal(&std::io::stdout());
     tracing_subscriber::fmt().with_ansi(colors).with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
     let cfg = Config::from_env()?;
-    let mut markets = Markets::load(&cfg.markets_file)?;
-    markets.raise_min(cfg.min_trade_usd);
+    // every market each exchange lists, read from its API in the background
+    let markets = Arc::new(Markets::new(cfg.min_trade_usd));
     let x = Arc::new(XApi::new(&cfg.x_base, cfg.x_credentials.clone(), cfg.x_bearer.as_ref().map(|b| b.0.clone()))?);
     let bot_user_id = bot_account(&x, &cfg).await?;
-    let symbols: Vec<&str> = Market::ALL.iter().map(|m| m.symbol()).collect();
-    let prices = PriceBook::spawn(cfg.network, &symbols);
+    let prices = PriceBook::new("PopDEX");
     let master = Arc::new(MasterKey::from_hex(&cfg.master_key.0)?);
     let users = Arc::new(Users::open(&cfg.users_file, &cfg.audit_file)?);
-    let fee_rate = cfg.fee.as_ref().map(|f| f.rate_f64());
     // one PopDEX request budget for this IP, shared by onboarding and every user's venue
     let budget = shared_budget(700);
     let rest = RestClient::new(cfg.network, budget.clone()).map_err(|e| e.to_string())?;
-    let onboarding =
-        Arc::new(Onboarding::new(users.clone(), master.clone(), rest, cfg.network, cfg.fee.clone(), &cfg.bot_handle, cfg.agent_days, cfg.linkers.clone()));
+    spawn_popdex_markets(RestClient::new(cfg.network, budget.clone()).map_err(|e| e.to_string())?, cfg.network, markets.clone(), prices.clone());
+    let mut onboarding =
+        Onboarding::new(users.clone(), master.clone(), rest, cfg.network, cfg.fee.clone(), &cfg.bot_handle, cfg.agent_days, cfg.linkers.clone());
+        Some(h) => {
+            if cfg.exec_mode == ExecMode::Live && !gate.is_unlocked() {
+            }
+        }
+        None => None,
+    };
+    let onboarding = Arc::new(onboarding);
     let order_fee = cfg.fee.as_ref().map(|f| BuilderFee { builder: f.builder, rate: f.rate_fixed });
-    let accounts = Arc::new(Accounts::new(cfg.exec_mode, cfg.network, prices, master, users.clone(), order_fee, fee_rate, cfg.paper_balance_usd, budget));
+    let popdex_side = PopdexSide { network: cfg.network, markets, prices, fee: order_fee, budget };
     // every ready user's venue is warm before the first mention is read
     let ready = accounts.sync(now_ms());
     let model = cfg.model_url.as_deref().map(|u| ModelClient::new(u, cfg.model_min_confidence)).transpose()?;
@@ -237,7 +311,6 @@ async fn main() -> Result<(), String> {
         resolver: Resolver { model, max_trade_usd: cfg.max_trade_usd, max_leverage: cfg.max_leverage },
         accounts,
         onboarding: onboarding.clone(),
-        markets,
         replier: Replier::new(cfg.reply_mode, x.clone()),
         claims: Mutex::new(claims),
         health: Mutex::new(Health::default()),
@@ -253,7 +326,6 @@ async fn main() -> Result<(), String> {
         network: cfg.network.name(),
     });
     tracing::info!(
-        "redart: @{} ({bot_user_id}) | mentions {} | exec {} on {} | replies {} | fee {} | min ${} | {} user(s), {ready} ready | site {}",
         cfg.bot_handle,
         match cfg.source {
             Source::Filtered => "Filtered Stream + catch-up search".to_string(),
@@ -263,7 +335,9 @@ async fn main() -> Result<(), String> {
         shared.exec,
         shared.network,
         shared.reply,
-        cfg.fee.as_ref().map_or("none".to_string(), |f| format!("{} per fill", f.rate)),
+        format!(
+            cfg.fee.as_ref().map_or("none".to_string(), |f| format!("{} per fill", f.rate))
+        ),
         cfg.min_trade_usd,
         users.len(),
         cfg.public_url,
@@ -271,8 +345,10 @@ async fn main() -> Result<(), String> {
 
     match (cfg.source, cfg.x_bearer.as_ref().map(|b| b.0.clone())) {
         (Source::Filtered, Some(bearer)) => {
-            let book = Arc::new(RuleBook::new(&cfg.bot_handle));
-            let authors = users.tradeable(now_ms(), fee_rate);
+            // with the local model on, a post missing its action or market is still read, for the model to fill
+            let need = if cfg.model_url.is_some() { filtered::Match::Either } else { filtered::Match::ActionAndMarket };
+            let book = Arc::new(RuleBook::new(&cfg.bot_handle, need));
+            let authors = users.tradeable(now_ms(), app.accounts.terms());
             let rules_for = match book.refresh(&x, &authors).await {
                 Ok(_) => authors,
                 Err(e) => {
@@ -311,8 +387,16 @@ async fn main() -> Result<(), String> {
         "max_leverage": cfg.max_leverage,
         "agent_days": cfg.agent_days,
         "exec": shared.exec,
+        "default_venue": app.accounts.terms().default_venue().name(),
+            "network": h.network.name(),
+            "api": h.network.api_url(),
+            "fee": h.fee.map(|f| json!({"rate": f.rate(), "builder": format!("{:#x}", f.address)})),
+        })),
     });
-    let site = Arc::new(Site::new(onboarding, &secret, &cfg.public_url, site_config).trust_proxy(cfg.trust_proxy));
+    let x_login =
+        Arc::new(XLogin::new(&cfg.x_base, xlogin::AUTHORIZE_URL, &cfg.x_client_id, &cfg.x_client_secret.0, &format!("{}/api/x/callback", cfg.public_url))?);
+    tracing::info!("Connect X returns to {} (register it as a callback URL in the X app)", x_login.redirect_uri());
+    let site = Arc::new(Site::new(onboarding, x_login, &secret, &cfg.public_url, site_config).trust_proxy(cfg.trust_proxy));
     let router = Router::new().route("/health", get(health)).with_state(shared).merge(web::router(site));
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.map_err(|e| e.to_string())?;
     tracing::info!("site on {} (listening on {})", cfg.public_url, cfg.bind);

@@ -1,7 +1,6 @@
 //! The MVP flow end to end against a stand-in for the X API (which re-checks every OAuth
-//! signature and Bearer token, and streams events in chunks), PopDEX's REST and the model
-//! sidecar, with PopDEX paper execution on fixed prices. Every trader is a user who finished
-//! onboarding: X linked, their own agent sealed and active, the Builder fee authorized.
+//! sidecar, with paper execution on fixed prices unless a test says live. Every trader is a
+//! user who finished onboarding: X linked, their own agents sealed and active, the Builder
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
@@ -10,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use alloy_primitives::{Address, Bytes};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use axum::body::Body;
@@ -19,12 +18,12 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use redart::accounts::Accounts;
 use redart::activity;
+use redart::command::Exchange;
 use redart::config::{ExecMode, ReplyMode};
 use redart::crypto::{MasterKey, agent_aad};
 use redart::filtered::{self, RuleBook};
-use redart::markets::{MarketInfo, Markets};
+use redart::markets::{Market, MarketInfo, Markets};
 use redart::mentions::{MentionRef, SNOWFLAKE_EPOCH_MS, format_time, parse_time, snowflake_secs};
 use redart::oauth1::{self, Credentials};
 use redart::onboarding::{Fee, Linkers, Onboarding};
@@ -35,8 +34,8 @@ use redart::reply::Replier;
 use redart::resolve::{ModelClient, Resolver};
 use redart::state::ClaimLog;
 use redart::users::{Agent, AgentStatus, Users, XLink};
-use redart::venues::popdex::PopdexPaper;
-use redart::venues::{Fill, Venue};
+use redart::venues::paper::Paper;
+use redart::venues::{Fill, Spec, Venue};
 use redart::web::{self, Site};
 use redart::xapi::{Since, XApi};
 use redart_popdex::Network;
@@ -55,6 +54,43 @@ const MASTER: [u8; 32] = [7; 32];
 
 fn fee() -> Fee {
     Fee { builder: BUILDER.parse().unwrap(), rate: "0.001".into(), rate_fixed: dec_to_u256("0.001").unwrap() }
+}
+
+}
+
+    let a = |name: &str, sz: u32, lev: u32| AssetMeta { name: name.into(), sz_decimals: sz, max_leverage: lev, delisted: false, only_isolated: false };
+    vec![a("SOL", 2, 10), a("APT", 2, 3), a("ATOM", 2, 10), a("BTC", 5, 40), a("ETH", 4, 25)]
+}
+
+/// PopDEX's catalog for the four markets a post can name (specs as PopDEX lists them).
+fn popdex_markets() -> Markets {
+    let m = |t: &str, symbol: &str, id: u16, tick: f64, lot: f64, lev: u32| MarketInfo {
+        market: Market::new(t),
+        symbol: symbol.into(),
+        symbol_id: id,
+        tick,
+        lot,
+        min_qty: lot,
+        min_notional: 10.0,
+        max_leverage: lev,
+    };
+    let markets = Markets::new(15.0);
+    markets.set(vec![
+        m("BTC", "BTCUSDT", 20000, 1.0, 0.0001, 100),
+        m("ETH", "ETHUSDT", 20001, 0.1, 0.001, 100),
+        m("US500", "US500USDT", 21005, 0.1, 0.0001, 20),
+        m("TECH100", "TECH100USDT", 21006, 1.0, 0.0001, 20),
+    ]);
+    markets
+}
+
+    Arc::new(m)
+}
+
+    let now = redart_popdex::ws::now_ms();
+    prices.set("BTC", 60_000.0, 60_010.0, now);
+    prices.set("ETH", 3_000.0, 3_001.0, now);
+    prices
 }
 
 /// The wallet a test X account trades.
@@ -101,6 +137,11 @@ struct Mock {
     /// PopDEX REST: agents and authorized Builders per wallet
     pd_agents: HashMap<String, Vec<Value>>,
     pd_builders: HashMap<String, Vec<Value>>,
+    /// "Connect X": the PKCE challenge and redirect the next token exchange must match
+    oauth: Option<(String, String)>,
+    revoked: Vec<String>,
+    /// positions per user (coin -> signed size), leverage updates (user, asset, leverage), and
+    /// every order as sent
 }
 
 type S = Arc<Mutex<Mock>>;
@@ -180,8 +221,49 @@ async fn x_reply(State(s): State<S>, headers: HeaderMap, Json(body): Json<Value>
     Json(json!({"data": {"id": id, "text": body["text"]}})).into_response()
 }
 
+/// The form fields of an `application/x-www-form-urlencoded` body.
+fn form(body: &str) -> HashMap<String, String> {
+    body.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (oauth1::decode(k).unwrap(), oauth1::decode(v).unwrap())).collect()
+}
+
+const CLIENT_BASIC: &str = "Basic Y2lkOmNzZWNyZXQ="; // base64("cid:csecret")
+
+async fn oauth_token(State(s): State<S>, headers: HeaderMap, body: String) -> Response {
+    let m = s.lock().unwrap();
+    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(CLIENT_BASIC) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized_client"}))).into_response();
+    }
+    let f = form(&body);
+    let Some((challenge, redirect)) = m.oauth.clone() else { return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_request"}))).into_response() };
+    let ok = f.get("grant_type").map(String::as_str) == Some("authorization_code")
+        && f.get("code").map(String::as_str) == Some("good-code")
+        && f.get("redirect_uri") == Some(&redirect)
+        && f.get("code_verifier").is_some_and(|v| redart::xlogin::challenge(v) == challenge);
+    if !ok {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_request", "error_description": "Value passed for the authorization code was invalid."})),
+        )
+            .into_response();
+    }
+    Json(json!({"token_type": "bearer", "expires_in": 7200, "access_token": "user-token", "scope": "tweet.read users.read"})).into_response()
+}
+
+async fn oauth_revoke(State(s): State<S>, headers: HeaderMap, body: String) -> Response {
+    let mut m = s.lock().unwrap();
+    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(CLIENT_BASIC) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized_client"}))).into_response();
+    }
+    m.revoked.push(form(&body).get("token").cloned().unwrap_or_default());
+    Json(json!({"revoked": true})).into_response()
+}
+
 async fn me(State(s): State<S>, headers: HeaderMap) -> Response {
     let m = s.lock().unwrap();
+    // a user who connected X on the site, with the token from the code exchange
+    if headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer user-token") {
+        return Json(json!({"data": {"id": "555", "name": "Carol", "username": "carol"}})).into_response();
+    }
     if !signed(&m, "GET", "/2/users/me", &[], &headers) {
         return unauthorized();
     }
@@ -274,12 +356,14 @@ async fn change_rules(State(s): State<S>, headers: HeaderMap, Json(body): Json<V
 
 /// A rough stand-in for X's matching: the bot is mentioned, the author is in a `from:`, and a
 /// trade word is in the text.
+/// Roughly what X does with a rule: `(long OR short OR close) (btc OR ...)` needs a word from
+/// each group, `(long OR ... OR btc ...)` one word.
 fn rule_matches(query: &str, author: &str, text: &str) -> bool {
-    let words = ["long", "short", "close", "btc", "eth"];
+    let (actions, markets) = (["long", "short", "close"], ["btc", "eth"]);
     let t = text.to_lowercase();
-    (query.contains(&format!("from:{author} ")) || query.contains(&format!("from:{author})")))
-        && t.contains("@pinbot")
-        && t.split_whitespace().any(|w| words.contains(&w))
+    let has = |set: &[&str]| t.split_whitespace().any(|w| set.contains(&w));
+    let words = if query.contains("(long OR short OR close) (") { has(&actions) && has(&markets) } else { has(&actions) || has(&markets) };
+    (query.contains(&format!("from:{author} ")) || query.contains(&format!("from:{author})"))) && t.contains("@pinbot") && words
 }
 
 async fn search_recent(State(s): State<S>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
@@ -319,6 +403,119 @@ async fn decide(State(s): State<S>, Json(body): Json<Value>) -> Response {
     Json(Value::Object(out)).into_response()
 }
 
+
+    Json(json!({"status": "ok", "response": response})).into_response()
+}
+
+    Json(json!({"status": "err", "response": msg})).into_response()
+}
+
+    let m = s.lock().unwrap();
+    let user = b["user"].as_str().unwrap_or("").to_lowercase();
+    match b["type"].as_str() {
+        Some("meta") => {
+            let universe: Vec<Value> =
+            Json(json!({"universe": universe})).into_response()
+        }
+        Some("clearinghouseState") => {
+            let positions: Vec<Value> = m
+                .get(&user)
+                .into_iter()
+                .flatten()
+                .filter(|(_, q)| q.abs() > 0.0)
+                .map(|(coin, q)| {
+                    let asset = if coin == "BTC" { 3 } else { 4 };
+                    json!({"type": "oneWay", "position": {"coin": coin, "szi": float_to_wire(*q).unwrap(), "leverage": {"type": "cross", "value": lev}}})
+                })
+                .collect();
+            Json(json!({"marginSummary": {"accountValue": "1000.0"}, "withdrawable": "1000.0", "assetPositions": positions})).into_response()
+        }
+        Some("extraAgents") => {
+            Json(json!(list)).into_response()
+        }
+        _ => (StatusCode::UNPROCESSABLE_ENTITY, "Failed to deserialize the JSON body").into_response(),
+    }
+}
+
+fn u256(v: &Value) -> U256 {
+    U256::from_str_radix(v.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+}
+
+    let chain = u64::from_str_radix(a["signatureChainId"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+    let nonce = a["nonce"].as_u64().unwrap();
+    match a["type"].as_str().unwrap() {
+        "approveAgent" => {
+        }
+        "approveBuilderFee" => {
+        }
+        other => panic!("not a user-signed action: {other}"),
+    }
+}
+
+    let a = &b["action"];
+    let nonce = b["nonce"].as_u64().unwrap();
+    let sig = Sig { r: u256(&b["signature"]["r"]), s: u256(&b["signature"]["s"]), v: b["signature"]["v"].as_u64().unwrap() as u8 };
+    let mut m = s.lock().unwrap();
+    match a["type"].as_str().unwrap() {
+        kind @ ("approveAgent" | "approveBuilderFee") => {
+            }
+            assert_eq!(ua.nonce(), nonce, "the request's nonce is the action's");
+            let signer = format!("{:#x}", sig.recover(ua.signing_hash()).unwrap());
+            if kind == "approveAgent" {
+                let full = a["agentName"].as_str().unwrap();
+                let (name, until) = full.split_once(" valid_until ").map_or((full, i64::MAX), |(n, v)| (n, v.parse().unwrap()));
+                // an approval under a name another agent has replaces it
+                list.retain(|x| x.0 != name);
+                list.push((name.to_string(), a["agentAddress"].as_str().unwrap().to_lowercase(), until));
+            } else {
+                let pct: f64 = a["maxFeeRate"].as_str().unwrap().trim_end_matches('%').parse().unwrap();
+            }
+        }
+        kind @ ("order" | "updateLeverage") => {
+            let wire = if kind == "updateLeverage" {
+            } else {
+                let o = &a["orders"][0];
+                assert_eq!(o["t"]["limit"]["tif"], "Ioc");
+                let ioc = Ioc {
+                    asset: o["a"].as_u64().unwrap() as u32,
+                    is_buy: o["b"].as_bool().unwrap(),
+                    px: o["p"].as_str().unwrap().into(),
+                    sz: o["s"].as_str().unwrap().into(),
+                    reduce_only: o["r"].as_bool().unwrap(),
+                };
+                let builder = a.get("builder").map(|b| Builder { address: b["b"].as_str().unwrap().parse().unwrap(), tenths_bp: b["f"].as_u64().unwrap() });
+            };
+            let agent = format!("{:#x}", sig.recover(agent_digest(action_hash(&wire, None, nonce, None), false)).unwrap());
+            };
+            if kind == "updateLeverage" {
+            }
+            let o = &a["orders"][0];
+            let f = a["builder"]["f"].as_u64().unwrap_or(0);
+                return status(json!({"error": "Builder fee has not been approved."}));
+            }
+            let (coin, bid, ask) = match o["a"].as_u64().unwrap() {
+                3 => ("BTC", 60_000.0, 60_010.0),
+                4 => ("ETH", 3_000.0, 3_001.0),
+                other => panic!("asset {other}"),
+            };
+            let buy = o["b"].as_bool().unwrap();
+            let px: f64 = o["p"].as_str().unwrap().parse().unwrap();
+            let mut sz: f64 = o["s"].as_str().unwrap().parse().unwrap();
+            if (buy && px < ask) || (!buy && px > bid) {
+                return status(json!({"error": format!("Order could not immediately match against any resting orders. asset={}", o["a"])}));
+            }
+            if o["r"].as_bool().unwrap() {
+                if held == 0.0 || (held > 0.0) == buy {
+                    return status(json!({"error": "Reduce only order would increase position."}));
+                }
+                sz = sz.min(held.abs());
+            }
+            let signed = if buy { sz } else { -sz };
+            let fill = if buy { ask } else { bid };
+        }
+    }
+}
+
 async fn rig(balance: f64, claims: &Path) -> (Arc<App>, S) {
     rig_with(None, balance, &[ANA], claims).await
 }
@@ -346,6 +543,8 @@ async fn serve() -> (String, S) {
         .route("/2/tweets/search/stream/rules", get(list_rules).post(change_rules))
         .route("/2/tweets/search/recent", get(search_recent))
         .route("/decide", post(decide))
+        .route("/2/oauth2/token", post(oauth_token))
+        .route("/2/oauth2/revoke", post(oauth_revoke))
         .route("/api/v1/account/{w}/agents", get(pd_agents))
         .route("/api/v1/account/{w}/authorized-builders", get(pd_builders))
         .with_state(s.clone());
@@ -353,26 +552,25 @@ async fn serve() -> (String, S) {
     (base, s)
 }
 
-/// Writes a user who finished onboarding: X linked, an active agent with a real sealed key,
-/// and the fee authorized at our rate.
+/// An active agent with a real key, sealed to `role`.
+fn active_agent(master: &MasterKey, wallet: &str, role: &str) -> Agent {
+    let now = redart_popdex::ws::now_ms();
+    let key = PrivateKeySigner::random();
+    let address = format!("{:#x}", key.address());
+    let sealed = master.seal(key.to_bytes().as_slice(), &agent_aad(wallet, &address, role)).unwrap();
+    Agent { address, sealed: Some(sealed), status: AgentStatus::Active, created_ms: now, expires_at_ms: now + 30 * 86_400_000, replaces: None }
+}
+
+/// Writes a user who finished onboarding on both venues: X linked, an active agent with a
+/// real sealed key on each, and both fees authorized at our rate.
 fn make_ready(users: &Users, master: &MasterKey, x_user_id: &str, handle: &str) {
     let now = redart_popdex::ws::now_ms();
     let wallet = wallet_of(x_user_id);
-    let key = PrivateKeySigner::random();
-    let agent = format!("{:#x}", key.address());
-    let sealed = master.seal(key.to_bytes().as_slice(), &agent_aad(&wallet, &agent, "trading")).unwrap();
     users
         .update(&wallet, now, |all, w| {
             let u = all.get_mut(w).unwrap();
             u.x = Some(XLink { user_id: x_user_id.into(), handle: handle.into(), at_ms: now });
-            u.agent = Some(Agent {
-                address: agent,
-                sealed: Some(sealed),
-                status: AgentStatus::Active,
-                created_ms: now,
-                expires_at_ms: now + 30 * 86_400_000,
-                replaces: None,
-            });
+            u.agent = Some(pd);
             u.builder_cap = Some("0.001".into());
             Ok(())
         })
@@ -385,11 +583,16 @@ fn side_file(claims: &Path, ext: &str) -> PathBuf {
     p
 }
 
-/// The app with `authors` onboarded and their paper venues warm; `venue` replaces them all.
+/// The app with `authors` onboarded and their paper venues warm; `venue` replaces each
+/// author's venue on its exchange.
 async fn rig_with(venue: Option<Arc<dyn Venue>>, balance: f64, authors: &[&str], claims: &Path) -> (Arc<App>, S) {
+    rig_full(ExecMode::Paper, venue, balance, authors, claims).await
+}
+
+/// is open); nobody here is ready on PopDEX in live mode.
+async fn rig_full(mode: ExecMode, venue: Option<Arc<dyn Venue>>, balance: f64, authors: &[&str], claims: &Path) -> (Arc<App>, S) {
     let (base, s) = serve().await;
-    let mut markets = Markets::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/markets.toml")).unwrap();
-    markets.raise_min(15.0);
+    let markets = popdex_markets();
     let x = Arc::new(XApi::new(&base, creds(), Some(BEARER.into())).unwrap());
     let master = Arc::new(MasterKey::from_bytes(&MASTER).unwrap());
     let users = Arc::new(Users::open(&side_file(claims, "users.json"), &side_file(claims, "audit.log")).unwrap());
@@ -397,19 +600,17 @@ async fn rig_with(venue: Option<Arc<dyn Venue>>, balance: f64, authors: &[&str],
         make_ready(&users, &master, a, &format!("user{a}"));
     }
     let rest = RestClient::with_base(&base, shared_budget(700)).unwrap();
-    let onboarding = Arc::new(Onboarding::new(users.clone(), master.clone(), rest, Network::Testnet, Some(fee()), "pinbot", 30, Linkers::Anyone));
+    let onboarding = Arc::new(
+        }),
+    );
     let f = fee();
-    let accounts = Arc::new(Accounts::new(
-        ExecMode::Paper,
-        Network::Testnet,
-        prices(),
-        master,
-        users,
-        Some(BuilderFee { builder: f.builder, rate: f.rate_fixed }),
-        Some(0.001),
-        balance,
-        shared_budget(700),
-    ));
+    let popdex = PopdexSide {
+        network: Network::Testnet,
+        markets: Arc::new(markets),
+        prices: prices(),
+        fee: Some(BuilderFee { builder: f.builder, rate: f.rate_fixed }),
+        budget: shared_budget(700),
+    };
     assert_eq!(accounts.sync(redart_popdex::ws::now_ms()), authors.len(), "every onboarded user is warm");
     if let Some(v) = venue {
         for a in authors {
@@ -425,7 +626,6 @@ async fn rig_with(venue: Option<Arc<dyn Venue>>, balance: f64, authors: &[&str],
         resolver: Resolver { model: Some(ModelClient::new(&base, 0.85).unwrap()), max_trade_usd: 100.0, max_leverage: 20 },
         accounts,
         onboarding,
-        markets,
         replier: Replier::new(ReplyMode::Post, x),
         claims: Mutex::new(ClaimLog::open(claims).unwrap()),
         health: Mutex::new(Health::default()),
@@ -479,14 +679,14 @@ async fn mention_to_reply_for_the_spec_examples() {
     let first = add(&s, 1, ANA, "@pinbot open long 10x btc 20$", 5);
     add(&s, 2, ANA, "@pinbot short eth 50 PD", 4);
     add(&s, 4, STRANGER, "@pinbot long btc 20$", 2);
-    let last = add(&s, 5, ANA, "@pinbot close btc", 1);
-    assert_eq!(app.poll_once().await, 4, "the stranger's post is not handled");
+    add(&s, 5, ANA, "@pinbot long eth 20$ vl", 2);
+    let last = add(&s, 6, ANA, "@pinbot close eth *", 1);
+    assert_eq!(app.poll_once().await, 5, "the stranger's post is not handled");
 
     let r = replies(&s);
-    assert_eq!(r.len(), 4);
-    assert_eq!(r[0], (first.clone(), "Long BTC $20.00 at 10x on PopDEX paper: bought 0.0003 at ~60,010.".into()));
+    assert_eq!(r.len(), 5);
     assert_eq!(r[1].1, "Short ETH $50.00 at 1x on PopDEX paper: sold 0.016 at ~3,000.");
-    assert_eq!(r[3].1, "Closed BTC on PopDEX paper: sold 0.0003 at ~60,000.");
+    assert_eq!(r[4].1, "Closed ETH on PopDEX paper: bought 0.016 at ~3,001.", "* is PopDEX");
 
     // the first read starts at a time, the next from the newest id seen
     assert_eq!(app.poll_once().await, 0);
@@ -511,7 +711,6 @@ async fn implied_leverage_and_refusals() {
     add(&s, 3, ANA, "long btc 50$ 50x", 1);
     app.poll_once().await;
     let r = replies(&s);
-    assert_eq!(r[0].1, "Long BTC $50.00 at 5x (implied by size over balance) on PopDEX paper: bought 0.0008 at ~60,010.");
     assert!(r[1].1.starts_with("Not executed: $100.00 on $"), "{}", r[1].1);
     assert!(r[1].1.contains("above the 20x limit"), "{}", r[1].1);
     assert_eq!(r[2].1, "Not executed: 50x is above the 20x limit.");
@@ -532,7 +731,6 @@ async fn the_model_only_fills_a_missing_action_or_market_when_sure() {
     add(&s, 3, ANA, "long btc eth 20$", 1);
     app.poll_once().await;
     let r = replies(&s);
-    assert!(r[0].1.starts_with("Long BTC $20.00 at 1x on PopDEX paper"), "{}", r[0].1);
     assert!(r[1].1.starts_with("Not executed: I could not tell"), "low confidence is not used: {}", r[1].1);
     assert!(r[2].1.contains("two markets"), "a conflict never goes to the model: {}", r[2].1);
     let _ = std::fs::remove_file(&claims);
@@ -555,16 +753,29 @@ async fn a_post_is_read_by_id_only_when_it_may_have_been_cut_short() {
     assert_eq!(app.dispatch(pushed(&id, ANA, "@pinbot short eth")).await.unwrap().unwrap(), "Short ETH $50.00 at 1x on PopDEX paper: sold 0.016 at ~3,000.");
     assert_eq!(reads(&s), 1);
 
-    // a post X cannot find falls back to the delivered text
-    let r = app.dispatch(pushed(&snowflake(3, 1), ANA, "@pinbot short btc")).await.unwrap().unwrap();
-    assert!(r.starts_with("Not executed"), "{r}");
+    // the full text names two exchanges: claimed, never executed, never answered
+    let id = add(&s, 5, ANA, "@pinbot short eth", 1);
+    let before = replies(&s).len();
+    assert_eq!(app.dispatch(pushed(&id, ANA, "@pinbot short eth")).await.unwrap(), Some(String::new()));
+    assert_eq!(replies(&s).len(), before, "no reply");
     assert_eq!(reads(&s), 2);
+    s.lock().unwrap().post_override = None;
 
-    // the poll asks for the full text already, so an incomplete command there is not re-read
+    // a post X cannot find falls back to the delivered text: here an open with no size,
+    // claimed and never answered
+    let before = replies(&s).len();
+    assert_eq!(app.dispatch(pushed(&snowflake(3, 1), ANA, "@pinbot short btc")).await.unwrap(), Some(String::new()));
+    assert_eq!(reads(&s), 3);
+    // a refused try with its size still gets the reason
+    let r = app.dispatch(pushed(&snowflake(6, 1), ANA, "@pinbot short btc 5000$")).await.unwrap().unwrap();
+    assert!(r.contains("above the $100 limit"), "{r}");
+
+    // the poll asks for the full text already, so an open with no size there is not re-read
+    // or answered at all
     add(&s, 4, ANA, "@pinbot short eth", 1);
-    app.poll_once().await;
-    assert_eq!(reads(&s), 2);
-    assert!(replies(&s).last().unwrap().1.starts_with("Not executed"));
+    assert_eq!(app.poll_once().await, 0, "not claimed");
+    assert_eq!(reads(&s), 3);
+    assert_eq!(replies(&s).len(), before + 1, "only the refused try with a size was answered");
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -596,21 +807,27 @@ async fn a_rate_limited_poll_waits_for_the_reset() {
 }
 
 /// Paper execution that takes `delay` per order, to make parallel work visible.
-struct Slow(PopdexPaper, Duration);
+struct Slow(Paper, Duration);
 
 #[async_trait::async_trait]
 impl Venue for Slow {
     fn label(&self) -> &'static str {
-        "PopDEX paper"
+        self.0.label()
+    }
+    fn exchange(&self) -> Exchange {
+        self.0.exchange()
+    }
+    fn spec(&self, m: &Market) -> Result<Spec, String> {
+        self.0.spec(m)
     }
     async fn available_usd(&self) -> Result<f64, String> {
         self.0.available_usd().await
     }
-    async fn open(&self, m: &MarketInfo, side: i8, usd: f64, leverage: u32) -> Result<Fill, String> {
+    async fn open(&self, m: &Market, side: i8, usd: f64, leverage: u32) -> Result<Fill, String> {
         tokio::time::sleep(self.1).await;
         self.0.open(m, side, usd, leverage).await
     }
-    async fn close(&self, m: &MarketInfo) -> Result<Fill, String> {
+    async fn close(&self, m: &Market) -> Result<Fill, String> {
         tokio::time::sleep(self.1).await;
         self.0.close(m).await
     }
@@ -619,7 +836,7 @@ impl Venue for Slow {
 #[tokio::test]
 async fn authors_run_in_parallel_and_each_in_order() {
     let claims = temp("parallel");
-    let venue: Arc<dyn Venue> = Arc::new(Slow(PopdexPaper::new(prices(), 1_000.0), Duration::from_millis(300)));
+    let venue: Arc<dyn Venue> =
     let (app, s) = rig_with(Some(venue), 1_000.0, &[ANA, "222"], &claims).await;
     add(&s, 1, ANA, "long btc 20$", 4);
     add(&s, 2, "222", "long eth 30$", 3);
@@ -707,8 +924,6 @@ async fn the_activity_stream_pushes_mentions_through_the_whole_flow() {
 
     assert_eq!(handled.iter().filter(|r| r.is_some()).count(), 2, "the repeat, the stranger, the repost and the bio change do nothing: {handled:?}");
     let r = replies(&s);
-    assert_eq!(r[0], (id, "Long BTC $20.00 at 1x on PopDEX paper: bought 0.0003 at ~60,010.".into()));
-    assert_eq!(r[1], (reply_id, "Closed BTC on PopDEX paper: sold 0.0003 at ~60,000.".into()));
     assert_eq!(s.lock().unwrap().post_reads, 0, "complete commands are not read again");
     let _ = std::fs::remove_file(&claims);
 }
@@ -718,7 +933,14 @@ async fn chatter_gets_no_reply_no_second_read_no_model_and_no_claim() {
     let claims = temp("chatter");
     let (app, s) = rig(1_000.0, &claims).await;
     let id = snowflake(1, 1);
-    for text in ["@pinbot gm", "@pinbot thanks!", "@pinbot btc to the moon", "@pinbot how do I start?", "@pinbot what is 50x?"] {
+    for text in [
+        "@pinbot gm",
+        "@pinbot thanks!",
+        "@pinbot btc to the moon",
+        "@pinbot how do I start?",
+        "@pinbot what is 50x?",
+        "@pinbot short eth 30 * bk",
+    ] {
         assert_eq!(app.dispatch(pushed(&id, ANA, text)).await.unwrap(), None, "{text}");
     }
     assert!(replies(&s).is_empty());
@@ -726,7 +948,12 @@ async fn chatter_gets_no_reply_no_second_read_no_model_and_no_claim() {
         let m = s.lock().unwrap();
         (m.post_reads, m.model_calls)
     };
-    assert_eq!((reads, model_calls), (0, 0), "chatter is never read again or sent to the model");
+    for text in ["@pinbot long btc", "@pinbot short eth p 3x"] {
+        let mut whole = pushed(&id, ANA, text);
+        whole.full_text = true;
+        assert_eq!(app.dispatch(whole).await.unwrap(), None, "the whole post, and no size: no reply: {text}");
+    }
+    assert_eq!((reads, model_calls), (0, 0), "chatter, posts naming two exchanges and opens with no size are never read again, sent to the model or answered");
     // not claimed: the same post, read in full from another source, is still handled
     let mut full = pushed(&id, ANA, "@pinbot gm, long btc 20$");
     full.full_text = true;
@@ -743,8 +970,11 @@ async fn filtered_stream_rules_are_kept_in_sync() {
         m.rules.push(("old".into(), "@pinbot long (from:1)".into(), Some(filtered::TAG.into())));
         m.rules.push(("theirs".into(), "#something".into(), Some("another use".into())));
     }
-    let wanted: Vec<(String, String)> =
-        filtered::rules("pinbot", &[ANA.to_string(), "222".to_string()]).unwrap().into_iter().map(|r| (r, filtered::TAG.to_string())).collect();
+    let wanted: Vec<(String, String)> = filtered::rules("pinbot", &[ANA.to_string(), "222".to_string()], filtered::Match::ActionAndMarket)
+        .unwrap()
+        .into_iter()
+        .map(|r| (r, filtered::TAG.to_string()))
+        .collect();
     assert_eq!(wanted.len(), 1);
     let ids = filtered::sync(&x, &wanted).await.unwrap();
     let rules = s.lock().unwrap().rules.clone();
@@ -754,14 +984,14 @@ async fn filtered_stream_rules_are_kept_in_sync() {
     assert_eq!(filtered::sync(&x, &wanted).await.unwrap(), ids);
     assert_eq!(s.lock().unwrap().rule_changes.len(), 2, "one add and one delete, the first time only");
 
-    // the book follows the users: the link rule always, a trade rule once someone can trade
-    let book = RuleBook::new("pinbot");
+    // the book follows the users: a trade rule once someone can trade, none before
+    let book = RuleBook::new("pinbot", filtered::Match::ActionAndMarket);
     book.refresh(&x, &[]).await.unwrap();
-    assert_eq!(book.queries(), [filtered::link_rule("pinbot")], "nobody ready: only link posts get through");
+    assert!(book.queries().is_empty(), "nobody ready: nothing is delivered at all");
     book.refresh(&x, &["555".to_string()]).await.unwrap();
-    assert!(book.queries()[1].contains("from:555"));
+    assert!(book.queries()[0].contains("from:555"));
     let rules = s.lock().unwrap().rules.clone();
-    assert!(rules.iter().all(|r| r.0 == "theirs" || r.1 == book.queries()[0] || r.1 == book.queries()[1]), "the earlier trade rule is gone: {rules:?}");
+    assert!(rules.iter().all(|r| r.0 == "theirs" || r.1 == book.queries()[0]), "the earlier trade rule is gone: {rules:?}");
 }
 
 #[tokio::test]
@@ -770,7 +1000,7 @@ async fn the_filtered_stream_delivers_trades_and_a_search_catches_up_after_a_dro
     let (app, s) = rig(1_000.0, &claims).await;
     let base = s.lock().unwrap().base.clone();
     let x = XApi::new(&base, creds(), Some(BEARER.into())).unwrap();
-    let book = Arc::new(RuleBook::new("pinbot"));
+    let book = Arc::new(RuleBook::new("pinbot", filtered::Match::ActionAndMarket));
     book.refresh(&x, &[ANA.to_string()]).await.unwrap();
     let queries = book.queries();
     let rule = s.lock().unwrap().rules.iter().find(|r| r.2.as_deref() == Some(filtered::TAG)).unwrap().0.clone();
@@ -795,7 +1025,6 @@ async fn the_filtered_stream_delivers_trades_and_a_search_catches_up_after_a_dro
     }
     assert!(matches!(runner.await.unwrap(), Stop::Refused(e) if e.contains("401")));
     assert_eq!(handled.len(), 1, "a post only another rule matched is not ours");
-    assert_eq!(replies(&s)[0], (live.clone(), "Long BTC $20.00 at 1x on PopDEX paper: bought 0.0003 at ~60,010.".into()));
     assert!(matches!(links.lock().unwrap()[..], [Link::Up, Link::Down { .. }]));
     let q = s.lock().unwrap().filtered_queries.clone();
     assert!(q.len() == 2 && q.iter().all(|q| !q.contains_key("backfill_minutes")), "no backfill on pay-per-use: {q:?}");
@@ -805,17 +1034,14 @@ async fn the_filtered_stream_delivers_trades_and_a_search_catches_up_after_a_dro
     // X has chatter and a stranger's post too, but never returns (or bills) them
     let missed = add(&s, 3, ANA, "@pinbot close btc", 1);
     add(&s, 4, ANA, "@pinbot gm", 1);
+    add(&s, 6, ANA, "@pinbot btc to the moon", 1);
+    add(&s, 7, ANA, "@pinbot long day", 1);
     add(&s, 5, STRANGER, "@pinbot long btc 20$", 1);
     s.lock().unwrap().posts.push((live.clone(), ANA.into(), "@pinbot long btc 20$".into()));
     assert_eq!(app.catch_up(&queries, now_secs() - 60).await.unwrap(), 1, "the stream's post is not handled twice");
-    assert_eq!(replies(&s)[1], (missed, "Closed BTC on PopDEX paper: sold 0.0003 at ~60,000.".into()));
     let m = s.lock().unwrap();
-    assert_eq!(m.search_returned, 2, "only trades from allowed authors are read");
-    assert_eq!(
-        (m.searches[0]["query"].as_str(), m.searches[1]["query"].as_str()),
-        (queries[0].as_str(), queries[1].as_str()),
-        "the link rule and the trade rule"
-    );
+    assert_eq!(m.search_returned, 2, "only trades from allowed authors are read: a market or an action word alone is not enough");
+    assert_eq!((m.searches.len(), m.searches[0]["query"].as_str()), (1, queries[0].as_str()), "one search, with the trade rule");
     assert_eq!(m.replies.len(), 2, "no reply to chatter");
     drop(m);
     let _ = std::fs::remove_file(&claims);
@@ -825,15 +1051,20 @@ async fn the_filtered_stream_delivers_trades_and_a_search_catches_up_after_a_dro
 async fn the_smallest_trade_counts_after_rounding_to_the_lot() {
     let claims = temp("min");
     let (app, s) = rig(1_000.0, &claims).await;
-    let id = add(&s, 1, ANA, "@pinbot long btc 15$", 1);
-    let r = app.dispatch(pushed(&id, ANA, "@pinbot long btc 15$")).await.unwrap().unwrap();
+    let id = add(&s, 1, ANA, "@pinbot long btc 15$ p", 1);
+    let r = app.dispatch(pushed(&id, ANA, "@pinbot long btc 15$ p")).await.unwrap().unwrap();
     assert_eq!(
-        r, "Not executed: the smallest BTC trade is $15; BTC trades in steps of $6.00 at this price, so use $18.00 or more.",
-        "$15 of BTC rounds down to $12"
+        r, "Not executed: the smallest BTC trade is $15; BTC trades in steps of $6.00 at this price, so use $18.01 or more.",
+        "$15 of BTC rounds down to $12 on PopDEX"
     );
-    let id = add(&s, 2, ANA, "@pinbot short eth 16$", 1);
-    let r = app.dispatch(pushed(&id, ANA, "@pinbot short eth 16$")).await.unwrap().unwrap();
+    let id = add(&s, 2, ANA, "@pinbot short eth 16$ p", 1);
+    let r = app.dispatch(pushed(&id, ANA, "@pinbot short eth 16$ p")).await.unwrap().unwrap();
     assert_eq!(r, "Short ETH $16.00 at 1x on PopDEX paper: sold 0.005 at ~3,000.", "$15.00 after rounding is enough");
+    let id = add(&s, 3, ANA, "@pinbot long btc 15$", 1);
+    let r = app.dispatch(pushed(&id, ANA, "@pinbot long btc 15$")).await.unwrap().unwrap();
+    assert_eq!(r, "Not executed: the smallest BTC trade is $15; BTC trades in steps of $0.60 at this price, so use $15.01 or more.");
+    let id = add(&s, 4, ANA, "@pinbot long btc 15.01$", 1);
+    let r = app.dispatch(pushed(&id, ANA, "@pinbot long btc 15.01$")).await.unwrap().unwrap();
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -853,29 +1084,16 @@ async fn each_user_trades_only_their_own_account() {
 }
 
 #[tokio::test]
-async fn link_codes_are_single_use_and_need_the_wallet_to_confirm() {
+async fn an_x_account_trades_one_wallet_and_only_if_allowed() {
     let claims = temp("link");
     let (app, _s) = rig_with(None, 1_000.0, &[], &claims).await;
     let ob = app.onboarding.clone();
     let now = redart_popdex::ws::now_ms();
     let (alice, bob) = (wallet_of("a11ce"), wallet_of("b0b"));
-    let code = ob.link_code(&alice, now).unwrap()["code"].as_str().unwrap().to_string();
-    let post = format!("@pinbot #redartlink {code}");
-    assert_eq!(ob.offer_link("@pinbot #redartlink ABCDEFGHJK", "555", "carol", Some(now), now), None, "a guessed code does nothing");
-    assert_eq!(ob.offer_link(&post, "555", "carol", Some(now), now).as_deref(), Some(alice.as_str()));
-    assert_eq!(ob.offer_link(&post, "666", "mallory", Some(now), now), None, "a code works once");
-    let me = ob.status(&alice, now);
-    assert_eq!((me["x"].clone(), me["x_pending"]["handle"].clone()), (Value::Null, json!("carol")), "posted, but not linked until the wallet says so");
-    assert_eq!(ob.confirm_link(&alice, now).unwrap()["x"]["handle"], "carol");
-    assert!(ob.confirm_link(&alice, now).is_err(), "nothing left to confirm");
-    // the same X account proving itself for another wallet moves there
-    let code = ob.link_code(&bob, now).unwrap()["code"].as_str().unwrap().to_string();
-    ob.offer_link(&format!("@pinbot #redartlink {code}"), "555", "carol", Some(now), now).unwrap();
-    ob.confirm_link(&bob, now).unwrap();
+    assert_eq!(ob.link_x(&alice, "555", "carol", now).unwrap()["x"]["handle"], "carol");
+    // the same X account connecting from another wallet moves there
+    ob.link_x(&bob, "555", "carol", now).unwrap();
     assert_eq!((ob.status(&alice, now)["x"].clone(), ob.status(&bob, now)["x"]["handle"].clone()), (Value::Null, json!("carol")), "one X account, one wallet");
-    // a code from before the post was written, or for an account not on the list, does nothing
-    let late = ob.link_code(&alice, now).unwrap()["code"].as_str().unwrap().to_string();
-    assert_eq!(ob.offer_link(&format!("@pinbot #redartlink {late}"), "555", "carol", Some(now - 120_000), now), None, "the post is older than the code");
     let only = Onboarding::new(
         app.accounts.users.clone(),
         Arc::new(MasterKey::from_bytes(&MASTER).unwrap()),
@@ -886,10 +1104,9 @@ async fn link_codes_are_single_use_and_need_the_wallet_to_confirm() {
         30,
         Linkers::Only(HashSet::from(["777".to_string()])),
     );
-    let c = only.link_code(&alice, now).unwrap()["code"].as_str().unwrap().to_string();
-    assert_eq!(only.offer_link(&format!("@pinbot #redartlink {c}"), "555", "carol", Some(now), now), None, "not on REDART_ALLOWED_AUTHORS");
-    // a link post is never a trade and never answered
-    assert_eq!(app.dispatch(pushed(&snowflake(1, 1), "555", "@pinbot #redartlink ABCDEFGHJK long btc 20$")).await.unwrap(), None);
+    assert_eq!(only.link_x(&alice, "555", "carol", now).unwrap_err().status, 403, "not on REDART_ALLOWED_AUTHORS");
+    // a post that looks like the old link post is just chatter: never a trade, never answered
+    assert_eq!(app.dispatch(pushed(&snowflake(1, 1), "555", "@pinbot #redartlink ABCDEFGHJK")).await.unwrap(), None);
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -897,6 +1114,21 @@ struct Http {
     base: String,
     cookie: Option<String>,
     http: reqwest::Client,
+}
+
+/// A GET as the browser makes it on X's redirect back: the session cookie is not sent (it is
+/// SameSite=Strict), only `cookie`. Returns the status and where it sends the browser.
+async fn x_return(http: &reqwest::Client, url: &str, cookie: Option<&str>) -> (u16, String) {
+    let mut rb = http.get(url);
+    if let Some(c) = cookie {
+        rb = rb.header("cookie", c);
+    }
+    let r = rb.send().await.unwrap();
+    (r.status().as_u16(), r.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("").to_string())
+}
+
+fn query_of(url: &str) -> HashMap<String, String> {
+    url.split_once('?').map(|(_, q)| form(q)).unwrap_or_default()
 }
 
 impl Http {
@@ -946,9 +1178,12 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     let (app, s) = rig(1_000.0, &claims).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let site_url = format!("http://{}", listener.local_addr().unwrap());
-    let site = Arc::new(Site::new(app.onboarding.clone(), &[9u8; 32], &site_url, json!({"bot": "pinbot"})));
+    let base = s.lock().unwrap().base.clone();
+    let x_login = Arc::new(redart::xlogin::XLogin::new(&base, redart::xlogin::AUTHORIZE_URL, "cid", "csecret", &format!("{site_url}/api/x/callback")).unwrap());
+    let site = Arc::new(Site::new(app.onboarding.clone(), x_login, &[9u8; 32], &site_url, json!({"bot": "pinbot"})));
     tokio::spawn(async move { axum::serve(listener, web::router(site).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
-    let mut web = Http { base: site_url.clone(), cookie: None, http: reqwest::Client::new() };
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let mut web = Http { base: site_url.clone(), cookie: None, http: http.clone() };
     let user = PrivateKeySigner::random();
     let wallet = format!("{:#x}", user.address());
 
@@ -975,15 +1210,28 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     web.cookie = Some(cookie.split(';').next().unwrap().to_string());
     assert_eq!(web.get("/me").await.1["wallet"].as_str(), Some(wallet.as_str()));
 
-    // 2. link X: the post proves the account, the wallet confirms it
-    let (_, code) = web.post("/link/code", json!({})).await;
-    let text = code["text"].as_str().unwrap().to_string();
-    assert!(text.starts_with("@pinbot #redartlink "), "{text}");
-    let link_post = MentionRef { author_handle: "carol".into(), ..pushed(&snowflake(1, 1), "555", &text) };
-    assert_eq!(app.dispatch(link_post).await.unwrap(), None, "a link post is never answered");
-    assert_eq!(web.get("/me").await.1["x_pending"]["handle"], "carol");
-    assert_eq!(web.post("/link/confirm", json!({})).await.1["x"]["handle"], "carol");
-    let trade = || pushed(&snowflake(9, 0), "555", "@pinbot long eth 30$");
+    // 2. Connect X: X's consent page, read-only scopes, then back to the site
+    let (status, start, flow_cookie) = web.post_with("/x/connect", json!({}), true, &site_url).await;
+    assert_eq!(status, 200);
+    let url = start["url"].as_str().unwrap().to_string();
+    let q = query_of(&url);
+    assert!(url.starts_with("https://x.com/i/oauth2/authorize?"), "{url}");
+    assert_eq!((q["scope"].as_str(), q["code_challenge_method"].as_str()), ("tweet.read users.read", "S256"));
+    assert_eq!(q["redirect_uri"], format!("{site_url}/api/x/callback"));
+    let flow_cookie = flow_cookie.unwrap();
+    assert!(flow_cookie.contains("HttpOnly") && flow_cookie.contains("SameSite=Lax"), "{flow_cookie}");
+    let flow = flow_cookie.split(';').next().unwrap().to_string();
+    assert_eq!(flow, format!("redart_xflow={}", q["state"]));
+    s.lock().unwrap().oauth = Some((q["code_challenge"].clone(), q["redirect_uri"].clone()));
+    let back = |extra: &str| format!("{site_url}/api/x/callback?state={}&code=good-code{extra}", q["state"]);
+    assert_eq!(x_return(&http, &back(""), None).await, (303, "/?x=failed".into()), "a return without this browser's flow cookie links nothing");
+    assert_eq!(web.get("/me").await.1["x"], Value::Null);
+    assert_eq!(x_return(&http, &back(""), Some(&flow)).await, (303, "/?x=linked".into()));
+    assert_eq!(web.get("/me").await.1["x"]["handle"], "carol");
+    assert_eq!(s.lock().unwrap().revoked, ["user-token"], "the X token is revoked right after reading the account");
+    assert_eq!(x_return(&http, &back(""), Some(&flow)).await, (303, "/?x=failed".into()), "a flow works once");
+    assert_eq!(x_return(&http, &format!("{site_url}/api/x/callback?error=access_denied&state=x"), Some(&flow)).await, (303, "/?x=denied".into()));
+    let trade = || pushed(&snowflake(9, 0), "555", "@pinbot long eth 30$ p");
     assert_eq!(
         app.dispatch(trade()).await.unwrap().unwrap(),
         "Not executed: PopDEX access is not approved; approve it on the redart site.",
@@ -1012,7 +1260,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     let listed = json!({"agent": agent, "expiresAt": (redart_popdex::ws::now_ms() + 30 * 86_400_000).to_string(), "name": "REDART", "isExpired": false, "agentType": "0"});
     s.lock().unwrap().pd_agents.insert(wallet.clone(), vec![listed]);
     let (_, me) = web.post("/confirm", json!({})).await;
-    assert_eq!((me["agent"]["status"].as_str(), me["ready"].as_bool()), (Some("active"), Some(false)), "the fee is not authorized yet");
+    assert_eq!((me["popdex"]["agent"]["status"].as_str(), me["ready"].as_bool()), (Some("active"), Some(false)), "the fee is not authorized yet");
     assert_eq!(web.post("/agent/prepare", json!({})).await.1["step"], Value::Null, "nothing more to sign");
 
     // 4. the fee: exactly our rate, futures only
@@ -1020,11 +1268,15 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     assert_eq!((fee["step"]["kind"].as_str(), fee["step"]["call"]["to"].as_str()), (Some("authorize_fee"), Some("0x0000000000000000000000000000000000001012")));
     s.lock().unwrap().pd_builders.insert(wallet.clone(), vec![json!({"builderWalletId": BUILDER, "spotMaxFeeRate": "0", "futuresMaxFeeRate": "0.001"})]);
     let (_, me) = web.post("/confirm", json!({})).await;
-    assert_eq!((me["fee"]["authorized"].as_bool(), me["ready"].as_bool()), (Some(true), Some(true)));
+    assert_eq!((me["popdex"]["fee"]["authorized"].as_bool(), me["popdex"]["ready"].as_bool(), me["ready"].as_bool()), (Some(true), Some(true), Some(true)));
 
     // 5. her venue is warm and her trade runs on her own account
     assert_eq!(app.accounts.sync(redart_popdex::ws::now_ms()), 2, "Ana and Carol");
     assert_eq!(app.dispatch(trade()).await.unwrap().unwrap(), "Long ETH $30.00 at 1x on PopDEX paper: bought 0.009 at ~3,001.");
+    let unnamed = pushed(&snowflake(11, 0), "555", "@pinbot long eth 30$");
+    assert_eq!(
+        app.dispatch(unnamed).await.unwrap().unwrap(),
+    );
     // the agent key is on disk only sealed
     let u = app.accounts.users.get(&wallet).unwrap();
     let key = Onboarding::open_agent(&MasterKey::from_bytes(&MASTER).unwrap(), &u).unwrap();
@@ -1044,10 +1296,13 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
         m.pd_builders.insert(wallet.clone(), vec![]);
     }
     let (_, me) = web.post("/confirm", json!({})).await;
-    assert_eq!((me["agent"]["status"].as_str(), me["fee"]["authorized"].as_bool(), me["ready"].as_bool()), (Some("revoked"), Some(false), Some(false)));
+    assert_eq!(
+        (me["popdex"]["agent"]["status"].as_str(), me["popdex"]["fee"]["authorized"].as_bool(), me["ready"].as_bool()),
+        (Some("revoked"), Some(false), Some(false))
+    );
     assert!(app.accounts.users.get(&wallet).unwrap().agent.unwrap().sealed.is_none(), "the revoked key is gone from the store");
     assert_eq!(app.accounts.sync(redart_popdex::ws::now_ms()), 1);
-    let again = pushed(&snowflake(10, 0), "555", "@pinbot long eth 30$");
+    let again = pushed(&snowflake(10, 0), "555", "@pinbot long eth 30$ p");
     assert!(app.dispatch(again).await.unwrap().unwrap().starts_with("Not executed: PopDEX access is not approved"));
     let _ = std::fs::remove_file(&claims);
 }
@@ -1065,10 +1320,173 @@ async fn processing_time_per_mention() {
     }
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     eprintln!(
-        "per mention (claim, parse, resolve, paper fill, signed reply to a local X): p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms",
         times[25], times[47], times[49]
     );
     assert!(times[25] < 50.0);
     assert_eq!(replies(&s).len(), 50);
+    let _ = std::fs::remove_file(&claims);
+}
+
+/// What a wallet's `eth_signTypedData_v4` signs, computed from the typed data the page hands it
+fn typed_data_digest(td: &Value) -> B256 {
+    let hash_struct = |ty: &str, data: &Value| -> B256 {
+        let fields = td["types"][ty].as_array().unwrap();
+        let list: Vec<String> = fields.iter().map(|f| format!("{} {}", f["type"].as_str().unwrap(), f["name"].as_str().unwrap())).collect();
+        let mut enc = keccak256(format!("{ty}({})", list.join(","))).to_vec();
+        for f in fields {
+            let v = &data[f["name"].as_str().unwrap()];
+            match f["type"].as_str().unwrap() {
+                "string" => enc.extend_from_slice(keccak256(v.as_str().unwrap()).as_slice()),
+                "address" => {
+                    enc.extend_from_slice(&[0u8; 12]);
+                    enc.extend_from_slice(v.as_str().unwrap().parse::<Address>().unwrap().as_slice());
+                }
+                "uint64" | "uint256" => enc.extend_from_slice(&U256::from(v.as_u64().unwrap()).to_be_bytes::<32>()),
+                other => panic!("type {other}"),
+            }
+        }
+        keccak256(&enc)
+    };
+    let mut b = vec![0x19, 0x01];
+    b.extend_from_slice(hash_struct("EIP712Domain", &td["domain"]).as_slice());
+    b.extend_from_slice(hash_struct(td["primaryType"].as_str().unwrap(), &td["message"]).as_slice());
+    keccak256(&b)
+}
+
+async fn sign_and_send(http: &reqwest::Client, user: &PrivateKeySigner, step: &Value) -> Value {
+    let sig = sign_digest(user, typed_data_digest(&step["typed_data"])).unwrap();
+    let body = json!({"action": step["action"], "nonce": step["nonce"], "signature": sig.to_json(), "vaultAddress": null});
+    http.post(step["exchange_url"].as_str().unwrap()).json(&body).send().await.unwrap().json().await.unwrap()
+}
+
+/// The site on a local port, a browser-like client, and a wallet signed in with X connected
+/// (the stand-in X says it is @carol, 555).
+async fn site_with_carol(app: &Arc<App>, s: &S) -> (Http, reqwest::Client, PrivateKeySigner) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site_url = format!("http://{}", listener.local_addr().unwrap());
+    let base = s.lock().unwrap().base.clone();
+    let x_login = Arc::new(redart::xlogin::XLogin::new(&base, redart::xlogin::AUTHORIZE_URL, "cid", "csecret", &format!("{site_url}/api/x/callback")).unwrap());
+    let site = Arc::new(Site::new(app.onboarding.clone(), x_login, &[9u8; 32], &site_url, json!({"bot": "pinbot"})));
+    tokio::spawn(async move { axum::serve(listener, web::router(site).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let mut web = Http { base: site_url.clone(), cookie: None, http: http.clone() };
+    let user = PrivateKeySigner::random();
+    let (_, n) = web.get(&format!("/auth/nonce?address={:#x}", user.address())).await;
+    let message = format!(
+        "{} wants you to sign in with your Ethereum account:\n{}\n\nSign in to redart.\n\nURI: {site_url}\nVersion: 1\nChain ID: 1\nNonce: {}\nIssued At: {}",
+        n["domain"].as_str().unwrap(),
+        n["address"].as_str().unwrap(),
+        n["nonce"].as_str().unwrap(),
+        format_time(now_secs())
+    );
+    let signature = format!("0x{}", hex::encode(user.sign_message_sync(message.as_bytes()).unwrap().as_bytes()));
+    let (status, _, cookie) = web.post_with("/auth/sign-in", json!({"message": message, "signature": signature}), true, &site_url).await;
+    assert_eq!(status, 200);
+    web.cookie = Some(cookie.unwrap().split(';').next().unwrap().to_string());
+    let (_, start, flow) = web.post_with("/x/connect", json!({}), true, &site_url).await;
+    let q = query_of(start["url"].as_str().unwrap());
+    s.lock().unwrap().oauth = Some((q["code_challenge"].clone(), q["redirect_uri"].clone()));
+    let flow = flow.unwrap().split(';').next().unwrap().to_string();
+    let back = format!("{site_url}/api/x/callback?state={}&code=good-code", q["state"]);
+    assert_eq!(x_return(&http, &back, Some(&flow)).await, (303, "/?x=linked".into()));
+    (web, http, user)
+}
+
+#[tokio::test]
+    let (app, s) = rig_full(ExecMode::Live, None, 1_000.0, &[], &claims).await;
+    let (web, http, user) = site_with_carol(&app, &s).await;
+    let wallet = format!("{:#x}", user.address());
+    let trade = |n: u64, text: &str| pushed(&snowflake(n, 0), "555", text);
+    let say = |n: u64, text: &'static str| {
+        let app = app.clone();
+        async move { app.dispatch(trade(n, text)).await.unwrap().unwrap() }
+    };
+
+    let step = prep["step"].clone();
+    assert_eq!((step["typed_data"]["domain"]["chainId"].as_u64(), step["action"]["signatureChainId"].as_str()), (Some(42_161), Some("0xa4b1")));
+    let name = step["action"]["agentName"].as_str().unwrap();
+
+    // 2. the fee: exactly 0.1%
+    let step = fee["step"].clone();
+    assert_eq!(
+        (step["kind"].as_str(), step["action"]["maxFeeRate"].as_str(), step["action"]["builder"].as_str()),
+    );
+    assert_eq!(sign_and_send(&http, &user, &step).await["status"], "ok");
+    assert_eq!(
+        (Some(true), Some(true), Some(true))
+    );
+
+    // 3. live orders on her own account, signed by her agent, with the fee on each
+    assert_eq!(app.accounts.sync(redart_popdex::ws::now_ms()), 1);
+    let (orders, leverage) = {
+        let m = s.lock().unwrap();
+    };
+    assert_eq!(leverage, [(wallet.clone(), 3, 3)], "cross 3x on BTC (asset 3) first");
+    assert_eq!(orders[0]["builder"], json!({"b": BUILDER, "f": 100}), "redart's 0.1% on the fill");
+    assert_eq!(
+        orders[0]["orders"][0],
+        json!({"a": 3, "b": true, "p": "60610", "s": "0.00033", "r": false, "t": {"limit": {"tif": "Ioc"}}}),
+        "IOC capped 1% over the ask"
+    );
+    assert_eq!(
+        (close["r"].as_bool(), close["s"].as_str(), close["p"].as_str()),
+        (Some(true), Some("0.00066"), Some("59400")),
+        "reduce-only, the whole position"
+    );
+    assert_eq!(
+        say(7, "@pinbot long eth 30$ p").await,
+    );
+    // the agent key is on disk only sealed, to its own role
+    let u = app.accounts.users.get(&wallet).unwrap();
+    assert!(Onboarding::open_agent(&MasterKey::from_bytes(&MASTER).unwrap(), &u).is_err(), "no PopDEX agent");
+    assert!(!std::fs::read_to_string(claims.with_extension("users.json")).unwrap().contains(&hex::encode(key.to_bytes())));
+
+    let soon = redart_popdex::ws::now_ms() + 3 * 86_400_000;
+    app.accounts
+        .users
+        .update(&wallet, redart_popdex::ws::now_ms(), |all, w| {
+            Ok(())
+        })
+        .unwrap();
+    let step = renew["step"].clone();
+    assert_eq!(sign_and_send(&http, &user, &step).await["status"], "ok");
+    app.accounts.sync(redart_popdex::ws::now_ms());
+
+    // 5. leaving: a throwaway agent replaces ours and the fee goes to 0%
+    let calls = leave["calls"].as_array().unwrap().clone();
+    assert_eq!(calls[1]["action"]["maxFeeRate"], "0%");
+    for c in &calls {
+        assert_eq!(sign_and_send(&http, &user, c).await["status"], "ok");
+    }
+    assert_eq!(
+        (Some("revoked"), Some(false), Some(false))
+    );
+    assert_eq!(app.accounts.sync(redart_popdex::ws::now_ms()), 0);
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+    let (app, s) = rig_full(ExecMode::Live, None, 1_000.0, &[ANA], &claims).await;
+    let u = app.accounts.users.get(&wallet_of(ANA)).unwrap();
+    {
+        let mut m = s.lock().unwrap();
+    }
+    let mut opens = Vec::new();
+    let mut closes = Vec::new();
+    for i in 0..40u64 {
+        let text = if i % 2 == 0 { "@pinbot long btc 20$ 2x" } else { "@pinbot close btc" };
+        let t = std::time::Instant::now();
+        let r = app.dispatch(pushed(&snowflake(i, 0), ANA, text)).await.unwrap().unwrap();
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        assert!(r.starts_with("Long BTC") || r.starts_with("Closed BTC"), "{r}");
+        if i % 2 == 0 { opens.push(ms) } else { closes.push(ms) }
+    }
+    for v in [&mut opens, &mut closes] {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    }
+    eprintln!(
+        opens[10], closes[10]
+    );
+    assert!(opens[10] < 50.0 && closes[10] < 50.0);
     let _ = std::fs::remove_file(&claims);
 }

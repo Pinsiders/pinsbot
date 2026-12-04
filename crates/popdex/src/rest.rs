@@ -96,6 +96,27 @@ pub struct SymbolConfig {
     pub min_notional: String,
     pub default_leverage: String,
     pub funding_interval: String,
+    /// "BTC", "US500", "kPEPE": the market without its quote token.
+    #[serde(default)]
+    pub base_token: String,
+    /// "Crypto" or "Rwa" (stocks, indices, metals, oil).
+    #[serde(default)]
+    pub asset_class: String,
+}
+
+/// A futures market's leverage tiers (`GET /api/v1/config/futures-tier`); the first tier, for
+/// the smallest positions, has the highest leverage.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FuturesTier {
+    pub symbol: String,
+    pub tiers: Vec<TierRow>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TierRow {
+    pub leverage: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -174,6 +195,11 @@ impl RestClient {
 
     pub async fn symbols(&self) -> Result<Vec<SymbolConfig>> {
         self.data("/api/v1/config/symbols", &[("category", "Futures".into())], false).await
+    }
+
+    /// Every futures market's leverage tiers.
+    pub async fn futures_tiers(&self) -> Result<Vec<FuturesTier>> {
+        self.data("/api/v1/config/futures-tier", &[], false).await
     }
 
     pub async fn fee_rates(&self, symbol: &str) -> Result<Value> {

@@ -1,13 +1,10 @@
 //! Configuration, from environment variables only. Secrets are read here and never logged.
 //!
 //! Safe by default: execution is `paper` and replies are `log` until the operator sets
-//! otherwise. Live execution also needs `REDART_ALLOW_SEND=<network>` (the PopDEX client's
-//! send gate) and public replies need `REDART_X_ALLOW_POST=<bot handle>`. Both locks are
-//! kept from the earlier codebase on purpose: they are the owner's standing rule that
-//! nothing trades or posts publicly without an explicit go.
+//! `REDART_X_ALLOW_POST=<bot handle>`. The locks are there on purpose: they are the owner's
+//! standing rule that nothing trades or posts publicly without an explicit go.
 //!
-//! Each user trades their own PopDEX account through their own agent, set up on the site
-//! (`onboarding.rs`); the agent keys are sealed with `REDART_MASTER_KEY`.
+//! sealed with `REDART_MASTER_KEY`.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -33,6 +30,10 @@ impl std::fmt::Debug for Secret {
 
 /// PopDEX's highest futures Builder fee (0.1%), from its Builder guide.
 pub const MAX_BUILDER_FEE: f64 = 0.001;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+    /// redart's Builder fee on every fill; None when no fee is charged.
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecMode {
@@ -91,7 +92,12 @@ pub struct Config {
     pub x_credentials: Credentials,
     /// The app's Bearer token: both streams, the rules and the catch-up search take it.
     pub x_bearer: Option<Secret>,
+    /// The app's OAuth 2.0 Client ID and Secret: "Connect X" on the site (`xlogin.rs`).
+    pub x_client_id: String,
+    pub x_client_secret: Secret,
+    /// PopDEX's network.
     pub network: Network,
+    /// off). None when off.
     pub exec_mode: ExecMode,
     /// Seals the agent keys this server holds (64 hex characters).
     pub master_key: Secret,
@@ -118,7 +124,6 @@ pub struct Config {
     pub model_url: Option<String>,
     pub model_min_confidence: f64,
     pub state_file: PathBuf,
-    pub markets_file: PathBuf,
 }
 
 /// X's limit on `GET /2/users/:id/mentions` is 300 requests per 15 minutes per user: one
@@ -193,9 +198,22 @@ impl Config {
         } else {
             None
         };
+            "off" => None,
+            name => {
+                }
+                let fee = if tenths_bp > 0 {
+                        .or_else(|| get("REDART_BUILDER_ADDRESS"))
+                        .trim()
+                        .parse()
+                } else {
+                    None
+                };
+            }
+        };
         let bind: SocketAddr = parse("REDART_BIND", get("REDART_BIND"), SocketAddr::from(([127, 0, 0, 1], 8080)))?;
-        // the Next.js site (apps/web) on its default port, proxying /api here
-        let public_url = get("REDART_PUBLIC_URL").unwrap_or_else(|| "http://localhost:3100".into()).trim_end_matches('/').to_string();
+        // the Next.js site (apps/web) on its port, proxying /api here. 127.0.0.1, not localhost:
+        // X accepts only 127.0.0.1 as a local callback for "Connect X"
+        let public_url = get("REDART_PUBLIC_URL").unwrap_or_else(|| "http://127.0.0.1:3100".into()).trim_end_matches('/').to_string();
         if !(public_url.starts_with("https://") || public_url.starts_with("http://127.0.0.1") || public_url.starts_with("http://localhost")) {
             return Err("REDART_PUBLIC_URL must be https:// (plain http only on localhost)".into());
         }
@@ -234,6 +252,10 @@ impl Config {
             x_base: get("X_API_BASE").unwrap_or_else(|| crate::xapi::API_BASE.into()),
             x_credentials,
             x_bearer,
+            x_client_id: need("X_CLIENT_ID").map_err(|e| format!("{e}: \"Connect X\" on the site needs the app's OAuth 2.0 Client ID and Secret"))?,
+            x_client_secret: Secret(
+                need("X_CLIENT_SECRET").map_err(|e| format!("{e}: \"Connect X\" on the site needs the app's OAuth 2.0 Client ID and Secret"))?,
+            ),
             network,
             exec_mode,
             master_key,
@@ -251,7 +273,6 @@ impl Config {
             model_url: get("REDART_MODEL_URL"),
             model_min_confidence: parse("REDART_MODEL_MIN_CONFIDENCE", get("REDART_MODEL_MIN_CONFIDENCE"), 0.85)?,
             state_file: PathBuf::from(get("REDART_STATE_FILE").unwrap_or_else(|| "redart-state.log".into())),
-            markets_file: PathBuf::from(get("REDART_MARKETS_FILE").unwrap_or_else(|| "config/markets.toml".into())),
         };
         if cfg.poll < Duration::from_millis(MIN_POLL_MS) {
             return Err(format!("REDART_POLL_MS must be at least {MIN_POLL_MS} (X allows 300 mentions reads per 15 minutes per user)"));
@@ -281,7 +302,7 @@ mod tests {
 
     const MASTER: &str = "0101010101010101010101010101010101010101010101010101010101010101";
 
-    const BASE: [(&str, &str); 9] = [
+    const BASE: [(&str, &str); 11] = [
         ("REDART_BOT_HANDLE", "@pinbot"),
         ("REDART_ALLOWED_AUTHORS", "111, 222"),
         ("REDART_MASTER_KEY", MASTER),
@@ -291,6 +312,8 @@ mod tests {
         ("X_ACCESS_TOKEN", "c"),
         ("X_ACCESS_SECRET", "d"),
         ("X_BEARER_TOKEN", "e"),
+        ("X_CLIENT_ID", "cid"),
+        ("X_CLIENT_SECRET", "csecret"),
     ];
 
     #[test]
@@ -301,7 +324,8 @@ mod tests {
         assert!(matches!(&c.linkers, Linkers::Only(ids) if ids.len() == 2));
         assert_eq!(c.fee.as_ref().map(|f| f.rate.as_str()), Some("0.001"), "0.1% by default");
         assert_eq!((c.min_trade_usd, c.agent_days, c.trust_proxy), (15.0, 30, false), "proxy headers are not trusted unless asked");
-        assert!(!format!("{c:?}").contains(MASTER), "secrets never show in Debug");
+        assert!(!format!("{c:?}").contains(MASTER) && !format!("{c:?}").contains("csecret"), "secrets never show in Debug");
+        assert_eq!(c.public_url, "http://127.0.0.1:3100", "X takes 127.0.0.1, not localhost, as a local callback");
         assert_eq!(c.source, Source::Filtered, "only trade-like posts are read by default");
         assert_eq!(c.poll, Duration::from_secs(30), "with a stream, the poll is a backstop");
         let mut v = BASE.to_vec();
@@ -340,7 +364,7 @@ mod tests {
         assert!(Config::from_lookup(env(&without("REDART_BUILDER_ADDRESS"))).unwrap_err().contains("REDART_BUILDER_ADDRESS"));
         let mut v = without("REDART_BUILDER_ADDRESS");
         v.push(("REDART_BUILDER_FEE", "0"));
-        assert!(Config::from_lookup(env(&v)).unwrap().fee.is_none(), "no fee, no Builder address needed");
+        let c = Config::from_lookup(env(&v)).unwrap();
         let mut v = BASE.to_vec();
         v.push(("REDART_BUILDER_FEE", "0.002"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("0.1%"), "above PopDEX's maximum");
@@ -353,9 +377,19 @@ mod tests {
     }
 
     #[test]
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut v = BASE.to_vec();
+            v.extend_from_slice(extra);
+            Config::from_lookup(env(&v))
+        };
+    }
+
+    #[test]
     fn x_keys_are_required_and_the_stream_needs_the_bearer_token() {
         let v: Vec<_> = BASE.iter().copied().filter(|(k, _)| *k != "X_ACCESS_SECRET").collect();
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("X_ACCESS_SECRET"));
+        let v: Vec<_> = BASE.iter().copied().filter(|(k, _)| *k != "X_CLIENT_SECRET").collect();
+        assert!(Config::from_lookup(env(&v)).unwrap_err().contains("Connect X"));
         let mut v: Vec<_> = BASE.iter().copied().filter(|(k, _)| *k != "X_BEARER_TOKEN").collect();
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("X_BEARER_TOKEN"));
         v.push(("REDART_MENTIONS", "poll"));

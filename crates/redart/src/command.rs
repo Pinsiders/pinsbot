@@ -1,9 +1,10 @@
 //! The command template: an action, a market, a size in USD, optional leverage and an
-//! optional exchange, in any order and any case.
+//! optional exchange, in any order and any case. Without an exchange the trade goes to
 //!
 //!
 //! Deterministic and strict about values: two different values of one kind (two markets,
-//! two sizes) are a problem the parser reports, never a guess. Only the author's own text is
+//! two sizes) are a problem the parser reports, never a guess. A post that names two
+//! exchanges is not treated as a trade at all: it gets no reply (a reply costs money). Only the author's own text is
 //! read; @handles and links are skipped. Letters outside ASCII after NFKC (look-alike
 //! characters) make a post unreadable rather than half-read.
 
@@ -42,7 +43,7 @@ impl Exchange {
 
     fn from_word(w: &str) -> Option<Self> {
         Some(match w {
-            "pd" | "popdex" => Self::PopDex,
+            "p" | "pd" | "popdex" | "*" => Self::PopDex,
             _ => return None,
         })
     }
@@ -59,6 +60,8 @@ pub struct Parsed {
     pub leverage: Option<u32>,
     /// Conflicts and unreadable values, in the words a reply can quote.
     pub problems: Vec<String>,
+    /// Two different exchanges named: the post is left unanswered.
+    pub exchange_conflict: bool,
 }
 
 impl Parsed {
@@ -77,8 +80,16 @@ impl Parsed {
     /// A trade, or a try at one: a complete command, or at least two of action, market and
     /// size (one may be missing, misspelled or in conflict). Only these get a reply; every
     /// other mention is left unanswered and is never read again or sent to the model.
+    /// A long or short with no size: nothing can be executed, and it is left unanswered
+    /// (the size is never guessed).
+    pub fn missing_size(&self) -> bool {
+        matches!(self.action, Some(Action::Long | Action::Short)) && self.usd.is_none()
+    }
+
+    /// A post naming two exchanges is never one: it is left unanswered, like chatter.
     pub fn is_trade(&self) -> bool {
-        self.complete() || [self.action.is_some(), self.market.is_some(), self.usd.is_some()].into_iter().filter(|b| *b).count() >= 2
+        !self.exchange_conflict
+            && (self.complete() || [self.action.is_some(), self.market.is_some(), self.usd.is_some()].into_iter().filter(|b| *b).count() >= 2)
     }
 }
 
@@ -91,7 +102,7 @@ const FILLER: &[&str] = &[
     "leverage", "now", "me", "i", "want", "go", "in", "and", "trade", "order",
 ];
 
-fn set<T: PartialEq + Copy>(slot: &mut Option<T>, v: T, kind: &str, word: &str, problems: &mut Vec<String>) {
+fn set<T: PartialEq>(slot: &mut Option<T>, v: T, kind: &str, word: &str, problems: &mut Vec<String>) {
     match slot {
         Some(old) if *old != v => problems.push(format!("two {kind}s (\"{word}\")")),
         _ => *slot = Some(v),
@@ -148,6 +159,12 @@ pub fn parse(text: &str) -> Parsed {
             continue;
         }
         let w = raw.trim_matches(|c: char| matches!(c, ',' | '.' | '!' | '?' | ';' | ':' | '"' | '\'' | '(' | ')' | '[' | ']'));
+        if w == "*" {
+            // the one symbol the template reads: PopDEX
+            p.exchange_conflict |= p.exchange.is_some_and(|e| e != Exchange::PopDex);
+            set(&mut p.exchange, Exchange::PopDex, "exchange", w, &mut p.problems);
+            continue;
+        }
         if w.is_empty() || !w.chars().any(|c| c.is_alphanumeric()) {
             continue; // punctuation, emoji
         }
@@ -164,6 +181,7 @@ pub fn parse(text: &str) -> Parsed {
         } {
             set(&mut p.action, a, "action", word, &mut p.problems);
         } else if let Some(e) = Exchange::from_word(word) {
+            p.exchange_conflict |= p.exchange.is_some_and(|old| old != e);
             set(&mut p.exchange, e, "exchange", word, &mut p.problems);
         } else if let Some(m) = Market::from_word(word) {
             set(&mut p.market, m, "market", word, &mut p.problems);
@@ -189,10 +207,13 @@ mod tests {
     #[test]
     fn the_spec_examples() {
         let p = parse("@pinbot open long 10x btc 10$");
-        assert_eq!((p.action, p.market, p.leverage, p.usd, p.exchange), (Some(Action::Long), Some(Market::Btc), Some(10), Some(10.0), None));
+        assert_eq!((p.action, p.market.clone(), p.leverage, p.usd, p.exchange), (Some(Action::Long), Some(Market::new("BTC")), Some(10), Some(10.0), None));
         assert!(p.complete());
         let p = parse("@pinbot short eth 50 PD");
-        assert_eq!((p.action, p.market, p.usd, p.exchange, p.leverage), (Some(Action::Short), Some(Market::Eth), Some(50.0), Some(Exchange::PopDex), None));
+        assert_eq!(
+            (p.action, p.market.clone(), p.usd, p.exchange, p.leverage),
+            (Some(Action::Short), Some(Market::new("ETH")), Some(50.0), Some(Exchange::PopDex), None)
+        );
         assert!(p.complete());
         assert!(p.complete());
     }
@@ -201,11 +222,23 @@ mod tests {
     fn any_order_any_case_and_amount_forms() {
         for t in ["BTC 10$ LONG 10X", "10x $10 long Bitcoin", "long btc x10 10usd", "Long $BTC 10 10x popdex"] {
             let p = parse(t);
-            assert_eq!((p.action, p.market, p.usd, p.leverage), (Some(Action::Long), Some(Market::Btc), Some(10.0), Some(10)), "{t}");
+            assert_eq!((p.action, p.market, p.usd, p.leverage), (Some(Action::Long), Some(Market::new("BTC")), Some(10.0), Some(10)), "{t}");
         }
         assert_eq!(parse("long eth 1.5k").usd, Some(1_500.0));
         assert_eq!(parse("long eth 1,500").usd, Some(1_500.0));
         assert_eq!(parse("long eth 12.345").usd, Some(12.35));
+        for t in ["short eth 50 p", "short eth 50 P", "short eth 50 *", "* short eth 50", "short eth 50 popdex", "short eth 50 pd"] {
+            let p = parse(t);
+            assert_eq!((p.exchange, p.action, p.usd), (Some(Exchange::PopDex), Some(Action::Short), Some(50.0)), "{t}");
+            assert!(p.complete(), "{t}");
+        }
+        assert_eq!(parse("short eth 50").exchange, None, "none named: the default venue");
+            let p = parse(t);
+            assert!(p.exchange_conflict && !p.is_trade(), "two exchanges: no reply at all: {t}");
+        }
+        assert!(!parse("long btc 10 p pd *").exchange_conflict, "PopDEX named three ways is one exchange");
+        assert!(parse("long btc").missing_size() && parse("short eth p").missing_size(), "an open with no size");
+        assert!(!parse("close btc").missing_size() && !parse("long btc 20$").missing_size() && !parse("btc").missing_size());
     }
 
     #[test]

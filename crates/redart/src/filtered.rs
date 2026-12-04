@@ -1,8 +1,10 @@
 //! Real-time trades through X's Filtered Stream, the default source. X applies the rules
-//! before delivery, so the only posts ever delivered, and so ever billed, are:
-//! - trades: posts that mention the bot, contain a trade word (an action or a market the
-//!   parser reads) and come from a user who can trade (`from:<id>`), minus reposts and quotes;
-//! - link posts: `@bot #redartlink CODE`, from anyone.
+//! before delivery, so the only posts ever delivered, and so ever billed, are trades: posts
+//! that mention the bot, contain an action word (`long`, `short`, `close`) **and** a market
+//! the parser reads, and come from a user who can trade (`from:<id>`), minus reposts and
+//! quotes. Users link X on the site, so no other post is ever needed. With the local model
+//! on, an action word **or** a market is enough ([`Match::Either`]), so the model can fill the
+//! other.
 //!
 //! Chatter, questions, strangers and reposts are never read and cost nothing. The rules follow
 //! the users (`RuleBook`): someone who finishes setup is added, someone who leaves is removed,
@@ -30,27 +32,36 @@ use crate::mentions::MentionRef;
 use crate::push::{self, Feed, Link, Stop};
 use crate::xapi::{Includes, Post, XApi, XError};
 
-/// The tags on this bot's rules. Any rule whose tag starts with `TAG_PREFIX` is this bot's.
+/// The tag on this bot's rules. Any rule whose tag starts with `TAG_PREFIX` is this bot's.
 pub const TAG_PREFIX: &str = "redart";
 pub const TAG: &str = "redart trades";
-pub const LINK_RULE_TAG: &str = "redart link";
 /// The longest rule, so it also works as a recent search query on self-serve.
 pub const MAX_RULE: usize = 512;
 
-/// The rule that lets link posts through, from anyone.
-pub fn link_rule(handle: &str) -> String {
-    format!("@{handle} {} -is:retweet -is:quote", crate::onboarding::LINK_TAG)
+/// What a post must contain to be delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Match {
+    /// An action word and a market: only posts that can run as written (the default).
+    ActionAndMarket,
+    /// An action word or a market: posts missing one of them too, for the local model to
+    /// fill (only when `REDART_MODEL_URL` is set).
+    Either,
+}
+
+fn any_of(words: &[&str]) -> String {
+    let quoted: Vec<String> =
+        words.iter().map(|w| if w.chars().all(|c| c.is_ascii_alphanumeric() || c == '$') { w.to_string() } else { format!("\"{w}\"") }).collect();
+    format!("({})", quoted.join(" OR "))
 }
 
 /// The trade rules for `handle` and `authors`: one shared head, the authors split across as
 /// many rules as needed. No authors, no rules.
-pub fn rules(handle: &str, authors: &[String]) -> Result<Vec<String>, String> {
-    let words: Vec<String> = ACTION_WORDS
-        .iter()
-        .chain(Market::WORDS.iter())
-        .map(|w| if w.chars().all(|c| c.is_ascii_alphanumeric() || c == '$') { w.to_string() } else { format!("\"{w}\"") })
-        .collect();
-    let head = format!("@{handle} ({}) -is:retweet -is:quote", words.join(" OR "));
+pub fn rules(handle: &str, authors: &[String], need: Match) -> Result<Vec<String>, String> {
+    let words = match need {
+        Match::ActionAndMarket => format!("{} {}", any_of(&ACTION_WORDS), any_of(&Market::WORDS)),
+        Match::Either => any_of(&ACTION_WORDS.iter().chain(Market::WORDS.iter()).copied().collect::<Vec<_>>()),
+    };
+    let head = format!("@{handle} {words} -is:retweet -is:quote");
     let rule = |from: &[String]| format!("{head} ({})", from.join(" OR "));
     let mut ids: Vec<&String> = authors.iter().collect();
     ids.sort();
@@ -102,13 +113,14 @@ pub async fn sync(x: &XApi, wanted: &[(String, String)]) -> Result<HashSet<Strin
 /// The rules this bot wants now, and the ids X gave them.
 pub struct RuleBook {
     handle: String,
+    need: Match,
     wanted: RwLock<Vec<(String, String)>>,
     ids: RwLock<HashSet<String>>,
 }
 
 impl RuleBook {
-    pub fn new(handle: &str) -> Self {
-        Self { handle: handle.to_string(), wanted: RwLock::default(), ids: RwLock::default() }
+    pub fn new(handle: &str, need: Match) -> Self {
+        Self { handle: handle.to_string(), need, wanted: RwLock::default(), ids: RwLock::default() }
     }
 
     /// The rule texts, for the catch-up search.
@@ -120,10 +132,9 @@ impl RuleBook {
         self.ids.read().expect("rules lock").contains(rule_id)
     }
 
-    /// Sets the rules for the link posts and for `authors` (everyone who can trade now).
+    /// Sets the rules for `authors` (everyone who can trade now). Nobody ready, no rules.
     pub async fn refresh(&self, x: &XApi, authors: &[String]) -> Result<usize, String> {
-        let mut wanted = vec![(link_rule(&self.handle), LINK_RULE_TAG.to_string())];
-        wanted.extend(rules(&self.handle, authors)?.into_iter().map(|r| (r, TAG.to_string())));
+        let wanted: Vec<(String, String)> = rules(&self.handle, authors, self.need)?.into_iter().map(|r| (r, TAG.to_string())).collect();
         let ids = sync(x, &wanted).await.map_err(|e| e.to_string())?;
         let n = wanted.len();
         *self.wanted.write().expect("rules lock") = wanted;
@@ -236,23 +247,24 @@ mod tests {
     #[test]
     fn rules_fit_the_search_limit_and_cover_every_author() {
         let authors: Vec<String> = (0..100).map(|i| format!("{}", 1_900_000_000_000_000_000_u64 + i)).collect();
-        let r = rules("PinBot", &authors).unwrap();
+        let r = rules("PinBot", &authors, Match::ActionAndMarket).unwrap();
         assert!(r.len() >= 5 && r.len() <= 10, "{} rules", r.len());
         assert!(r.iter().all(|x| x.len() <= MAX_RULE));
         for a in &authors {
             assert_eq!(r.iter().filter(|x| x.contains(&format!("from:{a}"))).count(), 1, "{a} is in exactly one rule");
         }
         let first = &r[0];
-        assert!(first.starts_with("@PinBot (long OR short OR close OR btc OR "), "{first}");
+        assert!(first.starts_with("@PinBot (long OR short OR close) (btc OR bitcoin OR "), "an action word and a market: {first}");
         assert!(first.contains("\"s&p\"") && first.contains("$btc") && first.contains("-is:retweet -is:quote"), "{first}");
-        assert_eq!(rules("PinBot", &authors).unwrap(), r, "the same list gives the same rules, so a restart changes nothing");
-        assert!(rules("PinBot", &[]).unwrap().is_empty(), "nobody ready, no trade rules");
-        assert_eq!(link_rule("PinBot"), "@PinBot #redartlink -is:retweet -is:quote");
+        assert_eq!(rules("PinBot", &authors, Match::ActionAndMarket).unwrap(), r, "the same list gives the same rules, so a restart changes nothing");
+        assert!(rules("PinBot", &[], Match::ActionAndMarket).unwrap().is_empty(), "nobody ready, no rules");
+        let loose = rules("PinBot", &authors[..1], Match::Either).unwrap();
+        assert!(loose[0].starts_with("@PinBot (long OR short OR close OR btc OR "), "with the model, either is enough: {}", loose[0]);
     }
 
     #[test]
     fn only_posts_our_rules_matched_are_read() {
-        let ours = RuleBook::new("PinBot");
+        let ours = RuleBook::new("PinBot", Match::ActionAndMarket);
         ours.set(vec![], ["r1".to_string()].into());
         let line = r#"{"data":{"id":"1900000000000000001","text":"@PinBot long btc 20$","author_id":"111","edit_history_tweet_ids":["1900000000000000001"]},
             "includes":{"users":[{"id":"111","username":"ana"}]},"matching_rules":[{"id":"r1","tag":"redart trades"}]}"#;

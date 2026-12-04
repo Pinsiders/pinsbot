@@ -6,9 +6,168 @@
   color-scheme: dark;
 }
 
+html {
+  scroll-behavior: smooth;
+}
+
+html,
 body {
+  /* nothing decorative may widen the page */
+  overflow-x: clip;
+}
+
+body {
+  /* X's black, and the red glow of the @redartbot banner, top right */
   background:
-    radial-gradient(60% 50% at 85% -10%, rgba(123, 114, 255, 0.22), transparent 70%),
-    radial-gradient(50% 40% at 0% 100%, rgba(47, 191, 143, 0.1), transparent 70%),
-    #0b0c10;
+    radial-gradient(720px 480px at 100% -6%, rgba(255, 26, 31, 0.34), transparent 62%),
+    radial-gradient(900px 620px at 92% -12%, rgba(120, 0, 10, 0.4), transparent 70%),
+    #000;
+  background-attachment: fixed;
+}
+
+::selection {
+  background: rgba(217, 20, 30, 0.55);
+  color: #fff;
+}
+
+:focus-visible {
+  outline: 2px solid #ef2b2f;
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* -- entrance and ambient motion (all off under reduced motion, above) ---------------------- */
+
+/* the hero's copy rises in once, word group by word group */
+@keyframes rh-rise {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.rh-rise {
+  animation: rh-rise 700ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation-delay: calc(var(--d, 0) * 90ms);
+}
+
+/* the demo fades in without moving: its own story is the motion */
+@keyframes rh-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+.rh-fade {
+  animation: rh-fade 800ms ease both;
+  animation-delay: calc(var(--d, 0) * 90ms);
+}
+
+/* the banner's red glow, drifting slowly behind the hero */
+@keyframes rh-drift {
+  from {
+    transform: translate3d(-4%, -2%, 0) scale(1);
+  }
+  to {
+    transform: translate3d(5%, 3%, 0) scale(1.08);
+  }
+}
+
+.rh-glow {
+  animation: rh-drift 14s ease-in-out infinite alternate;
+}
+
+/* replies people post, sliding by under the hero */
+@keyframes rh-marquee {
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+.rh-marquee {
+  mask-image: linear-gradient(to right, transparent, #000 12%, #000 88%, transparent);
+}
+
+.rh-marquee__track {
+  animation: rh-marquee 48s linear infinite;
+}
+
+.rh-marquee:hover .rh-marquee__track {
+  animation-play-state: paused;
+}
+
+/* the template's words arrive left to right, each underline drawing after its word */
+.rh-template .rh-part {
+  opacity: 0;
+  transform: translateY(10px);
+  transition:
+    opacity 500ms ease,
+    transform 600ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition-delay: calc(var(--i) * 110ms);
+}
+
+.rh-template .rh-rule {
+  transform: scaleX(0);
+  transition: transform 600ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition-delay: calc(var(--i) * 110ms + 180ms);
+}
+
+.rh-template[data-in] .rh-part {
+  opacity: 1;
+  transform: none;
+}
+
+.rh-template[data-in] .rh-rule {
+  transform: none;
+}
+
+/* the usual way crawls; the reply is done at once */
+.rh-speed .rh-step {
+  opacity: 0.35;
+  transition: opacity 400ms ease;
+  transition-delay: calc(var(--i) * 900ms + 200ms);
+}
+
+.rh-speed[data-in] .rh-step {
+  opacity: 1;
+}
+
+.rh-speed .rh-bar {
+  width: 0;
+}
+
+.rh-speed .rh-bar--slow {
+  transition: width 4.6s linear 200ms;
+}
+
+.rh-speed .rh-bar--fast {
+  transition: width 500ms cubic-bezier(0.2, 0.8, 0.2, 1) 300ms;
+}
+
+.rh-speed[data-in] .rh-bar {
+  width: 100%;
+}
+
+.rh-speed .rh-done {
+  opacity: 0;
+  transition: opacity 400ms ease 850ms;
+}
+
+.rh-speed[data-in] .rh-done {
+  opacity: 1;
 }

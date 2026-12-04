@@ -1,6 +1,4 @@
 //! Onboarding: sign in with the wallet, link the X account, approve the trading agent,
-//! authorize the Builder fee, and leave. HTTP-free so it is tested directly; `web.rs` serves
-//! it.
 //!
 //! - **The user's wallet signs every setup call, and the page sends it.** This server never
 //!   signs or sends for the user's wallet. For each call it hands out the exact `(to, data)`.
@@ -8,10 +6,9 @@
 //!   transaction to PopDEX's RPC. `confirm` then reads PopDEX's REST to see what took effect.
 //!   `typed_data` and `encode` accept only calls prepared for that wallet, and `encode` checks
 //!   the signature is the wallet's.
-//! - **Linking X:** the wallet asks for a one-time code and posts it from X
-//!   (`@bot #redartlink CODE`). The post proves control of the X account. The wallet then
-//!   confirms on the site, so a guessed code can never attach someone else's X account to a
-//!   wallet.
+//! - **Linking X:** "Connect X" on the site (`xlogin.rs`): X's own consent page, read-only
+//!   scopes, the token revoked right after reading the account's id and handle. No post and
+//!   no bot are involved.
 //! - **The agent:** a fresh key per approval, sealed at once (`crypto.rs`). It is approved as
 //!   `REDART` on the user's own account only (`isGlobal = false`), using one of the
 //!   account's 10 agent slots, and rotated with `replaceAgent`, never re-approved. PopDEX
@@ -32,24 +29,21 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use zeroize::Zeroize;
 
+use crate::command::Exchange;
 use crate::crypto::{MasterKey, agent_aad, random_bytes};
 use crate::siwe;
-use crate::users::{Agent, AgentStatus, User, Users, XLink};
+use crate::users::{Agent, AgentStatus, Terms, User, Users, XLink};
 
 /// The one agent name redart uses on every account.
 pub const AGENT_NAME: &str = "REDART";
-pub const LINK_TAG: &str = "#redartlink";
 pub const ROLE: &str = "trading";
-const CODE_TTL_MS: i64 = 15 * 60_000;
 /// PopDEX accepts an initial nonce up to an hour old; a pending agent is replaced before that.
 const PENDING_AGENT_TTL_MS: i64 = 50 * 60_000;
 /// An agent this close to expiring is offered a renewal.
-const RENEW_BEFORE_MS: i64 = 7 * 86_400_000;
+pub(crate) const RENEW_BEFORE_MS: i64 = 7 * 86_400_000;
 const PREPARED_TTL_MS: i64 = 60 * 60_000;
 const MAX_AGENTS: usize = 10;
 const MAX_NONCES: usize = 10_000;
-const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-const CODE_LEN: usize = 10;
 
 /// Who may link an X account.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,15 +105,13 @@ pub type Res<T> = Result<T, Fail>;
 
 pub struct Onboarding {
     pub users: Arc<Users>,
-    master: Arc<MasterKey>,
+    pub(crate) master: Arc<MasterKey>,
     rest: RestClient,
     network: Network,
     pub fee: Option<Fee>,
     pub bot_handle: String,
-    agent_days: i64,
+    pub(crate) agent_days: i64,
     linkers: Linkers,
-    /// code -> (wallet, created)
-    codes: Mutex<HashMap<String, (String, i64)>>,
     /// SIWE nonce -> issued
     nonces: Mutex<HashMap<String, i64>>,
     /// wallet -> calls handed out, with when
@@ -132,11 +124,11 @@ fn call_json(c: &Call) -> Value {
     json!({"to": format!("{:#x}", c.to), "data": format!("{}", c.data)})
 }
 
-fn addr(s: &str) -> Res<Address> {
+pub(crate) fn addr(s: &str) -> Res<Address> {
     s.parse().map_err(|_| Fail::bad("bad address"))
 }
 
-fn lower(a: &str) -> String {
+pub(crate) fn lower(a: &str) -> String {
     a.to_lowercase()
 }
 
@@ -161,19 +153,24 @@ impl Onboarding {
             bot_handle: bot_handle.to_string(),
             agent_days,
             linkers,
-            codes: Mutex::default(),
             nonces: Mutex::default(),
             prepared: Mutex::default(),
             changed: Arc::new(Notify::new()),
         }
     }
 
+        self
+    }
+
     pub fn network(&self) -> Network {
         self.network
     }
 
-    fn fee_rate(&self) -> Option<f64> {
-        self.fee.as_ref().map(Fee::rate_f64)
+    /// What each venue asks of a user on this server.
+    pub fn terms(&self) -> Terms {
+        Terms {
+            popdex_fee: self.fee.as_ref().map(Fee::rate_f64),
+        }
     }
 
     // -- sign in ------------------------------------------------------------------------
@@ -203,16 +200,32 @@ impl Onboarding {
 
     // -- status -------------------------------------------------------------------------
 
+    /// The wallet's setup, per venue. `ready` is true when at least one venue can trade.
     pub fn status(&self, wallet: &str, now_ms: i64) -> Value {
         let u = self.users.get(wallet);
-        let blocked = u.as_ref().map_or(Some("not signed in"), |u| u.blocked(now_ms, self.fee_rate()));
+        let t = self.terms();
+        let blocked = u.as_ref().map_or(Some("not signed in"), |u| u.blocked(now_ms, &t));
+        let on = |e: Exchange| u.as_ref().map_or(Some("not signed in"), |u| u.blocked_on(e, now_ms, &t));
         let link = |x: &Option<XLink>| x.as_ref().map(|x| json!({"handle": x.handle, "user_id": x.user_id}));
+        let agent = |a: Option<&Agent>| a.map(|a| json!({"address": a.address, "status": a.status, "expires_at_ms": a.expires_at_ms}));
+        let popdex_blocked = on(Exchange::PopDex);
+        let popdex = json!({
+            "agent": agent(u.as_ref().and_then(|u| u.agent.as_ref())),
+            "fee": self.fee.as_ref().map(|f| json!({"rate": f.rate, "builder": format!("{:#x}", f.builder), "authorized": u.as_ref().is_some_and(|u| u.builder_cap.as_deref().and_then(|c| c.parse::<f64>().ok()).is_some_and(|c| c + 1e-12 >= f.rate_f64()))})),
+            "ready": popdex_blocked.is_none(),
+            "blocked": popdex_blocked,
+        });
+            json!({
+                "network": h.network.name(),
+                "ready": b.is_none(),
+                "blocked": b,
+            })
+        });
         json!({
             "wallet": lower(wallet),
             "x": u.as_ref().and_then(|u| link(&u.x)),
-            "x_pending": u.as_ref().and_then(|u| link(&u.x_pending)),
-            "agent": u.as_ref().and_then(|u| u.agent.as_ref()).map(|a| json!({"address": a.address, "status": a.status, "expires_at_ms": a.expires_at_ms})),
-            "fee": self.fee.as_ref().map(|f| json!({"rate": f.rate, "builder": format!("{:#x}", f.builder), "authorized": u.as_ref().is_some_and(|u| u.builder_cap.as_deref().and_then(|c| c.parse::<f64>().ok()).is_some_and(|c| c + 1e-12 >= f.rate_f64()))})),
+            "default_venue": t.default_venue().name(),
+            "popdex": popdex,
             "ready": blocked.is_none(),
             "blocked": blocked,
         })
@@ -220,81 +233,26 @@ impl Onboarding {
 
     // -- X link -------------------------------------------------------------------------
 
-    pub fn link_code(&self, wallet: &str, now_ms: i64) -> Res<Value> {
-        let raw = random_bytes::<CODE_LEN>().map_err(Fail::internal)?;
-        let code: String = raw.iter().map(|b| CODE_ALPHABET[*b as usize % CODE_ALPHABET.len()] as char).collect();
-        let mut codes = self.codes.lock().expect("codes lock");
-        codes.retain(|_, (w, at)| now_ms - *at <= CODE_TTL_MS && *w != lower(wallet));
-        codes.insert(code.clone(), (lower(wallet), now_ms));
-        let text = format!("@{} {LINK_TAG} {code}", self.bot_handle);
-        Ok(json!({"code": code, "text": text, "expires_ms": now_ms + CODE_TTL_MS}))
-    }
-
-    /// The link code in a post, if it is a link post.
-    pub fn code_in(text: &str) -> Option<String> {
-        let mut words = text.split_whitespace();
-        words.by_ref().find(|w| w.eq_ignore_ascii_case(LINK_TAG))?;
-        let code = words.next()?.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_ascii_uppercase();
-        (code.len() == CODE_LEN && code.bytes().all(|b| CODE_ALPHABET.contains(&b))).then_some(code)
-    }
-
-    /// A post carrying a link code arrived from X account `x_user_id`. Returns the wallet it
-    /// is now waiting on, when the code was valid.
-    pub fn offer_link(&self, text: &str, x_user_id: &str, handle: &str, posted_ms: Option<i64>, now_ms: i64) -> Option<String> {
-        let code = Self::code_in(text)?;
+    /// Links the X account a "Connect X" flow proved (`xlogin.rs`) to the wallet that started
+    /// it. One X account trades one wallet: it leaves any other.
+    pub fn link_x(&self, wallet: &str, x_user_id: &str, handle: &str, now_ms: i64) -> Res<Value> {
         if !self.linkers.allows(x_user_id) {
-            tracing::info!("link post from {x_user_id} ignored: not on REDART_ALLOWED_AUTHORS");
-            return None;
+            self.users.audit(now_ms, wallet, "x.refused", json!({"x_user_id": x_user_id, "handle": handle}));
+            return Err(Fail { status: 403, msg: "this X account is not on the list of accounts that may use redart yet".into() });
         }
-        let (wallet, created) = {
-            let mut codes = self.codes.lock().expect("codes lock");
-            let (wallet, created) = codes.get(&code).cloned()?;
-            // posted after the code existed (a minute of clock skew), within its lifetime
-            if now_ms - created > CODE_TTL_MS || posted_ms.is_some_and(|p| p + 60_000 < created) {
-                return None;
-            }
-            codes.remove(&code);
-            (wallet, created)
-        };
         let link = XLink { user_id: x_user_id.to_string(), handle: handle.to_string(), at_ms: now_ms };
-        match self.users.update(&wallet, now_ms, |all, w| {
-            all.get_mut(w).ok_or("no such user")?.x_pending = Some(link);
-            Ok(())
-        }) {
-            Ok(_) => {
-                self.users.audit(now_ms, &wallet, "x.posted_code", json!({"x_user_id": x_user_id, "handle": handle, "code_age_ms": now_ms - created}));
-                Some(wallet)
-            }
-            Err(e) => {
-                tracing::error!("could not record the X link for {wallet}: {e}");
-                None
-            }
-        }
-    }
-
-    /// The wallet confirms the X account that posted its code.
-    pub fn confirm_link(&self, wallet: &str, now_ms: i64) -> Res<Value> {
-        let (x, _) = self
-            .users
+        self.users
             .update(wallet, now_ms, |all, w| {
-                let x = all.get_mut(w).and_then(|u| u.x_pending.take()).ok_or("no X account is waiting for confirmation")?;
-                // one X account trades one wallet: it leaves any other
                 for (other, u) in all.iter_mut() {
-                    if other != w {
-                        if u.x.as_ref().is_some_and(|o| o.user_id == x.user_id) {
-                            u.x = None;
-                        }
-                        if u.x_pending.as_ref().is_some_and(|o| o.user_id == x.user_id) {
-                            u.x_pending = None;
-                        }
+                    if other != w && u.x.as_ref().is_some_and(|o| o.user_id == link.user_id) {
+                        u.x = None;
                     }
                 }
-                let u = all.get_mut(w).ok_or("no such user")?;
-                u.x = Some(XLink { at_ms: now_ms, ..x.clone() });
-                Ok(x)
+                all.get_mut(w).ok_or("no such user")?.x = Some(link);
+                Ok(())
             })
-            .map_err(Fail::conflict)?;
-        self.users.audit(now_ms, wallet, "x.linked", json!({"x_user_id": x.user_id, "handle": x.handle}));
+            .map_err(Fail::internal)?;
+        self.users.audit(now_ms, wallet, "x.linked", json!({"x_user_id": x_user_id, "handle": handle}));
         self.changed.notify_one();
         Ok(self.status(wallet, now_ms))
     }
@@ -304,7 +262,6 @@ impl Onboarding {
             .update(wallet, now_ms, |all, w| {
                 let u = all.get_mut(w).ok_or("no such user")?;
                 u.x = None;
-                u.x_pending = None;
                 Ok(())
             })
             .map_err(Fail::internal)?;
@@ -368,13 +325,7 @@ impl Onboarding {
             return Err(Fail::conflict("your PopDEX account already has 10 agents; remove one in PopDEX first"));
         }
         // a fresh key, sealed before anything else happens with it
-        let key = PrivateKeySigner::random();
-        let agent = lower(&format!("{:#x}", key.address()));
-        let mut secret = key.to_bytes();
-        let sealed = self.master.seal(secret.as_slice(), &agent_aad(wallet, &agent, ROLE));
-        secret.0.zeroize();
-        drop(key);
-        let sealed = sealed.map_err(Fail::internal)?;
+        let (agent, sealed) = fresh_sealed_key(&self.master, wallet, ROLE)?;
         let new = addr(&agent)?;
         let call = match &ours_on_popdex {
             // PopDEX names are unique per account: an old REDART agent is rotated, never approved twice
@@ -427,7 +378,8 @@ impl Onboarding {
     pub async fn confirm(&self, wallet: &str, now_ms: i64) -> Res<Value> {
         let listed = self.rest.agents(addr(wallet)?).await.map_err(|e| Fail::upstream(format!("PopDEX: {e}")))?;
         let cap = self.builder_cap(wallet).await?;
-        let before = self.users.get(wallet).map(|u| u.blocked(now_ms, self.fee_rate()).is_none());
+        let t = self.terms();
+        let before = self.users.get(wallet).map(|u| u.ready_on(Exchange::PopDex, now_ms, &t));
         let (changes, user) = self
             .users
             .update(wallet, now_ms, |all, w| {
@@ -471,7 +423,7 @@ impl Onboarding {
         if !changes.is_empty() {
             self.users.audit(now_ms, wallet, "popdex.confirmed", json!(changes));
         }
-        if before != Some(user.blocked(now_ms, self.fee_rate()).is_none()) {
+        if before != Some(user.ready_on(Exchange::PopDex, now_ms, &t)) {
             self.changed.notify_one();
         }
         Ok(self.status(wallet, now_ms))
@@ -537,31 +489,33 @@ impl Onboarding {
         Ok(json!({"raw": format!("{tx}"), "hash": format!("{hash:#x}")}))
     }
 
-    /// The trading key for a user who can trade, opened from its seal. Only the venue registry
-    /// calls this, once per agent.
+    /// The PopDEX trading key for a user who can trade, opened from its seal. Only the venue
+    /// registry calls this, once per agent.
     pub fn open_agent(master: &MasterKey, u: &User) -> Result<PrivateKeySigner, String> {
-        let a = u.agent.as_ref().filter(|a| a.status == AgentStatus::Active).ok_or("no active agent")?;
-        let sealed = a.sealed.as_ref().ok_or("the agent key was dropped")?;
-        let bytes = master.open(sealed, &agent_aad(&u.wallet, &a.address, ROLE))?;
-        let key = PrivateKeySigner::from_slice(&bytes).map_err(|_| "the sealed agent key is not a private key".to_string())?;
-        if lower(&format!("{:#x}", key.address())) != a.address {
-            return Err("the sealed agent key does not match its address".into());
-        }
-        Ok(key)
+        open_sealed(master, &u.wallet, u.agent.as_ref(), ROLE)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn link_codes_are_read_only_from_link_posts() {
-        assert_eq!(Onboarding::code_in("@PinBot #redartlink ABCDEFGH23").as_deref(), Some("ABCDEFGH23"));
-        assert_eq!(Onboarding::code_in("@PinBot #RedartLink abcdefgh23.").as_deref(), Some("ABCDEFGH23"), "case and punctuation");
-        assert_eq!(Onboarding::code_in("@PinBot redartlink ABCDEFGH23"), None, "the hashtag is required");
-        assert_eq!(Onboarding::code_in("@PinBot #redartlink ABCDEFGH2"), None, "too short");
-        assert_eq!(Onboarding::code_in("@PinBot #redartlink ABCDEFGH20"), None, "0 is not in the alphabet");
-        assert_eq!(Onboarding::code_in("@PinBot long btc 20$"), None);
+/// Opens an active agent's key from its seal, checking it is the key of that address.
+pub(crate) fn open_sealed(master: &MasterKey, wallet: &str, agent: Option<&Agent>, role: &str) -> Result<PrivateKeySigner, String> {
+    let a = agent.filter(|a| a.status == AgentStatus::Active).ok_or("no active agent")?;
+    let sealed = a.sealed.as_ref().ok_or("the agent key was dropped")?;
+    let bytes = master.open(sealed, &agent_aad(wallet, &a.address, role))?;
+    let key = PrivateKeySigner::from_slice(&bytes).map_err(|_| "the sealed agent key is not a private key".to_string())?;
+    if lower(&format!("{:#x}", key.address())) != a.address {
+        return Err("the sealed agent key does not match its address".into());
     }
+    Ok(key)
+}
+
+/// A fresh agent key, sealed to (wallet, its address, role) at once. Returns its lowercase
+/// address and the seal; the key itself is wiped.
+pub(crate) fn fresh_sealed_key(master: &MasterKey, wallet: &str, role: &str) -> Res<(String, crate::crypto::Sealed)> {
+    let key = PrivateKeySigner::random();
+    let agent = lower(&format!("{:#x}", key.address()));
+    let mut secret = key.to_bytes();
+    let sealed = master.seal(secret.as_slice(), &agent_aad(wallet, &agent, role));
+    secret.0.zeroize();
+    drop(key);
+    Ok((agent, sealed.map_err(Fail::internal)?))
 }

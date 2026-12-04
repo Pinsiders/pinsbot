@@ -1,9 +1,9 @@
 //! The whole flow, per mention:
 //! mention (X's Filtered Stream with a catch-up search, or the Activity API stream with a
 //! poll of the mentions timeline) -> trade or not -> claim -> parse -> resolve -> execute
-//! (the author's own PopDEX account) -> reply (X API). X is the only source and the only
-//! destination. Anything that is not a trade gets no reply. A post carrying a link code
-//! (`#redartlink`) is handed to onboarding and never answered.
+//! `p`, `pd`, `popdex` or `*`) -> reply (X API). X is the only source and the only
+//! destination. Anything that is not a trade gets no reply, and X accounts nobody linked on
+//! the site are ignored.
 //!
 //! Built for speed:
 //! - Every ready user's venue is already warm (`accounts.rs`): reaching it is one lookup.
@@ -21,14 +21,13 @@ use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::accounts::Accounts;
-use crate::command::{Action, parse};
-use crate::markets::Markets;
+use crate::command::{Action, Exchange, parse};
 use crate::mentions::MentionRef;
 use crate::onboarding::Onboarding;
 use crate::reply::Replier;
 use crate::resolve::{Resolver, leverage};
 use crate::state::ClaimLog;
-use crate::venues::{Fill, Venue, is_active};
+use crate::venues::Fill;
 use crate::xapi::{Since, XApi, XError};
 
 /// Pages of 100 read per poll at most.
@@ -57,10 +56,9 @@ pub struct App {
     pub max_leverage: u32,
     pub x: Arc<XApi>,
     pub resolver: Resolver,
-    /// Each ready user's own PopDEX venue, by X user id.
+    /// Each ready user's own venues, by X user id.
     pub accounts: Arc<Accounts>,
     pub onboarding: Arc<Onboarding>,
-    pub markets: Markets,
     pub replier: Replier,
     pub claims: Mutex<ClaimLog>,
     pub health: Mutex<Health>,
@@ -96,7 +94,7 @@ fn price_words(px: f64) -> String {
 
 fn filled(f: &Fill, venue: &str, what: &str) -> String {
     let verb = if f.qty > 0.0 { "bought" } else { "sold" };
-    let note = if f.confirmed { "" } else { " Sent; PopDEX has not confirmed it yet." };
+    let note = if f.confirmed { String::new() } else { format!(" Sent; {} has not confirmed it yet.", venue.trim_end_matches(" paper")) };
     format!("{what} on {venue}: {verb} {} at ~{}.{note}", qty_words(f.qty), price_words(f.px))
 }
 
@@ -107,20 +105,10 @@ impl App {
 
     /// Queues `m` on its author's queue and returns at once. The receiver yields the reply
     /// text when the mention was claimed, None when it was skipped. Authors nobody linked get
-    /// no queue; a link post goes to onboarding.
+    /// no queue and no reply.
     pub fn dispatch(self: &Arc<Self>, m: MentionRef) -> oneshot::Receiver<Option<String>> {
         let (done, rx) = oneshot::channel();
-        if Onboarding::code_in(&m.text).is_some() {
-            if !m.repost && m.author_id != self.bot_user_id {
-                let now = redart_popdex::ws::now_ms();
-                if let Some(w) = self.onboarding.offer_link(&m.text, &m.author_id, &m.author_handle, m.created_secs.map(|s| s * 1000), now) {
-                    tracing::info!("@{} posted the link code of {w}; waiting for the wallet to confirm", m.author_handle);
-                }
-            }
-            let _ = done.send(None);
-            return rx;
-        }
-        if self.accounts.venue(&m.author_id).is_none() && self.accounts.users.by_x(&m.author_id).is_none() {
+        if !self.accounts.has_venue(&m.author_id) && self.accounts.users.by_x(&m.author_id).is_none() {
             let _ = done.send(None);
             return rx;
         }
@@ -222,24 +210,23 @@ impl App {
         if own || m.repost {
             return None;
         }
-        // Anything that is not a trade (or a try at one) gets no reply, no second read and no
-        // model call. It is not claimed either, so a full-text copy from another source can
-        // still be handled.
+        // Anything that is not a trade (or a try at one), any post naming two exchanges, and a
+        // whole post that opens with no size get no reply, no second read and no model call.
+        // They are not claimed either, so a full-text copy from another source can still be
+        // handled.
         let parsed = parse(&m.text);
         if !parsed.is_trade() {
             tracing::info!("mention {} is not a trade; no reply", m.id);
             return None;
         }
-        // Only linked X accounts trade, each on its own PopDEX account.
-        let venue = self.accounts.venue(&m.author_id);
-        let blocked = if venue.is_none() {
-            match self.accounts.blocked(&m.author_id, redart_popdex::ws::now_ms()) {
-                Some(why) => Some(why),
-                None => return None,
-            }
-        } else {
-            None
-        };
+        if m.full_text && parsed.missing_size() {
+            tracing::info!("mention {} opens with no size; no reply", m.id);
+            return None;
+        }
+        // Only linked X accounts trade, each on its own accounts; the rest get no reply.
+        if !self.accounts.has_venue(&m.author_id) && self.accounts.users.by_x(&m.author_id).is_none() {
+            return None;
+        }
         match self.claims.lock().expect("claims lock").claim(&m.id) {
             Ok(true) => {}
             Ok(false) => return None,
@@ -272,15 +259,22 @@ impl App {
                 }
             }
         };
+        // the full text names two exchanges, or opens with no size: nothing is executed and
+        // nothing is answered
+        if !fast {
+            let full = parse(&text);
+            if full.exchange_conflict || full.missing_size() {
+                tracing::info!("mention {} names two exchanges or no size; no reply", m.id);
+                return Some(String::new());
+            }
+        }
         if created.is_some_and(|c| Self::now_secs() - c > self.max_age_secs) {
             tracing::info!("mention {} is older than {} s; not executing", m.id, self.max_age_secs);
             return Some(String::new());
         }
 
-        let reply = match (&venue, blocked) {
-            (Some(v), _) => self.execute(&text, v.as_ref()).await,
-            (None, why) => format!("Not executed: {}.", why.unwrap_or("this account cannot trade yet")),
-        };
+        // a linked account that cannot trade on the venue it asked for gets the reason
+        let reply = self.execute(&m.author_id, &text).await;
         let executed = started.elapsed();
         match self.replier.reply(&m.id, &reply).await {
             Ok(Some(id)) => tracing::info!("replied to {} with {id}", m.id),
@@ -301,8 +295,8 @@ impl App {
         Some(reply)
     }
 
-    /// Parse, resolve and execute on `venue`; always returns the reply text.
-    pub async fn execute(&self, text: &str, venue: &dyn Venue) -> String {
+    /// Parse, resolve and execute on the author's venue for it; always returns the reply text.
+    pub async fn execute(&self, author_id: &str, text: &str) -> String {
         let parsed = parse(text);
         let intent = match self.resolver.intent(parsed, text).await {
             Ok(i) => i,
@@ -311,14 +305,22 @@ impl App {
         if !intent.from_model.is_empty() {
             tracing::info!("model supplied {:?} for {text:?}", intent.from_model);
         }
-        if !is_active(intent.exchange) {
-            return format!("{} is not active yet; PopDEX only for now. Nothing was executed.", intent.exchange.name());
-        }
-        let info = self.markets.get(intent.market);
+        let venue = match self.accounts.pick(author_id, intent.exchange, redart_popdex::ws::now_ms()) {
+            Ok(v) => v,
+            Err(why) => return format!("Not executed: {why}."),
+        };
+        let spec = match venue.spec(&intent.market) {
+            Ok(s) => s,
+            // not on the default venue, but on PopDEX: say how to trade it there
+            Err(why) if intent.exchange.is_none() && venue.exchange() != Exchange::PopDex && self.accounts.listed(Exchange::PopDex, &intent.market) => {
+                return format!("Not executed: {why}; add p to trade it on PopDEX.");
+            }
+            Err(why) => return format!("Not executed: {why}."),
+        };
         let label = venue.label();
         let name = intent.market.name();
         match intent.action {
-            Action::Close => match venue.close(info).await {
+            Action::Close => match venue.close(&intent.market).await {
                 Ok(f) => filled(&f, label, &format!("Closed {name}")),
                 Err(e) => format!("Not executed: {e}."),
             },
@@ -332,7 +334,7 @@ impl App {
                         Err(e) => return format!("Not executed: could not read the balance ({e})."),
                     }
                 };
-                let (lev, implied) = match leverage(usd, intent.leverage, available, info.max_leverage, self.max_leverage) {
+                let (lev, implied) = match leverage(usd, intent.leverage, available, spec.max_leverage, self.max_leverage) {
                     Ok(l) => l,
                     Err(why) => return format!("Not executed: {why}."),
                 };
@@ -342,7 +344,7 @@ impl App {
                     if side > 0 { "Long" } else { "Short" },
                     if implied { " (implied by size over balance)" } else { "" }
                 );
-                match venue.open(info, side, usd, lev).await {
+                match venue.open(&intent.market, side, usd, lev).await {
                     Ok(f) => filled(&f, label, &what),
                     Err(e) => format!("Not executed: {e}."),
                 }

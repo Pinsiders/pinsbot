@@ -14,12 +14,28 @@ export interface Step {
   rate?: string;
 }
 
+  action: Record<string, unknown>;
+  nonce: number;
+  typed_data: unknown;
+  exchange_url: string;
+  agent?: string;
+  expires_at_ms?: number;
+  rate?: string;
+}
+
+export interface Fee {
+  rate: string;
+  builder: string;
+}
+
 export interface SiteConfig {
   bot: string;
+  /** PopDEX's network, chain and RPC */
   network: 'mainnet' | 'testnet';
   chain_id: number;
   rpc: string;
-  fee: { rate: string; builder: string } | null;
+  fee: Fee | null;
+  /** where a post that names no exchange trades */
   min_trade_usd: number;
   max_trade_usd: number;
   max_leverage: number;
@@ -32,12 +48,25 @@ export interface XAccount {
   user_id: string;
 }
 
+export interface Agent {
+  address: string;
+  status: 'pending' | 'active' | 'expired' | 'revoked';
+  expires_at_ms: number;
+}
+
+/** One venue's setup for the signed-in wallet. */
+export interface VenueStatus {
+  agent: Agent | null;
+  fee: (Fee & { authorized: boolean }) | null;
+  ready: boolean;
+  blocked: string | null;
+}
+
 export interface Me {
   wallet: string;
   x: XAccount | null;
-  x_pending: XAccount | null;
-  agent: { address: string; status: 'pending' | 'active' | 'expired' | 'revoked'; expires_at_ms: number } | null;
-  fee: { rate: string; builder: string; authorized: boolean } | null;
+  popdex: VenueStatus;
+  /** true when at least one venue can trade */
   ready: boolean;
   blocked: string | null;
 }

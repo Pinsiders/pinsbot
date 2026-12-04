@@ -1,4 +1,4 @@
-//! The JSON API the site (`apps/web`, Next.js) uses for onboarding (`onboarding.rs`). The site
+//! The JSON API the site (`apps/web`, Next.js) uses for onboarding (`onboarding.rs` for PopDEX
 //! proxies `/api` here, so to the browser it is one origin: `REDART_PUBLIC_URL`. Served by the
 //! same Axum server as `/health`.
 //!
@@ -8,7 +8,10 @@
 //!   Origin equal to `REDART_PUBLIC_URL`. A cross-site page can send neither without CORS, which
 //!   is never enabled.
 //! - Responses are never cached or framed, and never sniffed as another type.
-//! - Bodies are capped at 16 KB; sign-in, link codes and setup steps are rate limited, per
+//! - "Connect X" (`xlogin.rs`): the callback is matched to the flow the signed-in wallet
+//!   started (by `state`, kept on the server) and to this browser (a short-lived cookie with
+//!   the same `state`, sent on X's redirect back).
+//! - Bodies are capped at 16 KB; sign-in, X connections and setup steps are rate limited, per
 //!   client address. The address comes from the proxy's `X-Real-IP` / `X-Forwarded-For` only
 //!   when the request came from this machine or `REDART_TRUST_PROXY` is on (a deployment
 //!   where only the reverse proxy can reach this server).
@@ -29,14 +32,18 @@ use serde_json::{Value, json};
 
 use crate::onboarding::{Fail, Onboarding};
 use crate::siwe::{TOKEN_TTL_MS, TokenKey};
+use crate::xlogin::XLogin;
 
 const COOKIE: &str = "redart_session";
+/// The X connection in progress on this browser (its OAuth `state`).
+const XFLOW_COOKIE: &str = "redart_xflow";
 
 /// (client or wallet, bucket) -> (window start ms, hits in the window)
 type Hits = HashMap<(String, &'static str), (i64, u32)>;
 
 pub struct Site {
     pub ob: Arc<Onboarding>,
+    x: Arc<XLogin>,
     tokens: TokenKey,
     /// `host[:port]`, as the sign-in message names it.
     domain: String,
@@ -56,11 +63,12 @@ fn now_ms() -> i64 {
 impl Site {
     /// `public_url` is the site's own address (`REDART_PUBLIC_URL`); `config` is what the page
     /// shows (fee, limits, network, bot).
-    pub fn new(ob: Arc<Onboarding>, session_secret: &[u8], public_url: &str, config: Value) -> Self {
+    pub fn new(ob: Arc<Onboarding>, x: Arc<XLogin>, session_secret: &[u8], public_url: &str, config: Value) -> Self {
         let origin = public_url.trim_end_matches('/').to_string();
         let domain = origin.split_once("://").map_or(origin.as_str(), |(_, d)| d).to_string();
         Self {
             ob,
+            x,
             tokens: TokenKey::new(session_secret),
             secure: origin.starts_with("https://"),
             trust_proxy: false,
@@ -109,6 +117,13 @@ impl IntoResponse for Fail {
     }
 }
 
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|kv| {
+        let (k, v) = kv.trim().split_once('=')?;
+        (k == name).then(|| v.to_string())
+    })
+}
+
 /// The signed-in wallet (lowercase 0x address).
 pub struct Wallet(pub String);
 
@@ -116,11 +131,10 @@ impl FromRequestParts<Arc<Site>> for Wallet {
     type Rejection = Fail;
 
     async fn from_request_parts(parts: &mut Parts, site: &Arc<Site>) -> Result<Self, Self::Rejection> {
-        let token = parts.headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|kv| {
-            let (k, v) = kv.trim().split_once('=')?;
-            (k == COOKIE).then(|| v.to_string())
-        });
-        token.and_then(|t| site.tokens.verify(&t, now_ms())).map(Wallet).ok_or_else(|| Fail::unauthorized("sign in with your wallet first"))
+        cookie(&parts.headers, COOKIE)
+            .and_then(|t| site.tokens.verify(&t, now_ms()))
+            .map(Wallet)
+            .ok_or_else(|| Fail::unauthorized("sign in with your wallet first"))
     }
 }
 
@@ -194,13 +208,56 @@ async fn me(State(site): S, Wallet(w): Wallet) -> Json<Value> {
     Json(site.ob.status(&w, now_ms()))
 }
 
-async fn link_code(State(site): S, _: SameSite, Wallet(w): Wallet) -> Result<Json<Value>, Fail> {
-    site.limit(&w, "link_code", 10, 3_600_000)?;
-    Ok(Json(site.ob.link_code(&w, now_ms())?))
+/// Starts "Connect X": X's authorize URL for the page to open, and the flow's cookie.
+async fn x_connect(State(site): S, _: SameSite, Wallet(w): Wallet) -> Result<Response, Fail> {
+    site.limit(&w, "x_connect", 20, 3_600_000)?;
+    let (url, state) = site.x.start(&w, now_ms())?;
+    let flow = format!("{XFLOW_COOKIE}={state}; HttpOnly; SameSite=Lax; Path=/api/x; Max-Age=600{}", if site.secure { "; Secure" } else { "" });
+    Ok(([(header::SET_COOKIE, flow)], Json(json!({"url": url}))).into_response())
 }
 
-async fn link_confirm(State(site): S, _: SameSite, Wallet(w): Wallet) -> Result<Json<Value>, Fail> {
-    Ok(Json(site.ob.confirm_link(&w, now_ms())?))
+#[derive(Deserialize)]
+struct Callback {
+    state: Option<String>,
+    code: Option<String>,
+    error: Option<String>,
+}
+
+/// X sends the browser back here. Links the account, then returns to the page with the
+/// outcome in `?x=` (`linked`, `denied`, `not_allowed` or `failed`).
+async fn x_callback(State(site): S, ci: ConnectInfo<SocketAddr>, h: HeaderMap, Query(q): Query<Callback>) -> Response {
+    let back = |outcome: &str| {
+        let clear = format!("{XFLOW_COOKIE}=; HttpOnly; SameSite=Lax; Path=/api/x; Max-Age=0{}", if site.secure { "; Secure" } else { "" });
+        ([(header::SET_COOKIE, clear), (header::LOCATION, format!("/?x={outcome}"))], StatusCode::SEE_OTHER).into_response()
+    };
+    if site.limit(&peer(&site, &ci, &h), "x_callback", 30, 60_000).is_err() {
+        return back("failed");
+    }
+    if q.error.is_some() {
+        return back("denied");
+    }
+    let (Some(state), Some(code)) = (q.state, q.code) else { return back("failed") };
+    // the flow must have started in this browser
+    if cookie(&h, XFLOW_COOKIE).as_deref() != Some(state.as_str()) {
+        tracing::warn!("X callback without its flow cookie; not linking");
+        return back("failed");
+    }
+    let now = now_ms();
+    let proven = match site.x.finish(&state, &code, now).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!("X connection failed: {}", e.msg);
+            return back("failed");
+        }
+    };
+    match site.ob.link_x(&proven.wallet, &proven.x_user_id, &proven.handle, now) {
+        Ok(_) => back("linked"),
+        Err(e) if e.status == 403 => back("not_allowed"),
+        Err(e) => {
+            tracing::warn!("could not link @{}: {}", proven.handle, e.msg);
+            back("failed")
+        }
+    }
 }
 
 async fn link_remove(State(site): S, _: SameSite, Wallet(w): Wallet) -> Result<Json<Value>, Fail> {
@@ -225,6 +282,23 @@ async fn confirm(State(site): S, _: SameSite, Wallet(w): Wallet) -> Result<Json<
 async fn leave_prepare(State(site): S, _: SameSite, Wallet(w): Wallet) -> Result<Json<Value>, Fail> {
     site.limit(&w, "prepare", 60, 3_600_000)?;
     Ok(Json(site.ob.prepare_leave(&w, now_ms()).await?))
+}
+
+#[derive(Deserialize)]
+struct Chain {
+    chain_id: u64,
+}
+
+    site.limit(&w, "prepare", 60, 3_600_000)?;
+}
+
+    site.limit(&w, "prepare", 60, 3_600_000)?;
+}
+
+    site.limit(&w, "confirm", 120, 3_600_000)?;
+}
+
+    site.limit(&w, "prepare", 60, 3_600_000)?;
 }
 
 #[derive(Deserialize)]
@@ -270,8 +344,8 @@ pub fn router(site: Arc<Site>) -> Router {
         .route("/api/auth/sign-in", post(sign_in))
         .route("/api/auth/sign-out", post(sign_out))
         .route("/api/me", get(me))
-        .route("/api/link/code", post(link_code))
-        .route("/api/link/confirm", post(link_confirm))
+        .route("/api/x/connect", post(x_connect))
+        .route("/api/x/callback", get(x_callback))
         .route("/api/link/remove", post(link_remove))
         .route("/api/agent/prepare", post(agent_prepare))
         .route("/api/fee/prepare", post(fee_prepare))

@@ -1,46 +1,84 @@
-//! Where a trade is executed. Only PopDEX is active; the other exchanges a command may name
+//! account through their own agent. A venue knows its own markets: it sizes, checks and sends
+//! name, are refused with a reply.
 
+pub mod paper;
 pub mod popdex;
 
 use async_trait::async_trait;
 
 use crate::command::Exchange;
-use crate::markets::MarketInfo;
+use crate::markets::Market;
 
 /// What a venue did with an order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fill {
     /// Base quantity, signed (+ bought, - sold).
     pub qty: f64,
-    /// Approximate price (the touch when the order was sent).
+    /// The fill price where the venue reports it, else the touch when the order was sent.
     pub px: f64,
-    /// Transaction hash, for live orders.
     pub tx: Option<String>,
-    /// False when a live order was sent but its receipt did not arrive in time.
+    /// False when a live order was sent but its confirmation did not arrive in time.
     pub confirmed: bool,
+}
+
+/// What sizing an order in one market needs, in the venue's own terms.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spec {
+    /// The market's name on this venue ("BTC", "BTCUSDT"), for its price feed.
+    pub quote_key: String,
+    /// Size step, in base units.
+    pub lot: f64,
+    /// Smallest size, in base units.
+    pub min_qty: f64,
+    /// Smallest position in USD: the venue's own minimum raised to `REDART_MIN_TRADE_USD`.
+    pub min_notional: f64,
+    pub max_leverage: u32,
+}
+
+/// A venue's markets.
+pub trait Specs: Send + Sync {
+    /// The spec for `m`, or why it cannot be traded here (for the reply).
+    fn spec(&self, m: &Market) -> Result<Spec, String>;
 }
 
 #[async_trait]
 pub trait Venue: Send + Sync {
-    /// "PopDEX" or "PopDEX paper".
     fn label(&self) -> &'static str;
+    fn exchange(&self) -> Exchange;
+    /// The market's spec here, or why it cannot be traded here.
+    fn spec(&self, m: &Market) -> Result<Spec, String>;
     /// USD available to open a position with.
     async fn available_usd(&self) -> Result<f64, String>;
     /// A market order of `usd` notional on `side` (+1 long, -1 short) at `leverage`.
-    async fn open(&self, m: &MarketInfo, side: i8, usd: f64, leverage: u32) -> Result<Fill, String>;
+    async fn open(&self, m: &Market, side: i8, usd: f64, leverage: u32) -> Result<Fill, String>;
     /// Closes the whole position in `m` with a reduce-only market order.
-    async fn close(&self, m: &MarketInfo) -> Result<Fill, String>;
+    async fn close(&self, m: &Market) -> Result<Fill, String>;
 }
 
-/// Whether trades on this exchange are executed. Only PopDEX, for now.
-pub fn is_active(e: Exchange) -> bool {
-    e == Exchange::PopDex
+    match e {
+        Exchange::PopDex => true,
+    }
 }
 
 /// Base quantity for `usd` at `px`, floored to the lot, and its notional.
 pub fn size(usd: f64, px: f64, lot: f64) -> (f64, f64) {
     let qty = ((usd / px) / lot + 1e-9).floor() * lot;
     (qty, qty * px)
+}
+
+/// The position after rounding down to the lot must reach the market's minimum (its minimum
+/// value, and its minimum size at this price). The refusal names the smallest amount that
+/// works at this price.
+pub fn check_notional(notional: f64, spec: &Spec, px: f64, name: &str) -> Result<(), String> {
+    let need = spec.min_notional.max(spec.min_qty * px);
+    if notional + 1e-9 < need {
+        let step = spec.lot * px;
+        // rounded up to the cent, so the amount named really is enough
+        let smallest = ((need / step - 1e-9).ceil() * step * 100.0 - 1e-6).ceil() / 100.0;
+        let min = if (need - need.round()).abs() < 1e-9 { format!("{need:.0}") } else { format!("{need:.2}") };
+        return Err(format!("the smallest {name} trade is ${min}; {name} trades in steps of ${step:.2} at this price, so use ${smallest:.2} or more"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -53,5 +91,19 @@ mod tests {
         assert!((q - 0.0001).abs() < 1e-12 && (n - 6.124).abs() < 1e-9);
         let (q, _) = size(100.0, 3_000.0, 0.001);
         assert!((q - 0.033).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_minimum_names_the_smallest_amount_that_works() {
+        let spec = Spec { quote_key: "BTC".into(), lot: 0.0001, min_qty: 0.0001, min_notional: 15.0, max_leverage: 40 };
+        let e = check_notional(12.0, &spec, 60_000.0, "BTC").unwrap_err();
+        assert_eq!(e, "the smallest BTC trade is $15; BTC trades in steps of $6.00 at this price, so use $18.00 or more");
+        assert!(check_notional(18.0, &spec, 60_000.0, "BTC").is_ok());
+        let e = check_notional(12.0, &spec, 60_010.0, "BTC").unwrap_err();
+        assert!(e.ends_with("so use $18.01 or more"), "$18.00 would floor to 0.0002 BTC: {e}");
+        // a minimum size worth more than the minimum value sets the floor
+        let pepe = Spec { quote_key: "kPEPEUSDT".into(), lot: 1.0, min_qty: 1000.0, min_notional: 15.0, max_leverage: 20 };
+        let e = check_notional(16.0, &pepe, 0.02, "KPEPE").unwrap_err();
+        assert_eq!(e, "the smallest KPEPE trade is $20; KPEPE trades in steps of $0.02 at this price, so use $20.00 or more");
     }
 }

@@ -39,6 +39,7 @@ services:
       dockerfile: deploy/web.Dockerfile
       args:
         REDART_API_URL: http://server:8080
+        REDART_SITE_URL: https://${REDART_DOMAIN:?set REDART_DOMAIN in .env}
     depends_on:
       - server
     restart: unless-stopped

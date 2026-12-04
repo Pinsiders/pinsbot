@@ -1,4 +1,4 @@
-# Only what the images need: Cargo.toml, Cargo.lock, crates/, config/, apps/web/, the pnpm
+# Only what the images need: Cargo.toml, Cargo.lock, crates/, apps/web/, the pnpm
 # workspace files and tools/xcheck/package.json.
 .git
 .claude

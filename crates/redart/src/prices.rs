@@ -1,5 +1,8 @@
-//! The latest PopDEX touch per market, kept in memory from the public book feed, so sizing
-//! an order costs no request at trade time.
+//! The latest touch per market, one book per venue, kept in memory from the venue's public
+//! feed, so sizing an order costs no request at trade time.
+//!
+//! - PopDEX: the book channel of each symbol.
+//!   quotes fresh (`bbo` pushes only on a change).
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -28,15 +31,28 @@ impl Quote {
     }
 }
 
-#[derive(Clone, Default)]
-pub struct PriceBook(Arc<RwLock<HashMap<String, Quote>>>);
+#[derive(Clone)]
+pub struct PriceBook {
+    venue: &'static str,
+    quotes: Arc<RwLock<HashMap<String, Quote>>>,
+}
+
+impl Default for PriceBook {
+    fn default() -> Self {
+        Self::new("PopDEX")
+    }
+}
 
 impl PriceBook {
-    /// Follows the public book feed of each symbol in the background.
-    pub fn spawn(network: Network, symbols: &[&str]) -> Self {
-        let book = Self::default();
-        let mut rx = spawn_market_feeds(network, &symbols.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        let b = book.clone();
+    /// An empty book for `venue` (named in refusals).
+    pub fn new(venue: &'static str) -> Self {
+        Self { venue, quotes: Arc::default() }
+    }
+
+    /// Follows PopDEX's public book feed of each symbol in the background, into this book.
+    pub fn follow_popdex(&self, network: Network, symbols: &[String]) {
+        let mut rx = spawn_market_feeds(network, symbols);
+        let b = self.clone();
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
                 match ev {
@@ -49,23 +65,43 @@ impl PriceBook {
                 }
             }
         });
-        book
     }
 
-    pub fn set(&self, symbol: &str, bid: f64, ask: f64, at_ms: i64) {
-        self.0.write().expect("prices lock").insert(symbol.to_string(), Quote { bid, ask, heard_ms: at_ms });
+    /// into this book.
+        let names: Vec<&str> = coins.iter().map(String::as_str).collect();
+        let mut rx = spawn_bbo(ws_url, &names);
+        let b = self.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    FeedEvent::Bbo(q) => b.set(&q.coin, q.bid, q.ask, q.recv_ms),
+                    FeedEvent::Alive { recv_ms } => b.heard_all(recv_ms),
+                }
+            }
+        });
     }
 
-    fn heard(&self, symbol: &str, at_ms: i64) {
-        if let Some(q) = self.0.write().expect("prices lock").get_mut(symbol) {
+    pub fn set(&self, key: &str, bid: f64, ask: f64, at_ms: i64) {
+        self.quotes.write().expect("prices lock").insert(key.to_string(), Quote { bid, ask, heard_ms: at_ms });
+    }
+
+    fn heard(&self, key: &str, at_ms: i64) {
+        if let Some(q) = self.quotes.write().expect("prices lock").get_mut(key) {
             q.heard_ms = q.heard_ms.max(at_ms);
         }
     }
 
-    pub fn quote(&self, symbol: &str, now_ms: i64) -> Result<Quote, String> {
-        let q = self.0.read().expect("prices lock").get(symbol).copied().ok_or("no PopDEX price for this market yet")?;
+    /// The feed of every market in this book is alive at `at_ms`.
+    pub fn heard_all(&self, at_ms: i64) {
+        for q in self.quotes.write().expect("prices lock").values_mut() {
+            q.heard_ms = q.heard_ms.max(at_ms);
+        }
+    }
+
+    pub fn quote(&self, key: &str, now_ms: i64) -> Result<Quote, String> {
+        let q = self.quotes.read().expect("prices lock").get(key).copied().ok_or_else(|| format!("no {} price for this market yet", self.venue))?;
         if now_ms - q.heard_ms > MAX_QUOTE_AGE_MS {
-            return Err("the PopDEX price feed for this market is stale".into());
+            return Err(format!("the {} price feed for this market is stale", self.venue));
         }
         Ok(q)
     }

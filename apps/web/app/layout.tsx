@@ -1,17 +1,28 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import type { ReactNode } from 'react';
 import './globals.css';
 
+const site = process.env.REDART_SITE_URL ?? 'https://redart.bot';
+const title = 'redart: trade the tweet';
+
 export const metadata: Metadata = {
-  title: 'redart: trade on PopDEX from X',
-  description: 'Link your X account and your PopDEX wallet once, then trade by posting on X.',
+  metadataBase: new URL(site),
+  title,
+  description,
   referrer: 'no-referrer',
+  openGraph: { title, description, url: site, siteName: 'redart', type: 'website' },
+  twitter: { card: 'summary_large_image', site: '@redartbot', title, description },
+};
+
+export const viewport: Viewport = {
+  themeColor: '#000000',
+  colorScheme: 'dark',
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en">
-      <body className="min-h-screen font-sans text-[15px] leading-relaxed text-slate-100 antialiased">{children}</body>
+      <body className="min-h-screen font-sans text-[15px] leading-relaxed text-fg antialiased">{children}</body>
     </html>
   );
 }
