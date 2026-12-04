@@ -14,7 +14,7 @@ COPY apps/web apps/web
 ARG BOT_API_URL=http://server:8080
 ENV BOT_API_URL=$BOT_API_URL
 # the site's own address, for the absolute links in its social card
-ARG BOT_SITE_URL=https://redart.bot
+ARG BOT_SITE_URL=https://mt.pinsider.org
 ENV BOT_SITE_URL=$BOT_SITE_URL
 RUN pnpm --filter @redart/web build
 

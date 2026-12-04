@@ -2,7 +2,7 @@ import type { Metadata, Viewport } from 'next';
 import type { ReactNode } from 'react';
 import './globals.css';
 
-const site = process.env.BOT_SITE_URL ?? 'https://redart.bot';
+const site = process.env.BOT_SITE_URL ?? 'https://mt.pinsider.org';
 const title = 'redart: trade the tweet';
 
 export const metadata: Metadata = {
