@@ -73,6 +73,18 @@ impl Parsed {
     }
 }
 
+impl Parsed {
+    /// A trade, or a try at one: a complete command, or at least two of action, market and
+    /// size (one may be missing, misspelled or in conflict). Only these get a reply; every
+    /// other mention is left unanswered and is never read again or sent to the model.
+    pub fn is_trade(&self) -> bool {
+        self.complete() || [self.action.is_some(), self.market.is_some(), self.usd.is_some()].into_iter().filter(|b| *b).count() >= 2
+    }
+}
+
+/// The words the parser reads as an action, for the Filtered Stream rule.
+pub const ACTION_WORDS: [&str; 3] = ["long", "short", "close"];
+
 /// Words that carry no value: they may appear anywhere and are skipped.
 const FILLER: &[&str] = &[
     "open", "position", "pos", "a", "an", "the", "my", "on", "at", "with", "for", "of", "to", "please", "pls", "market", "size", "usd", "usdt", "lev",
@@ -209,5 +221,15 @@ mod tests {
         assert!(parse("close eth").complete(), "a close needs none");
         assert_eq!(parse("long btc 10 10").problems, Vec::<String>::new(), "the same value twice is fine");
         assert!(parse("gm 🚀 https://t.co/x @someone").problems.is_empty());
+    }
+
+    #[test]
+    fn only_trades_and_tries_at_one_count() {
+        for t in ["@pinbot long btc 10$", "close eth", "long btc", "buy some btc 20$", "long btc eth 20$", "short 50"] {
+            assert!(parse(t).is_trade(), "{t}");
+        }
+        for t in ["@pinbot gm", "thanks!", "btc to the moon", "long day", "what is 50x?", "@pinbot how do I start"] {
+            assert!(!parse(t).is_trade(), "{t}");
+        }
     }
 }

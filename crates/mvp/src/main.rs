@@ -1,6 +1,7 @@
-//! `pinmaker-mvp`: takes mentions from the official X API only (the Activity API stream in
-//! real time, with a backstop poll of the mentions timeline) and runs each through the
-//! pipeline. Axum serves one route, `GET /health`.
+//! `pinmaker-mvp`: takes mentions from the official X API only and runs each through the
+//! pipeline. By default the Filtered Stream delivers only trade-like posts from allowed
+//! authors (chatter is never read or billed), with a catch-up search after drops. Axum serves
+//! one route, `GET /health`.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -10,10 +11,12 @@ use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use pinmaker_mvp::activity;
-use pinmaker_mvp::config::{Config, ExecMode, ReplyMode};
+use pinmaker_mvp::config::{Config, ExecMode, ReplyMode, Source};
+use pinmaker_mvp::filtered::{self, Coverage};
 use pinmaker_mvp::markets::{Market, Markets};
 use pinmaker_mvp::pipeline::{App, Health};
 use pinmaker_mvp::prices::PriceBook;
+use pinmaker_mvp::push::Link;
 use pinmaker_mvp::reply::Replier;
 use pinmaker_mvp::resolve::{ModelClient, Resolver};
 use pinmaker_mvp::state::ClaimLog;
@@ -69,6 +72,83 @@ async fn bot_account(x: &XApi, cfg: &Config) -> Result<String, String> {
     }
 }
 
+fn now_secs() -> i64 {
+    pinmaker_popdex::ws::now_ms() / 1000
+}
+
+/// Sends what a stream reads to its author's queue.
+fn dispatcher(app: Arc<App>) -> tokio::sync::mpsc::Sender<pinmaker_mvp::mentions::MentionRef> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+    tokio::spawn(async move {
+        while let Some(m) = rx.recv().await {
+            drop(app.dispatch(m));
+        }
+    });
+    tx
+}
+
+/// The Filtered Stream: the rules are set up in the background and retried every 30 s until
+/// they work; the catch-up search covers meanwhile.
+fn spawn_filtered(x: Arc<XApi>, app: Arc<App>, bearer: String, queries: Vec<String>, coverage: Arc<Mutex<Coverage>>) {
+    tokio::spawn(async move {
+        let ids = loop {
+            match filtered::sync(&x, &queries).await {
+                Ok(ids) => break ids,
+                Err(e) => {
+                    tracing::error!("could not set the Filtered Stream rules ({e}); retrying in 30 s, the catch-up search covers meanwhile");
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            }
+        };
+        tracing::info!("{} Filtered Stream rule(s) for {} allowed author(s)", ids.len(), app.allowed_authors.len());
+        let tx = dispatcher(app.clone());
+        let why = filtered::run(&x, &bearer, ids, tx, move |link| {
+            app.health.lock().expect("health lock").stream_connected = link == Link::Up;
+            coverage.lock().expect("coverage lock").link(link, now_secs());
+        })
+        .await;
+        tracing::error!("filtered stream stopped ({why:?}); the catch-up search keeps running");
+    });
+}
+
+/// The Activity API stream: subscriptions are set up in the background and retried every
+/// 30 s until they work; the poll covers meanwhile.
+fn spawn_activity(x: Arc<XApi>, app: Arc<App>, bearer: String, bot_user_id: String, replies: bool) {
+    let events: Vec<&'static str> = if replies { vec![activity::MENTION, activity::REPLY] } else { vec![activity::MENTION] };
+    tokio::spawn(async move {
+        loop {
+            match activity::ensure(&x, &bot_user_id, &events).await {
+                Ok(subs) => {
+                    for s in subs {
+                        tracing::info!("subscribed: {} for {} ({})", s.event_type, s.user_id, if s.id.is_empty() { "existing" } else { &s.id });
+                    }
+                    break;
+                }
+                Err(e) => {
+                    tracing::error!("could not subscribe to mentions ({e}); retrying in 30 s, the poll covers meanwhile");
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            }
+        }
+        let tx = dispatcher(app.clone());
+        let why =
+            activity::run(x.base(), &bearer, &bot_user_id, tx, move |link| app.health.lock().expect("health lock").stream_connected = link == Link::Up).await;
+        tracing::error!("activity stream stopped ({why:?}); the poll continues");
+    });
+}
+
+/// The mentions timeline poll: the Activity API backstop, or the only source.
+fn spawn_poll(app: Arc<App>, every: Duration) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            app.poll_once().await;
+        }
+    });
+}
+
 #[tokio::main]
 async fn main() -> Result<(), String> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
@@ -115,10 +195,10 @@ async fn main() -> Result<(), String> {
     tracing::info!(
         "pinmaker-mvp: @{} ({bot_user_id}) | mentions {} | exec {} on {} | replies {} | {} allowed author(s) | model {}",
         cfg.bot_handle,
-        if cfg.stream {
-            format!("X Activity API stream + poll every {} s", cfg.poll.as_secs_f64())
-        } else {
-            format!("poll every {} s", cfg.poll.as_secs_f64())
+        match cfg.source {
+            Source::Filtered => "Filtered Stream (trades from allowed authors only) + catch-up search".to_string(),
+            Source::Activity => format!("Activity API stream + poll every {} s", cfg.poll.as_secs_f64()),
+            Source::Poll => format!("poll every {} s", cfg.poll.as_secs_f64()),
         },
         shared.exec,
         shared.network,
@@ -127,56 +207,42 @@ async fn main() -> Result<(), String> {
         if cfg.model_url.is_some() { "on" } else { "off" }
     );
 
-    // Real time: X pushes each mention over the Activity API stream; each goes straight to
-    // its author's queue. The subscriptions are set up in the background and retried every
-    // 30 s until they work, so a network blip at start does not leave only the poll.
-    if let (true, Some(bearer)) = (cfg.stream, cfg.x_bearer.clone()) {
-        let events: Vec<&'static str> = if cfg.stream_replies { vec![activity::MENTION, activity::REPLY] } else { vec![activity::MENTION] };
-        let (x, a, id) = (x.clone(), app.clone(), bot_user_id.clone());
-        tokio::spawn(async move {
-            loop {
-                match activity::ensure(&x, &id, &events).await {
-                    Ok(subs) => {
-                        for s in subs {
-                            tracing::info!("subscribed: {} for {} ({})", s.event_type, s.user_id, if s.id.is_empty() { "existing" } else { &s.id });
-                        }
-                        break;
-                    }
-                    Err(e) => {
-                        tracing::error!("could not subscribe to mentions ({e}); retrying in 30 s, the poll covers meanwhile");
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                    }
-                }
-            }
-            let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
-            let d = a.clone();
+    match (cfg.source, cfg.x_bearer.clone()) {
+        (Source::Filtered, Some(bearer)) => {
+            let mut authors: Vec<String> = cfg.allowed_authors.iter().cloned().collect();
+            authors.sort();
+            let queries = filtered::rules(&cfg.bot_handle, &authors)?;
+            let coverage = Arc::new(Mutex::new(Coverage::starting(now_secs() - cfg.max_age_secs)));
+            spawn_filtered(x.clone(), app.clone(), bearer, queries.clone(), coverage.clone());
+            // X allows 450 recent searches per 15 minutes per app: one every 2 s, and a round
+            // runs one search per rule
+            let every = cfg.poll.max(Duration::from_secs(2 * queries.len() as u64));
+            let a = app.clone();
             tokio::spawn(async move {
-                while let Some(m) = rx.recv().await {
-                    drop(d.dispatch(m));
+                let mut tick = tokio::time::interval(every);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    let round = now_secs();
+                    let Some(from) = coverage.lock().expect("coverage lock").pending(round) else { continue };
+                    if a.catch_up(&queries, from).await.is_ok() {
+                        coverage.lock().expect("coverage lock").searched(round);
+                    }
                 }
             });
-            let h = a.clone();
-            let why = activity::run(x.base(), &bearer, &id, tx, move |up| h.health.lock().expect("health lock").stream_connected = up).await;
-            tracing::error!("activity stream stopped ({why:?}); the poll continues");
-        });
-    }
-
-    let poll = cfg.poll;
-    let a = app.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(poll);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            a.poll_once().await;
         }
-    });
+        (Source::Activity, Some(bearer)) => {
+            spawn_activity(x.clone(), app.clone(), bearer, bot_user_id.clone(), cfg.stream_replies);
+            spawn_poll(app.clone(), cfg.poll);
+        }
+        _ => spawn_poll(app.clone(), cfg.poll),
+    }
 
     let router = Router::new().route("/health", get(health)).with_state(shared);
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.map_err(|e| e.to_string())?;
     tracing::info!("health on http://{}/health", cfg.bind);
-    // Nothing to switch off on the way out: the Activity API bills delivered events, and with
-    // no stream open nothing is delivered. The subscriptions are reused on the next start.
+    // Nothing to switch off on the way out: both streams bill what they deliver, and with no
+    // stream open nothing is delivered. Rules and subscriptions are reused on the next start.
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

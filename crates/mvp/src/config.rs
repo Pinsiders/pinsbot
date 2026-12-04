@@ -24,6 +24,19 @@ pub enum ExecMode {
     Live,
 }
 
+/// Where mentions come from. All three are the official X API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The Filtered Stream: X delivers only trade-like posts from allowed authors, so chatter
+    /// is never read or billed. Catch-up by recent search after drops.
+    Filtered,
+    /// The Activity API stream: every mention and reply is delivered and billed, whatever it
+    /// says. Backstop poll of the mentions timeline.
+    Activity,
+    /// The mentions timeline poll alone (no Bearer token needed); every mention is billed.
+    Poll,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplyMode {
     /// Replies are written to the log only.
@@ -43,13 +56,13 @@ pub struct Config {
     /// Numeric X user ids allowed to trade. Everyone else is ignored: without this list,
     /// anyone who mentions the bot could trade the configured account.
     pub allowed_authors: HashSet<String>,
-    /// Real-time mentions over the X Activity API stream.
-    pub stream: bool,
-    /// Also subscribe to replies addressed to the bot (`post.reply.create`): a reply to one
-    /// of the bot's posts does not count as a mention for the Activity API.
+    pub source: Source,
+    /// Activity API only: also subscribe to replies addressed to the bot
+    /// (`post.reply.create`), since a reply to one of the bot's posts does not count as a
+    /// mention there.
     pub stream_replies: bool,
-    /// The backstop poll of the mentions timeline (with the stream on) or the only source
-    /// (with it off).
+    /// How often the catch-up search runs while it is needed (Filtered Stream), or the
+    /// mentions poll (Activity API backstop, or the only source).
     pub poll: Duration,
     /// Mentions older than this are never executed (a restart or an outage never acts on
     /// old commands).
@@ -58,7 +71,7 @@ pub struct Config {
     pub x_base: String,
     /// The bot account's OAuth 1.0a keys: mentions, post reads, subscriptions, replies.
     pub x_credentials: Credentials,
-    /// The app's Bearer token: the Activity API stream accepts nothing else.
+    /// The app's Bearer token: both streams, the rules and the catch-up search take it.
     pub x_bearer: Option<String>,
     pub network: Network,
     pub exec_mode: ExecMode,
@@ -134,21 +147,26 @@ impl Config {
             "off" | "0" | "false" => Ok(false),
             other => Err(format!("{k}: {other} (use on or off)")),
         };
-        let stream = switch("MVP_STREAM")?;
+        let source = match get("MVP_MENTIONS").as_deref().unwrap_or("filtered") {
+            "filtered" => Source::Filtered,
+            "activity" => Source::Activity,
+            "poll" => Source::Poll,
+            other => return Err(format!("MVP_MENTIONS: {other} (use filtered, activity or poll)")),
+        };
         let x_bearer = get("X_BEARER_TOKEN");
-        if stream && x_bearer.is_none() {
-            return Err("the Activity API stream needs X_BEARER_TOKEN (the app's Bearer token); or set MVP_STREAM=off to poll only".into());
+        if source != Source::Poll && x_bearer.is_none() {
+            return Err("MVP_MENTIONS=filtered and activity need X_BEARER_TOKEN (the app's Bearer token); or set MVP_MENTIONS=poll".into());
         }
         let cfg = Self {
             bind: parse("MVP_BIND", get("MVP_BIND"), SocketAddr::from(([127, 0, 0, 1], 8080)))?,
             bot_handle,
             bot_user_id: get("MVP_BOT_USER_ID"),
             allowed_authors,
-            stream,
+            source,
             stream_replies: switch("MVP_STREAM_REPLIES")?,
-            // with the stream on the poll only catches what it misses; without it, poll as
-            // fast as X allows
-            poll: Duration::from_millis(parse("MVP_POLL_MS", get("MVP_POLL_MS"), if stream { 30_000 } else { MIN_POLL_MS })?),
+            // with a stream the poll only catches what it misses; alone, it polls as fast as X
+            // allows
+            poll: Duration::from_millis(parse("MVP_POLL_MS", get("MVP_POLL_MS"), if source == Source::Poll { MIN_POLL_MS } else { 30_000 })?),
             max_age_secs: parse("MVP_MAX_AGE_SECS", get("MVP_MAX_AGE_SECS"), 600)?,
             reply_mode,
             x_base: get("X_API_BASE").unwrap_or_else(|| crate::xapi::API_BASE.into()),
@@ -202,11 +220,14 @@ mod tests {
         assert_eq!((c.exec_mode, c.reply_mode, c.network), (ExecMode::Paper, ReplyMode::Log, Network::Testnet));
         assert_eq!(c.bot_handle, "pinbot");
         assert_eq!(c.allowed_authors.len(), 2);
-        assert!(c.stream && c.stream_replies, "real time, mentions and replies, by default");
-        assert_eq!(c.poll, Duration::from_secs(30), "with the stream on, polling is a backstop");
+        assert_eq!(c.source, Source::Filtered, "only trade-like posts are read by default");
+        assert_eq!(c.poll, Duration::from_secs(30), "with a stream, the poll is a backstop");
         let mut v = BASE.to_vec();
-        v.push(("MVP_STREAM", "off"));
-        assert_eq!(Config::from_lookup(env(&v)).unwrap().poll, Duration::from_secs(3), "without it, poll as fast as X allows");
+        v.push(("MVP_MENTIONS", "activity"));
+        assert_eq!(Config::from_lookup(env(&v)).unwrap().source, Source::Activity);
+        let mut v = BASE.to_vec();
+        v.push(("MVP_MENTIONS", "poll"));
+        assert_eq!(Config::from_lookup(env(&v)).unwrap().poll, Duration::from_secs(3), "alone, poll as fast as X allows");
         v.push(("MVP_POLL_MS", "1000"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("at least 3000"));
     }
@@ -232,7 +253,7 @@ mod tests {
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("X_ACCESS_SECRET"));
         let mut v: Vec<_> = BASE.iter().copied().filter(|(k, _)| *k != "X_BEARER_TOKEN").collect();
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("X_BEARER_TOKEN"));
-        v.push(("MVP_STREAM", "off"));
+        v.push(("MVP_MENTIONS", "poll"));
         assert!(Config::from_lookup(env(&v)).is_ok(), "polling alone needs only the user keys");
     }
 }

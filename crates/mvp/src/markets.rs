@@ -37,6 +37,13 @@ impl Market {
         }
     }
 
+    /// Every word `from_word` reads, for the Filtered Stream rule.
+    pub const WORDS: [&str; 18] = [
+        "btc", "bitcoin", "xbt", "eth", "ether", "ethereum", "us500", "spx", "sp500", "s&p", "s&p500", "us100", "ndx", "nasdaq", "nas100", "tech100",
+        // cashtags are their own token on X, so they are matched as cashtags too
+        "$btc", "$eth",
+    ];
+
     /// The words a post may use for it (lowercase, without a leading `$`).
     pub fn from_word(w: &str) -> Option<Market> {
         Some(match w {

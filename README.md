@@ -5,32 +5,42 @@ One flow, nothing else:
 Everything on X goes through the official X API v2 and nothing else: no third-party
 readers or scrapers.
 
-1. **Mention monitoring:** the X Activity API, in real time.
-   - Subscriptions to `post.mention.create` and `post.reply.create` for the bot's user id
-     (a reply to one of the bot's posts is not a mention for X, so it has its own event).
-   - X pushes each event over the persistent stream `GET /2/activity/stream`.
-   - `GET /2/users/:id/mentions` runs as a backstop poll.
-2. **Read the post:**
+1. **Mention monitoring:** X's Filtered Stream, in real time, reading trades only.
+   - Rules that X applies before delivery: the post mentions the bot, contains a trade word
+     (an action or a market the parser reads), comes from an allowed author (`from:<id>`),
+     and is not a repost or a quote.
+   - Chatter, questions and strangers are never delivered, so they are never read or
+     billed.
+   - X pushes matches over `GET /2/tweets/search/stream`. After a drop, and at start, recent
+     search (`GET /2/tweets/search/recent`) with the same rules covers the gap.
+   - Alternatives (`MVP_MENTIONS`): the Activity API stream (`activity`), which delivers
+     and bills every mention, or the mentions poll alone (`poll`).
+2. **Trade or not:** only a trade gets a reply.
+   - A trade is a complete command, or a try at one: at least two of action, market and
+     size.
+   - Anything else gets no reply, no second read and no model call.
+3. **Read the post:**
    - The command is read straight from the post X delivered.
-   - `GET /2/tweets/:id` reads the post again only when the delivered text is not a complete
-     command and may have been cut short (a long post delivered without its note text).
-3. **Parse the command:** case-insensitive, any word order.
+   - `GET /2/tweets/:id` reads the post again only for a try at a trade that is not complete
+     and may have been cut short (a long post delivered without its note text; the
+     Filtered Stream and the searches always ask for the note text).
+4. **Parse the command:** case-insensitive, any word order.
    - Actions: `long`, `short`, `close`.
      when none is named.
    - Markets: `btc`, `eth`, `us500`, `us100` (and their usual names).
    - Size in USD (`10`, `10$`, `$10`, `1.5k`, `1,500`); leverage optional (`10x`).
-4. **Smart resolution:**
+5. **Smart resolution:**
    - **Leverage left out:** 1x when the size fits the available balance. Otherwise the
      implied leverage `ceil(size / available)` is used, if it is within the venue's maximum
      and `MVP_MAX_LEVERAGE`; above that the trade is refused with the number it would need.
    - **Action or market missing:** a small local structured model (`model/`, GLiNER2.5-Decide)
      may fill it, only above `MVP_MODEL_MIN_CONFIDENCE`. It never supplies a size or leverage
      and never settles a conflict (two markets, two sizes).
-5. **Execute:** on PopDEX only.
+6. **Execute:** on PopDEX only.
    - `paper`: fills at the live touch from PopDEX's public book feed.
    - `live`: a signed market order from the trading agent; `close` is a reduce-only market
      order for the whole position.
-6. **Reply:** to the original post through the X API (`POST /2/tweets`, OAuth 1.0a, the bot
+7. **Reply:** to the original post through the X API (`POST /2/tweets`, OAuth 1.0a, the bot
    account's own keys).
 
 Code: `crates/mvp` (Axum, Tokio), on top of `crates/popdex` (PopDEX client: signing,
@@ -42,7 +52,7 @@ Built for the lowest latency from a mention to the trade and the reply:
 
 | Step | How |
 |---|---|
-| Mention arrives | Pushed by X over the Activity API stream as the event happens; no polling wait |
+| Mention arrives | Pushed by X over the Filtered Stream as it matches; no polling wait. X gives the Filtered Stream's P99 delay as about 4 to 5 s; the Activity API's delay is not published, so it stays available to compare live |
 | Read | From the pushed post; no extra request unless the text is incomplete |
 | Price | Already in memory from PopDEX's public book feed |
 | Balance and positions (live) | Already in memory from PopDEX's account channel; REST only as a fallback |
@@ -59,8 +69,8 @@ Measured in-process (release build, local stand-ins, `processing_time_per_mentio
 
 That covers the claim written and synced to disk, parse, resolve, a paper fill and a signed
 reply. The rest is the network:
-- how fast X pushes the event (not published by X; each pushed mention logs
-  `pushed N ms after it was posted`, measured from the time in the post id);
+- how fast X pushes the post (each pushed post logs `pushed N ms after it was posted`,
+  measured from the time in the post id, for either stream);
 - PopDEX confirmation;
 - the reply call.
 
@@ -78,7 +88,7 @@ itself; see Costs), with the app's permissions set to Read and write:
 ```bash
 export X_API_KEY=... X_API_SECRET=...           # the app's consumer key and secret
 export X_ACCESS_TOKEN=... X_ACCESS_SECRET=...   # the bot account's access token and secret
-export X_BEARER_TOKEN=...                       # the app's Bearer token (the stream accepts nothing else)
+export X_BEARER_TOKEN=...                       # the app's Bearer token (streams, rules, search)
 export MVP_BOT_HANDLE=yourbot                   # the bot's X handle, without @
 export MVP_ALLOWED_AUTHORS=1234567890           # numeric X user ids allowed to trade, comma separated
 cargo run --release -p pinmaker-mvp
@@ -88,11 +98,15 @@ That runs in paper mode with replies written to the log, with real-time mentions
 
 - **Account check:** at start `GET /2/users/me` reads the account the keys belong to. The
   program refuses to start if it is not `MVP_BOT_HANDLE`.
-- **Subscriptions:** at start the program subscribes the app to mentions and replies for
-  the bot (tag `pinmaker-mvp`), or finds the subscriptions from an earlier run. They never
-  expire, and nothing has to be switched off on exit: the Activity API bills delivered
-  events, and with no stream open nothing is delivered. To retire the bot, list them with
-  `GET /2/activity/subscriptions` and delete each with
+- **Rules:** at start the program sets the app's Filtered Stream rules for the bot and the
+  allowed authors (tag `pinmaker-mvp trades`). It adds what is missing, deletes its own
+  stale rules, and leaves other rules alone with a warning, since what they match is
+  delivered and billed too. A change to `MVP_ALLOWED_AUTHORS` takes effect on the next
+  start. Nothing has to be switched off on exit: the stream bills what it delivers, and
+  with no stream open nothing is delivered.
+- **Activity API (`MVP_MENTIONS=activity`):** the program subscribes the app to mentions
+  and replies for the bot (tag `pinmaker-mvp`), or finds the subscriptions from an earlier
+  run. To retire them, list them with `GET /2/activity/subscriptions` and delete each with
   `DELETE /2/activity/subscriptions/:id`.
 - **Health:** `curl http://127.0.0.1:8080/health` shows whether the stream is connected and
   the last handling time in ms.
@@ -118,14 +132,14 @@ part of this MVP: the web wizard that did it was removed. Agent keys cannot with
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `X_API_KEY`, `X_API_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_SECRET` | required | the app's keys and the bot account's tokens (OAuth 1.0a): mentions, post reads, subscriptions, replies |
-| `X_BEARER_TOKEN` | required with the stream | the app's Bearer token, for the Activity API stream |
+| `X_API_KEY`, `X_API_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_SECRET` | required | the app's keys and the bot account's tokens (OAuth 1.0a): the account check, post reads, mentions poll, subscriptions, replies |
+| `X_BEARER_TOKEN` | required with a stream | the app's Bearer token: both streams, the rules and the catch-up search |
 | `MVP_BOT_HANDLE` | required | bot handle; checked against the keys at start |
 | `MVP_ALLOWED_AUTHORS` | required | X user ids that may trade; everyone else is ignored |
 | `MVP_BOT_USER_ID` | read from the keys | the bot's own id; only needed if `GET /2/users/me` cannot be reached at start |
-| `MVP_STREAM` | `on` | real-time mentions over the X Activity API stream (`off`: polling only) |
-| `MVP_STREAM_REPLIES` | `on` | also subscribe to replies addressed to the bot (`post.reply.create`) |
-| `MVP_POLL_MS` | `30000` with the stream, `3000` without | the backstop poll (or the only source with the stream off), at least 3000: X allows 300 mentions reads per 15 minutes per user. An empty poll returns no posts and so costs nothing |
+| `MVP_MENTIONS` | `filtered` | `filtered`: the Filtered Stream, only trades from allowed authors are read. `activity`: the Activity API stream plus the mentions poll, every mention is read and billed. `poll`: the mentions poll alone |
+| `MVP_STREAM_REPLIES` | `on` | `activity` only: also subscribe to replies addressed to the bot (`post.reply.create`) |
+| `MVP_POLL_MS` | `30000` with a stream, `3000` for `poll` | at least 3000 (X allows 300 mentions reads per 15 minutes per user). With `filtered`: how often the catch-up search runs while a gap is open, at least 2 s per rule (X allows 450 searches per 15 minutes); with the stream up and no gap it does not run. An empty read costs nothing |
 | `MVP_MAX_AGE_SECS` | `600` | older mentions are never executed |
 | `MVP_EXEC_MODE` | `paper` | `paper` or `live` |
 | `POPDEX_NETWORK` | `testnet` | `testnet` or `mainnet` |
@@ -150,22 +164,27 @@ X pay-per-use prices, from X's pricing page (checked 2026-11-26; X can change th
 
 | What | When | Price |
 |---|---|---|
-| A mention or reply pushed by the stream | every delivered event, from any author (the allowlist is applied after delivery) | $0.005 (billed as a post) |
-| A mention from the backstop poll | per post returned | $0.001 if the bot account owns the developer app (owned read), else $0.005 |
-| A post read by id | only for an incomplete command that may be cut short | $0.005 |
-| A reply | per command answered | $0.010 (a reply to a post that mentioned the bot) |
+| A post the Filtered Stream delivers (default) | only trade-like posts from allowed authors; chatter, strangers, reposts and quotes are not delivered and cost nothing | $0.005 |
+| A post the catch-up search returns | only after a drop or at start, with the same rules | $0.005 |
+| A post the Activity API stream delivers (`activity`) | every mention and reply, from anyone, whatever it says | $0.005 |
+| A mention from the mentions poll (`activity`, `poll`) | every mention returned | $0.001 if the bot account owns the developer app (owned read), else $0.005 |
+| A post read by id | only for a try at a trade that may be cut short | $0.005 |
+| A reply | only for trades (executed or refused); nothing else is answered | $0.010 (a reply to a post that mentioned the bot) |
 | The account check | once per start | $0.010 |
 
-X bills a post once per 24-hour UTC window, so a mention seen by both the stream and the
-poll on the same day is billed once. Pay-per-use reads are capped at 3 million posts a
+X bills a post once per 24-hour UTC window, so a post seen by both a stream and a search
+or poll on the same day is billed once. Pay-per-use reads are capped at 3 million posts a
 month.
 
 ### Needs a live test
 
 These follow X's documentation but have not been run against the real API yet:
-- creating the subscriptions with OAuth 1.0a user keys (the reference lists user tokens as
-  accepted for private events like mentions);
-- the real push delay of the stream (see the log line above);
+- the rules as X matches them: `from:` with numeric user ids, `@bot` on a reply to one of
+  the bot's posts, `long` and `btc` as keywords and `$btc` as a cashtag, `"s&p"` as a
+  phrase;
+- the real push delay of each stream (see the log line above), to choose between
+  `filtered` and `activity`;
+- creating the Activity API subscriptions with OAuth 1.0a user keys;
 - whether a pushed long post carries its note text (if not, the read by id covers it).
 
 ### Optional model sidecar
@@ -186,8 +205,8 @@ cargo test --workspace
 ```
 
 `crates/mvp/tests/flow.rs` runs the whole flow against a stand-in for the X API and the
-model. The stand-in re-checks every OAuth signature and Bearer token, and streams Activity
-API events in chunks. Covered:
+model. The stand-in re-checks every OAuth signature and Bearer token, streams events in
+chunks, and matches recent search roughly the way X's rules do. Covered:
 - the three examples above;
 - an author not on the list;
 - implied leverage and refusals;
@@ -197,28 +216,41 @@ API events in chunks. Covered:
 - old posts, reposts and the bot's own posts;
 - no double execution after a restart or a repeated push;
 - parallel authors keeping each author's order;
-- subscriptions created once, with the user keys;
-- the stream: keep-alives, an event split across chunks, mention and reply events,
-  reconnecting with backfill, and stopping on a refused token;
+- chatter getting no reply, no second read, no model call and no claim;
+- the Filtered Stream rules: within the search limit, every author in exactly one rule,
+  kept in sync without touching other rules;
+- the Filtered Stream: a post split across chunks, another rule's match ignored, no
+  backfill asked for, and a catch-up search that returns only trades from allowed authors;
+- when a catch-up search is needed and when the gap is closed;
+- Activity API subscriptions created once, with the user keys;
+- the Activity API stream: keep-alives, an event split across chunks, mention and reply
+  events, reconnecting with backfill, and stopping on a refused token;
 - the per-mention timing above.
 
 ## Behaviour worth knowing
 
 - **Only listed authors trade.** Without the list, anyone who mentions the bot could trade
   the configured account; other authors are ignored without a reply.
+- **Only trades are answered.** Everything else is left unanswered (for now), and is not
+  claimed, so a full-text copy of the same post from another source can still be handled.
 - **At most once per post:** its id is written and synced to `MVP_STATE_FILE` before anything
   is executed.
-- **Missed mentions:** after a drop the stream reconnects with X's recommended backoff and
-  asks for the minutes it missed (up to 5); the backstop poll covers anything longer. The
-  state file drops repeats.
+- **Missed posts:** after a drop the stream reconnects with X's recommended backoff.
+  - The Filtered Stream has no backfill on pay-per-use (Enterprise only). Recent search
+    with the same rules covers the gap, from a little before the last byte the stream sent,
+    until the stream has been up since before what the search could see.
+  - The Activity API asks for the minutes it missed (up to 5), and the mentions poll covers
+    anything longer.
+  - The state file drops repeats.
 - **Silent stream:** X sends a keep-alive at least every 20 s; after 30 s of silence the
   connection is treated as dead and reopened.
 - **Age from the post id:** a post's age comes from its id (X ids carry their creation time),
   so the `MVP_MAX_AGE_SECS` rule never depends on a date field's format.
-- **A refused token stops the stream** (401 or 403), and the backstop poll keeps running.
+- **A refused token stops the stream** (401 or 403), and the catch-up search (or the
+  mentions poll) keeps running.
 - **Authors must match:** if a post read by id names a different author than the delivered
   mention, nothing is executed.
-- **Rate limits:** a 429 on the poll pauses it until X's reset time.
+- **Rate limits:** a 429 on the mentions poll pauses it until X's reset time.
 - **Stale prices:** an order is refused if the PopDEX price for the market is more than 15 s
   old.
 - **Replies are never retried,** so a reply can never be posted twice.

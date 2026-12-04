@@ -1,7 +1,8 @@
 //! The whole flow, per mention:
-//! mention (X Activity API stream, or the backstop poll of X's mentions timeline) -> claim ->
-//! parse -> resolve -> execute (PopDEX) -> reply (X API). X is the only source and the only
-//! destination.
+//! mention (X's Filtered Stream with a catch-up search, or the Activity API stream with a
+//! poll of the mentions timeline) -> trade or not -> claim -> parse -> resolve -> execute
+//! (PopDEX) -> reply (X API). X is the only source and the only destination. Anything that is
+//! not a trade gets no reply.
 //!
 //! Built for speed:
 //! - Mentions from different authors run at the same time; one author's commands run in the
@@ -172,6 +173,35 @@ impl App {
         n
     }
 
+    /// One catch-up round for the Filtered Stream: recent search with each rule's text from
+    /// `since_secs`, every post dispatched, all awaited. Only posts the rules match are read
+    /// and billed. Returns how many were handled (claimed).
+    pub async fn catch_up(self: &Arc<Self>, queries: &[String], since_secs: i64) -> Result<usize, XError> {
+        let now = pinmaker_popdex::ws::now_ms();
+        let mut batch = Vec::new();
+        for q in queries {
+            match self.x.search_recent(q, since_secs, MAX_PAGES).await {
+                Ok(b) => batch.extend(b),
+                Err(e) => {
+                    tracing::warn!("catch-up search failed: {e}");
+                    self.health.lock().expect("health lock").last_error = Some(e.to_string());
+                    return Err(e);
+                }
+            }
+        }
+        let pending: Vec<_> = batch.into_iter().map(|m| self.dispatch(m)).collect();
+        let mut n = 0;
+        for rx in pending {
+            if matches!(rx.await, Ok(Some(_))) {
+                n += 1;
+            }
+        }
+        let mut h = self.health.lock().expect("health lock");
+        h.last_poll_ms = now;
+        h.last_error = None;
+        Ok(n)
+    }
+
     /// Handles one mention end to end. Returns the reply text when the mention was claimed
     /// (it is then never handled again), None when it was skipped.
     pub async fn handle(&self, m: &MentionRef) -> Option<String> {
@@ -182,6 +212,14 @@ impl App {
         }
         // Only listed accounts may trade; everyone else is ignored without a reply.
         if !self.allowed_authors.contains(&m.author_id) {
+            return None;
+        }
+        // Anything that is not a trade (or a try at one) gets no reply, no second read and no
+        // model call. It is not claimed either, so a full-text copy from another source can
+        // still be handled.
+        let parsed = parse(&m.text);
+        if !parsed.is_trade() {
+            tracing::info!("mention {} is not a trade; no reply", m.id);
             return None;
         }
         match self.claims.lock().expect("claims lock").claim(&m.id) {
@@ -196,7 +234,7 @@ impl App {
         // The fast path: the delivered text is the whole post, or already a complete
         // command. Otherwise read the post by id (a long post can arrive cut short), falling
         // back to the delivered text if X cannot be reached in time.
-        let fast = m.full_text || (!m.text.is_empty() && parse(&m.text).complete());
+        let fast = m.full_text || parsed.complete();
         let (text, created) = if fast {
             (m.text.clone(), m.created_secs)
         } else {

@@ -10,6 +10,8 @@
 //! | List subscriptions | `GET /2/activity/subscriptions` | app (Bearer) |
 //! | Subscribe to mentions and replies (private events need user context) | `POST /2/activity/subscriptions` | bot user |
 //! | Reply | `POST /2/tweets` | bot user |
+//! | Filtered Stream rules | `GET`, `POST /2/tweets/search/stream/rules` | app |
+//! | Catch-up after a stream drop, same filter as the rules | `GET /2/tweets/search/recent` | app |
 //!
 //! Field names: X's guides say `tweet.fields` and `referenced_tweets`, while its generated
 //! reference says `post.fields` and `referenced_posts`. Requests use the guides' names and
@@ -145,6 +147,13 @@ struct Meta {
     next_token: Option<String>,
 }
 
+/// Oldest first (ids are snowflakes: a longer id is newer), each id once.
+fn oldest_first(mut posts: Vec<MentionRef>) -> Vec<MentionRef> {
+    posts.sort_by(|a, b| (a.id.len(), &a.id).cmp(&(b.id.len(), &b.id)));
+    posts.dedup_by(|a, b| a.id == b.id);
+    posts
+}
+
 /// One Activity API subscription.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subscription {
@@ -217,18 +226,24 @@ impl XApi {
         }
     }
 
-    /// A user-context GET that asks for post fields, retried once with the `post.*` names if
-    /// X refuses the `tweet.*` ones.
-    async fn get_posts(&self, path: &str, query: impl Fn(bool) -> Vec<(String, String)>) -> Result<Value, XError> {
+    /// A GET that asks for post fields, retried once with the `post.*` names if X refuses the
+    /// `tweet.*` ones.
+    async fn get_posts(&self, path: &str, auth: Auth, query: impl Fn(bool) -> Vec<(String, String)>) -> Result<Value, XError> {
         let post = self.post_names.load(Ordering::Relaxed);
-        match self.call(Method::GET, path, &query(post), None, Auth::User).await {
+        match self.call(Method::GET, path, &query(post), None, auth).await {
             Err(XError::Http { status: 400, detail }) if !post && detail.contains("tweet") => {
                 tracing::warn!("X refused tweet.* field names ({detail}); switching to post.*");
                 self.post_names.store(true, Ordering::Relaxed);
-                self.call(Method::GET, path, &query(true), None, Auth::User).await
+                self.call(Method::GET, path, &query(true), None, auth).await
             }
             other => other,
         }
+    }
+
+    /// The post fields every read asks for (the full text of long posts included), under the
+    /// names X currently takes.
+    pub fn fields(&self) -> Vec<(String, String)> {
+        Self::post_fields(self.post_names.load(Ordering::Relaxed))
     }
 
     fn post_fields(post_names: bool) -> Vec<(String, String)> {
@@ -269,7 +284,7 @@ impl XApi {
                 }
                 q
             };
-            let v = self.get_posts(&path, query).await?;
+            let v = self.get_posts(&path, Auth::User, query).await?;
             let page: Page = serde_json::from_value(v).map_err(|e| XError::Decode(e.to_string()))?;
             out.extend(page.data.into_iter().map(|p| p.into_mention(&page.includes, true)));
             token = page.meta.next_token;
@@ -277,14 +292,65 @@ impl XApi {
                 break;
             }
         }
-        out.sort_by(|a, b| (a.id.len(), &a.id).cmp(&(b.id.len(), &b.id)));
-        out.dedup_by(|a, b| a.id == b.id);
-        Ok(out)
+        Ok(oldest_first(out))
+    }
+
+    /// Posts matching `query` (search syntax, the same as a Filtered Stream rule) posted at or
+    /// after `since_secs`, oldest first, at most `max_pages` pages of 100. Billed per post
+    /// returned: posts the query does not match are never read or paid for.
+    pub async fn search_recent(&self, query: &str, since_secs: i64, max_pages: usize) -> Result<Vec<MentionRef>, XError> {
+        let mut out: Vec<MentionRef> = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..max_pages.max(1) {
+            let q = |post: bool| {
+                let mut q = Self::post_fields(post);
+                q.extend([("query".into(), query.to_string()), ("max_results".into(), "100".into()), ("start_time".into(), format_time(since_secs))]);
+                if let Some(t) = &token {
+                    q.push(("next_token".into(), t.clone()));
+                }
+                q
+            };
+            let v = self.get_posts("/2/tweets/search/recent", Auth::App, q).await?;
+            let page: Page = serde_json::from_value(v).map_err(|e| XError::Decode(e.to_string()))?;
+            out.extend(page.data.into_iter().map(|p| p.into_mention(&page.includes, true)));
+            token = page.meta.next_token;
+            if token.is_none() {
+                break;
+            }
+        }
+        Ok(oldest_first(out))
+    }
+
+    /// The app's Filtered Stream rules: (id, value, tag).
+    pub async fn stream_rules(&self) -> Result<Vec<(String, String, Option<String>)>, XError> {
+        let v = self.call(Method::GET, "/2/tweets/search/stream/rules", &[], None, Auth::App).await?;
+        Ok(v["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| Some((r["id"].as_str()?.to_string(), r["value"].as_str()?.to_string(), r["tag"].as_str().map(str::to_string))))
+            .collect())
+    }
+
+    /// Adds (value, tag) rules; returns their ids. X validates each rule, and a refused one
+    /// is an error.
+    pub async fn add_rules(&self, rules: &[(String, String)]) -> Result<Vec<String>, XError> {
+        let body = json!({"add": rules.iter().map(|(value, tag)| json!({"value": value, "tag": tag})).collect::<Vec<_>>()});
+        let v = self.call(Method::POST, "/2/tweets/search/stream/rules", &[], Some(&body), Auth::App).await?;
+        let summary = &v["meta"]["summary"];
+        if summary["not_created"].as_u64().unwrap_or(0) + summary["invalid"].as_u64().unwrap_or(0) > 0 {
+            return Err(XError::Http { status: 400, detail: detail(&v.to_string()) });
+        }
+        Ok(v["data"].as_array().into_iter().flatten().filter_map(|r| r["id"].as_str().map(str::to_string)).collect())
+    }
+
+    pub async fn delete_rules(&self, ids: &[String]) -> Result<(), XError> {
+        self.call(Method::POST, "/2/tweets/search/stream/rules", &[], Some(&json!({"delete": {"ids": ids}})), Auth::App).await.map(|_| ())
     }
 
     /// One post by id, with its full text.
     pub async fn post(&self, id: &str) -> Result<MentionRef, XError> {
-        let v = self.get_posts(&format!("/2/tweets/{id}"), Self::post_fields).await?;
+        let v = self.get_posts(&format!("/2/tweets/{id}"), Auth::User, Self::post_fields).await?;
         if v["data"].is_null() {
             // a deleted or protected post comes back as 200 with only `errors`
             return Err(XError::Http { status: 404, detail: detail(&v.to_string()) });

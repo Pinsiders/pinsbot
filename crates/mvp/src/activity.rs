@@ -6,33 +6,30 @@
 //!   count the automatic "Replying to" handles as a mention). Both filter on the bot's user
 //!   id. They are private events, so they are created with the bot's own user token. They
 //!   never expire and are reused on the next start (matched by event type and user id).
-//! - Delivery: the persistent HTTP stream `GET /2/activity/stream`, with the app's Bearer
-//!   token. One JSON object per line, and a `\r\n` keep-alive at least every 20 s, so 30 s
-//!   of silence means the connection is dead and it is reopened.
+//! - Delivery: the persistent HTTP stream `GET /2/activity/stream` (`push.rs`), with the
+//!   app's Bearer token.
 //! - After a drop, the reconnect asks for the minutes missed (`backfill_minutes`, 1 to 5);
 //!   the backstop poll covers anything longer. Repeats are dropped by the claim log.
 //! - Billing: every delivered post event is billed as a post read (pay-per-use, checked
-//!   2026-11-26), whoever wrote it; the author allowlist is applied after delivery.
+//!   2026-11-26), whoever wrote it and whatever it says: the Activity API cannot filter by
+//!   author or words. The Filtered Stream (`filtered.rs`) can, which is why it is the
+//!   default source.
 //!
 //! Event shape (X's event payload reference): `{"data": {"event_type", "filter": {"user_id"},
 //! "tag", "payload": <post>, "includes": {"users": [...]}}}`.
-
-use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::mentions::{MentionRef, snowflake_ms};
-use crate::xapi::{self, Includes, Post, Subscription, XApi, XError};
+use crate::mentions::MentionRef;
+use crate::push::{self, Feed, Link, Stop};
+use crate::xapi::{Includes, Post, Subscription, XApi, XError};
 
 /// The tag on this bot's subscriptions.
 pub const TAG: &str = "pinmaker-mvp";
 pub const MENTION: &str = "post.mention.create";
 pub const REPLY: &str = "post.reply.create";
-/// X sends a keep-alive at least every 20 s.
-const STALL: Duration = Duration::from_secs(30);
-
 /// Makes sure the app is subscribed to `events` for `user_id`, creating what is missing.
 pub async fn ensure(x: &XApi, user_id: &str, events: &[&str]) -> Result<Vec<Subscription>, XError> {
     let existing = match x.subscriptions().await {
@@ -102,109 +99,12 @@ pub fn mention_in(line: &str, bot_id: &str) -> Option<MentionRef> {
     Some(ev.payload?.into_mention(&ev.includes, false))
 }
 
-/// Why the stream stopped for good.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Stop {
-    /// X refused the Bearer token (401 or 403), or the app has no Activity API access.
-    Refused(String),
-    /// The receiver is gone (shutting down).
-    Closed,
-}
-
-enum Drop {
-    Closed,
-    Lost(String),
-}
-
-async fn read(resp: &mut reqwest::Response, bot_id: &str, tx: &mpsc::Sender<MentionRef>) -> Drop {
-    let mut buf: Vec<u8> = Vec::new();
-    loop {
-        let chunk = match tokio::time::timeout(STALL, resp.chunk()).await {
-            Err(_) => return Drop::Lost(format!("no data or keep-alive for {} s", STALL.as_secs())),
-            Ok(Err(e)) => return Drop::Lost(e.to_string()),
-            Ok(Ok(None)) => return Drop::Lost("X closed the stream".into()),
-            Ok(Ok(Some(c))) => c,
-        };
-        buf.extend_from_slice(&chunk);
-        while let Some(end) = buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buf.drain(..=end).collect();
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim();
-            if line.is_empty() {
-                continue; // keep-alive
-            }
-            if let Some(m) = mention_in(line, bot_id) {
-                if let Some(ms) = snowflake_ms(&m.id) {
-                    tracing::info!("mention {} pushed {} ms after it was posted", m.id, pinmaker_popdex::ws::now_ms() - ms);
-                }
-                if tx.send(m).await.is_err() {
-                    return Drop::Closed;
-                }
-            }
-        }
-        if buf.len() > 8 << 20 {
-            return Drop::Lost("a line over 8 MB".into());
-        }
-    }
-}
-
-/// Holds the stream open and forwards each mention until a stop condition, reconnecting in
-/// between with X's recommended backoff: linear from 250 ms (to 16 s) after a network drop,
-/// doubling from 5 s (to 320 s) after an HTTP error, doubling from 60 s after a 429.
-/// `on_state` is told when the stream connects and drops.
-pub async fn run(base: &str, bearer: &str, bot_id: &str, tx: mpsc::Sender<MentionRef>, on_state: impl Fn(bool) + Send) -> Stop {
-    let http = match reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).user_agent("pinmaker-mvp").build() {
-        Ok(h) => h,
-        Err(e) => return Stop::Refused(e.to_string()),
-    };
-    let url = format!("{}/2/activity/stream", base.trim_end_matches('/'));
-    let mut lost_at_ms: Option<i64> = None;
-    let mut wait = Duration::ZERO;
-    loop {
-        // on the first connection the start-up poll covers the recent past instead
-        let backfill = lost_at_ms.map(|t| ((pinmaker_popdex::ws::now_ms() - t) / 60_000 + 1).clamp(1, 5));
-        let mut rb = http.get(&url).bearer_auth(bearer);
-        if let Some(b) = backfill {
-            rb = rb.query(&[("backfill_minutes", b)]);
-        }
-        match rb.send().await {
-            Ok(mut resp) if resp.status().is_success() => {
-                tracing::info!("activity stream connected{}", backfill.map(|b| format!(" with {b} min of backfill")).unwrap_or_default());
-                on_state(true);
-                let opened = Instant::now();
-                let why = read(&mut resp, bot_id, &tx).await;
-                on_state(false);
-                match why {
-                    Drop::Closed => return Stop::Closed,
-                    Drop::Lost(e) => tracing::warn!("activity stream dropped: {e}"),
-                }
-                lost_at_ms = Some(pinmaker_popdex::ws::now_ms());
-                if opened.elapsed() > Duration::from_secs(60) {
-                    wait = Duration::ZERO;
-                }
-                wait = (wait + Duration::from_millis(250)).min(Duration::from_secs(16));
-            }
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                let body = resp.text().await.unwrap_or_default();
-                let why = format!("HTTP {status}: {}", xapi::detail(&body));
-                tracing::warn!("activity stream refused: {why}");
-                wait = match status {
-                    401 | 403 => return Stop::Refused(why),
-                    429 => (wait * 2).clamp(Duration::from_secs(60), Duration::from_secs(900)),
-                    _ => (wait * 2).clamp(Duration::from_secs(5), Duration::from_secs(320)),
-                };
-            }
-            Err(e) => {
-                tracing::warn!("activity stream connect failed: {e}");
-                wait = (wait + Duration::from_millis(250)).min(Duration::from_secs(16));
-            }
-        }
-        if tx.is_closed() {
-            return Stop::Closed;
-        }
-        tokio::time::sleep(wait).await;
-    }
+/// Holds the Activity API stream open and forwards each mention or reply event for
+/// `bot_id`; see `push::hold` for reconnects. After a drop the reconnect asks for the
+/// minutes missed.
+pub async fn run(base: &str, bearer: &str, bot_id: &str, tx: mpsc::Sender<MentionRef>, on_link: impl Fn(Link)) -> Stop {
+    let feed = Feed { name: "activity stream", url: format!("{}/2/activity/stream", base.trim_end_matches('/')), query: vec![], bearer, backfill: true };
+    push::hold(feed, |line| mention_in(line, bot_id), tx, on_link).await
 }
 
 #[cfg(test)]

@@ -14,13 +14,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use pinmaker_mvp::activity::{self, Stop};
+use pinmaker_mvp::activity;
 use pinmaker_mvp::config::ReplyMode;
+use pinmaker_mvp::filtered;
 use pinmaker_mvp::markets::{MarketInfo, Markets};
 use pinmaker_mvp::mentions::{MentionRef, SNOWFLAKE_EPOCH_MS, format_time, parse_time, snowflake_secs};
 use pinmaker_mvp::oauth1::{self, Credentials};
 use pinmaker_mvp::pipeline::{App, Health};
 use pinmaker_mvp::prices::PriceBook;
+use pinmaker_mvp::push::{Link, Stop};
 use pinmaker_mvp::reply::Replier;
 use pinmaker_mvp::resolve::{ModelClient, Resolver};
 use pinmaker_mvp::state::ClaimLog;
@@ -55,12 +57,21 @@ struct Mock {
     /// (post id, text) `GET /2/tweets/:id` returns instead of the stored text
     post_override: Option<(String, String)>,
     model: HashMap<String, (String, f64)>,
+    model_calls: usize,
     subscriptions: Vec<Value>,
     subscribe_calls: usize,
     /// one entry per stream connection: the chunks it sends, then it ends; a connection with
     /// nothing scripted is refused with 401
     stream_script: VecDeque<Vec<String>>,
     stream_queries: Vec<HashMap<String, String>>,
+    /// Filtered Stream rules: (id, value, tag)
+    rules: Vec<(String, String, Option<String>)>,
+    rule_changes: Vec<Value>,
+    filtered_script: VecDeque<Vec<String>>,
+    filtered_queries: Vec<HashMap<String, String>>,
+    searches: Vec<HashMap<String, String>>,
+    /// posts recent search returned, and so billed
+    search_returned: usize,
 }
 
 type S = Arc<Mutex<Mock>>;
@@ -173,17 +184,10 @@ async fn subscribe(State(s): State<S>, headers: HeaderMap, Json(body): Json<Valu
     Json(json!({"data": {"subscription": sub}, "meta": {"total_subscriptions": m.subscriptions.len()}})).into_response()
 }
 
-async fn activity_stream(State(s): State<S>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    if !bearer(&headers) {
-        return unauthorized();
-    }
-    let chunks = {
-        let mut m = s.lock().unwrap();
-        m.stream_queries.push(q);
-        m.stream_script.pop_front()
-    };
+/// A stream connection that sends `chunks`, each on its own 20 ms apart (so a line split
+/// across chunks is tested), then ends; nothing scripted is refused with 401.
+fn scripted(chunks: Option<Vec<String>>) -> Response {
     let Some(chunks) = chunks else { return unauthorized() };
-    // each chunk is sent on its own, 20 ms apart, so a line split across chunks is tested
     let body = futures_util::stream::unfold(chunks.into_iter(), |mut it| async move {
         let c = it.next()?;
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -192,8 +196,81 @@ async fn activity_stream(State(s): State<S>, headers: HeaderMap, Query(q): Query
     Response::builder().header("content-type", "application/json").body(Body::from_stream(body)).unwrap()
 }
 
-async fn decide(State(s): State<S>, Json(body): Json<Value>) -> Response {
+async fn activity_stream(State(s): State<S>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if !bearer(&headers) {
+        return unauthorized();
+    }
+    let mut m = s.lock().unwrap();
+    m.stream_queries.push(q);
+    scripted(m.stream_script.pop_front())
+}
+
+async fn filtered_stream(State(s): State<S>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if !bearer(&headers) {
+        return unauthorized();
+    }
+    let mut m = s.lock().unwrap();
+    m.filtered_queries.push(q);
+    scripted(m.filtered_script.pop_front())
+}
+
+async fn list_rules(State(s): State<S>, headers: HeaderMap) -> Response {
+    if !bearer(&headers) {
+        return unauthorized();
+    }
     let m = s.lock().unwrap();
+    let data: Vec<Value> = m.rules.iter().map(|(id, v, t)| json!({"id": id, "value": v, "tag": t})).collect();
+    Json(json!({"data": data, "meta": {"result_count": data.len()}})).into_response()
+}
+
+async fn change_rules(State(s): State<S>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !bearer(&headers) {
+        return unauthorized();
+    }
+    let mut m = s.lock().unwrap();
+    m.rule_changes.push(body.clone());
+    if let Some(ids) = body["delete"]["ids"].as_array() {
+        m.rules.retain(|(id, _, _)| !ids.iter().any(|x| x.as_str() == Some(id)));
+        return Json(json!({"meta": {"summary": {"deleted": ids.len(), "not_deleted": 0}}})).into_response();
+    }
+    let mut data = Vec::new();
+    for r in body["add"].as_array().unwrap() {
+        assert!(r["value"].as_str().unwrap().len() <= 512);
+        let id = format!("rule{}", m.rules.len() + 10);
+        m.rules.push((id.clone(), r["value"].as_str().unwrap().into(), r["tag"].as_str().map(str::to_string)));
+        data.push(json!({"id": id, "value": r["value"], "tag": r["tag"]}));
+    }
+    Json(json!({"data": data, "meta": {"summary": {"created": data.len(), "not_created": 0, "valid": data.len(), "invalid": 0}}})).into_response()
+}
+
+/// A rough stand-in for X's matching: the bot is mentioned, the author is in a `from:`, and a
+/// trade word is in the text.
+fn rule_matches(query: &str, author: &str, text: &str) -> bool {
+    let words = ["long", "short", "close", "btc", "eth"];
+    let t = text.to_lowercase();
+    (query.contains(&format!("from:{author} ")) || query.contains(&format!("from:{author})")))
+        && t.contains("@pinbot")
+        && t.split_whitespace().any(|w| words.contains(&w))
+}
+
+async fn search_recent(State(s): State<S>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if !bearer(&headers) {
+        return unauthorized();
+    }
+    let mut m = s.lock().unwrap();
+    m.searches.push(q.clone());
+    let start = parse_time(&q["start_time"]).unwrap();
+    let hits: Vec<(String, String, String)> =
+        m.posts.iter().rev().filter(|(id, a, t)| snowflake_secs(id).unwrap() >= start && rule_matches(&q["query"], a, t)).cloned().collect();
+    m.search_returned += hits.len();
+    let data: Vec<Value> = hits.iter().map(|(id, a, t)| post_json(id, a, t)).collect();
+    let users: Vec<Value> = hits.iter().map(|(_, a, _)| json!({"id": a, "username": format!("user{a}")})).collect();
+    Json(json!({"data": data, "includes": {"users": users}, "meta": {"result_count": data.len()}})).into_response()
+}
+
+async fn decide(State(s): State<S>, Json(body): Json<Value>) -> Response {
+    let mut m = s.lock().unwrap();
+    m.model_calls += 1;
     let text = body["text"].as_str().unwrap_or("");
     let mut out = serde_json::Map::new();
     for field in body["fields"].as_object().unwrap().keys() {
@@ -226,6 +303,9 @@ async fn serve() -> (String, S) {
         .route("/2/tweets", post(x_reply))
         .route("/2/activity/subscriptions", get(list_subscriptions).post(subscribe))
         .route("/2/activity/stream", get(activity_stream))
+        .route("/2/tweets/search/stream", get(filtered_stream))
+        .route("/2/tweets/search/stream/rules", get(list_rules).post(change_rules))
+        .route("/2/tweets/search/recent", get(search_recent))
         .route("/decide", post(decide))
         .with_state(s.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -376,12 +456,12 @@ async fn a_post_is_read_by_id_only_when_it_may_have_been_cut_short() {
     assert_eq!(reads(&s), 1);
 
     // a post X cannot find falls back to the delivered text
-    let r = app.dispatch(pushed(&snowflake(3, 1), ANA, "@pinbot short")).await.unwrap().unwrap();
+    let r = app.dispatch(pushed(&snowflake(3, 1), ANA, "@pinbot short btc")).await.unwrap().unwrap();
     assert!(r.starts_with("Not executed"), "{r}");
     assert_eq!(reads(&s), 2);
 
     // the poll asks for the full text already, so an incomplete command there is not re-read
-    add(&s, 4, ANA, "@pinbot short", 1);
+    add(&s, 4, ANA, "@pinbot short eth", 1);
     app.poll_once().await;
     assert_eq!(reads(&s), 2);
     assert!(replies(&s).last().unwrap().1.starts_with("Not executed"));
@@ -521,7 +601,7 @@ async fn the_activity_stream_pushes_mentions_through_the_whole_flow() {
     // the stream ended, the client reconnected asking for the minute it missed, and the
     // stand-in then refused it: the client stops instead of retrying a bad token
     assert!(matches!(runner.await.unwrap(), Stop::Refused(e) if e.contains("401")));
-    assert_eq!(*states.lock().unwrap(), [true, false]);
+    assert!(matches!(states.lock().unwrap()[..], [Link::Up, Link::Down { .. }]));
     let queries = s.lock().unwrap().stream_queries.clone();
     assert_eq!((queries[0].get("backfill_minutes"), queries[1].get("backfill_minutes").map(String::as_str)), (None, Some("1")));
 
@@ -530,6 +610,98 @@ async fn the_activity_stream_pushes_mentions_through_the_whole_flow() {
     assert_eq!(r[0], (id, "Long BTC $20.00 at 1x on PopDEX paper: bought 0.0003 at ~60,010.".into()));
     assert_eq!(r[1], (reply_id, "Closed BTC on PopDEX paper: sold 0.0003 at ~60,000.".into()));
     assert_eq!(s.lock().unwrap().post_reads, 0, "complete commands are not read again");
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+async fn chatter_gets_no_reply_no_second_read_no_model_and_no_claim() {
+    let claims = temp("chatter");
+    let (app, s) = rig(1_000.0, &claims).await;
+    let id = snowflake(1, 1);
+    for text in ["@pinbot gm", "@pinbot thanks!", "@pinbot btc to the moon", "@pinbot how do I start?", "@pinbot what is 50x?"] {
+        assert_eq!(app.dispatch(pushed(&id, ANA, text)).await.unwrap(), None, "{text}");
+    }
+    assert!(replies(&s).is_empty());
+    let (reads, model_calls) = {
+        let m = s.lock().unwrap();
+        (m.post_reads, m.model_calls)
+    };
+    assert_eq!((reads, model_calls), (0, 0), "chatter is never read again or sent to the model");
+    // not claimed: the same post, read in full from another source, is still handled
+    let mut full = pushed(&id, ANA, "@pinbot gm, long btc 20$");
+    full.full_text = true;
+    assert!(app.dispatch(full).await.unwrap().unwrap().starts_with("Long BTC $20.00"));
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+async fn filtered_stream_rules_are_kept_in_sync() {
+    let (base, s) = serve().await;
+    let x = XApi::new(&base, creds(), Some(BEARER.into())).unwrap();
+    {
+        let mut m = s.lock().unwrap();
+        m.rules.push(("old".into(), "@pinbot long (from:1)".into(), Some(filtered::TAG.into())));
+        m.rules.push(("theirs".into(), "#something".into(), Some("another use".into())));
+    }
+    let wanted = filtered::rules("pinbot", &[ANA.to_string(), "222".to_string()]).unwrap();
+    assert_eq!(wanted.len(), 1);
+    let ids = filtered::sync(&x, &wanted).await.unwrap();
+    let rules = s.lock().unwrap().rules.clone();
+    assert_eq!(rules.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["theirs", "rule12"], "ours added, our stale one deleted, the other kept");
+    assert_eq!(ids, HashSet::from(["rule12".to_string()]));
+    // a restart with the same authors changes nothing
+    assert_eq!(filtered::sync(&x, &wanted).await.unwrap(), ids);
+    assert_eq!(s.lock().unwrap().rule_changes.len(), 2, "one add and one delete, the first time only");
+}
+
+#[tokio::test]
+async fn the_filtered_stream_delivers_trades_and_a_search_catches_up_after_a_drop() {
+    let claims = temp("filtered");
+    let (app, s) = rig(1_000.0, &claims).await;
+    let base = s.lock().unwrap().base.clone();
+    let x = XApi::new(&base, creds(), Some(BEARER.into())).unwrap();
+    let queries = filtered::rules("pinbot", &[ANA.to_string()]).unwrap();
+    let ids = filtered::sync(&x, &queries).await.unwrap();
+    let rule = ids.iter().next().unwrap().clone();
+
+    let line = |id: &str, rule: &str, text: &str| {
+        json!({"data": post_json(id, ANA, text), "includes": {"users": [{"id": ANA, "username": "ana"}]}, "matching_rules": [{"id": rule, "tag": filtered::TAG}]})
+            .to_string()
+    };
+    let live = snowflake(1, 1);
+    let first = line(&live, &rule, "@pinbot long btc 20$");
+    let (head, tail) = first.split_at(40);
+    let other = line(&snowflake(2, 1), "another-rule", "@pinbot long eth 20$");
+    s.lock().unwrap().filtered_script.push_back(vec!["\r\n".into(), head.to_string(), format!("{tail}\r\n"), format!("{other}\r\n")]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let links = Arc::new(Mutex::new(Vec::new()));
+    let l = links.clone();
+    let runner = tokio::spawn(async move { filtered::run(&x, BEARER, ids, tx, move |link| l.lock().unwrap().push(link)).await });
+    let mut handled = Vec::new();
+    while let Some(m) = rx.recv().await {
+        handled.push(app.dispatch(m).await.unwrap());
+    }
+    assert!(matches!(runner.await.unwrap(), Stop::Refused(e) if e.contains("401")));
+    assert_eq!(handled.len(), 1, "a post only another rule matched is not ours");
+    assert_eq!(replies(&s)[0], (live.clone(), "Long BTC $20.00 at 1x on PopDEX paper: bought 0.0003 at ~60,010.".into()));
+    assert!(matches!(links.lock().unwrap()[..], [Link::Up, Link::Down { .. }]));
+    let q = s.lock().unwrap().filtered_queries.clone();
+    assert!(q.len() == 2 && q.iter().all(|q| !q.contains_key("backfill_minutes")), "no backfill on pay-per-use: {q:?}");
+    assert!(q[0]["tweet.fields"].contains("note_tweet"), "the full text of long posts is asked for");
+
+    // what was posted during the drop comes back through recent search with the same rules:
+    // X has chatter and a stranger's post too, but never returns (or bills) them
+    let missed = add(&s, 3, ANA, "@pinbot close btc", 1);
+    add(&s, 4, ANA, "@pinbot gm", 1);
+    add(&s, 5, STRANGER, "@pinbot long btc 20$", 1);
+    s.lock().unwrap().posts.push((live.clone(), ANA.into(), "@pinbot long btc 20$".into()));
+    assert_eq!(app.catch_up(&queries, now_secs() - 60).await.unwrap(), 1, "the stream's post is not handled twice");
+    assert_eq!(replies(&s)[1], (missed, "Closed BTC on PopDEX paper: sold 0.0003 at ~60,000.".into()));
+    let m = s.lock().unwrap();
+    assert_eq!(m.search_returned, 2, "only trades from allowed authors are read");
+    assert_eq!(m.searches[0]["query"], queries[0]);
+    assert_eq!(m.replies.len(), 2, "no reply to chatter");
+    drop(m);
     let _ = std::fs::remove_file(&claims);
 }
 
