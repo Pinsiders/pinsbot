@@ -966,6 +966,50 @@ async fn a_trade_never_waits_for_a_reply() {
     let _ = std::fs::remove_file(&claims);
 }
 
+/// Paper execution that panics on a BTC open, as a bug would.
+struct PanicsOnBtc(Paper);
+
+#[async_trait::async_trait]
+impl Venue for PanicsOnBtc {
+    fn label(&self) -> &'static str {
+        self.0.label()
+    }
+    fn exchange(&self) -> Exchange {
+        self.0.exchange()
+    }
+    fn spec(&self, m: &Market) -> Result<Spec, String> {
+        self.0.spec(m)
+    }
+    async fn available_usd(&self) -> Result<f64, String> {
+        self.0.available_usd().await
+    }
+    async fn open(&self, m: &Market, side: i8, usd: f64, leverage: u32) -> Result<Fill, String> {
+        assert!(m.name() != "BTC", "a bug in the venue");
+        self.0.open(m, side, usd, leverage).await
+    }
+    async fn close(&self, m: &Market) -> Result<Fill, String> {
+        self.0.close(m).await
+    }
+}
+
+#[tokio::test]
+async fn a_panic_in_one_trade_never_blocks_the_person_or_the_workers() {
+    let claims = temp("panic");
+    let venue = Arc::new(PanicsOnBtc(Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(popdex_markets()), prices(), 1_000.0)));
+    let (app, s) = rig_with(Some(venue), 1_000.0, &[ANA], &claims).await;
+    add(&s, 1, ANA, "long btc 20$ 2x", 2);
+    add(&s, 2, ANA, "long eth 20$ 2x", 1);
+    assert_eq!(app.poll_once().await, 1, "the BTC trade died, the ETH one ran");
+    let r = replies(&s);
+    assert_eq!(r.len(), 1);
+    assert!(r[0].1.starts_with("Long ETH"), "{r:?}");
+    // and the same person trades again afterwards
+    add(&s, 3, ANA, "close eth", 0);
+    assert_eq!(app.poll_once().await, 1);
+    assert!(replies(&s)[1].1.starts_with("Closed ETH"));
+    let _ = std::fs::remove_file(&claims);
+}
+
 #[tokio::test]
 async fn with_no_trade_waiting_the_workers_help_with_replies() {
     let claims = temp("replyhelp");

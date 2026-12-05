@@ -16,7 +16,7 @@
 //!   (`GET /2/tweets/:id`) only when that text is not a complete command and may have been
 //!   cut short (a long post delivered without its note text).
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -25,7 +25,7 @@ use tracing::Instrument;
 
 use crate::accounts::Accounts;
 use crate::command::{Action, parse};
-use crate::lanes::Lanes;
+use crate::lanes::{Lanes, Queues};
 use crate::mentions::{MentionRef, snowflake_ms};
 use crate::onboarding::Onboarding;
 use crate::reply::Replier;
@@ -96,6 +96,30 @@ enum Work {
     Reply(String, ReplyJob),
 }
 
+/// Frees an author in a queue when dropped, even when the work panicked (a panic would
+/// otherwise leave them busy, and every later post of theirs unhandled), and wakes the
+/// workers for what waited behind them.
+struct Release<'a> {
+    app: &'a App,
+    author: String,
+    trade: bool,
+}
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        {
+            let mut q = self.app.queues();
+            if self.trade {
+                q.trade_done(&self.author);
+            } else {
+                q.reply_done(&self.author);
+            }
+        }
+        self.app.lanes.work.notify_one();
+        self.app.lanes.reply.notify_one();
+    }
+}
+
 pub struct App {
     pub bot_handle: String,
     /// The bot's numeric X id: whose mentions are read, and whose own posts are never
@@ -154,6 +178,12 @@ impl App {
         bot_popdex::ws::now_ms() / 1000
     }
 
+    /// The queues; still usable after a panic elsewhere (the data stays consistent: every
+    /// change to it is a single call).
+    fn queues(&self) -> MutexGuard<'_, Queues<TradeJob, ReplyJob>> {
+        self.lanes.queues.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Queues `m` for a trade worker, by the time it was posted, and returns at once. The
     /// receiver yields the reply text once the reply is sent when the mention was claimed,
     /// None when it was skipped. Authors nobody linked are not queued.
@@ -166,7 +196,7 @@ impl App {
         self.start_workers();
         let posted = snowflake_ms(&m.id).or(m.created_secs.map(|s| s * 1000)).unwrap_or_else(bot_popdex::ws::now_ms);
         let author = m.author_id.clone();
-        self.lanes.queues.lock().expect("lanes lock").push_trade(posted, &author, TradeJob { m, done: Some(done), queued: Instant::now() });
+        self.queues().push_trade(posted, &author, TradeJob { m, done: Some(done), queued: Instant::now() });
         self.lanes.work.notify_one();
         rx
     }
@@ -183,20 +213,28 @@ impl App {
     }
 
     /// A shared worker: the earliest-posted trade it may run, else a reply, else it waits.
-    /// After each reply it looks at the trades again first.
+    /// After each reply it looks at the trades again first. Each job runs as its own task,
+    /// so a panic in one never takes the worker with it.
     async fn worker(self: Arc<Self>) {
         loop {
             let next = {
-                let mut q = self.lanes.queues.lock().expect("lanes lock");
+                let mut q = self.queues();
                 match q.next_trade() {
                     Some((author, job)) => Some(Work::Trade(author, job)),
                     None => q.next_reply().map(|(author, r)| Work::Reply(author, r)),
                 }
             };
-            match next {
-                Some(Work::Trade(author, job)) => self.run_trade(author, job).await,
-                Some(Work::Reply(author, r)) => self.send_reply(author, r).await,
-                None => self.lanes.work.notified().await,
+            let app = self.clone();
+            let ran = match next {
+                Some(Work::Trade(author, job)) => tokio::spawn(async move { app.run_trade(author, job).await }).await,
+                Some(Work::Reply(author, r)) => tokio::spawn(async move { app.send_reply(author, r).await }).await,
+                None => {
+                    self.lanes.work.notified().await;
+                    Ok(())
+                }
+            };
+            if let Err(e) = ran {
+                tracing::error!("a worker's job failed: {e}");
             }
         }
     }
@@ -204,10 +242,17 @@ impl App {
     /// The reply worker: replies only, whatever the trades are doing.
     async fn reply_worker(self: Arc<Self>) {
         loop {
-            let next = self.lanes.queues.lock().expect("lanes lock").next_reply();
-            match next {
-                Some((author, r)) => self.send_reply(author, r).await,
-                None => self.lanes.reply.notified().await,
+            let next = self.queues().next_reply();
+            let app = self.clone();
+            let ran = match next {
+                Some((author, r)) => tokio::spawn(async move { app.send_reply(author, r).await }).await,
+                None => {
+                    self.lanes.reply.notified().await;
+                    Ok(())
+                }
+            };
+            if let Err(e) = ran {
+                tracing::error!("the reply worker's job failed: {e}");
             }
         }
     }
@@ -215,10 +260,10 @@ impl App {
     /// Runs one trade, then hands its reply to the reply queue: the worker is free at once.
     async fn run_trade(&self, author: String, job: TradeJob) {
         let waited = job.queued.elapsed();
+        let release = Release { app: self, author: author.clone(), trade: true };
         let traded = self.trade(&job.m).await;
         // the author's next post may run now
-        self.lanes.queues.lock().expect("lanes lock").trade_done(&author);
-        self.lanes.work.notify_one();
+        drop(release);
         match traded {
             Traded::Skipped => {
                 if let Some(d) = job.done {
@@ -238,7 +283,7 @@ impl App {
                     (checks + execute).as_millis()
                 );
                 let r = ReplyJob { m: job.m, text, exclude, queued: job.queued, executed: Instant::now(), waited, checks, execute, fast, done: job.done };
-                self.lanes.queues.lock().expect("lanes lock").push_reply(&author, r);
+                self.queues().push_reply(&author, r);
                 self.lanes.reply.notify_one();
                 self.lanes.work.notify_one();
             }
@@ -249,6 +294,7 @@ impl App {
     async fn send_reply(&self, author: String, r: ReplyJob) {
         let waited_for_reply = r.executed.elapsed();
         let sending = Instant::now();
+        let release = Release { app: self, author, trade: false };
         match self.replier.reply(&r.m.id, &r.text, &r.exclude).await {
             Ok(Some(id)) => tracing::info!("replied to {} with {id}", r.m.id),
             Ok(None) => {}
@@ -256,9 +302,7 @@ impl App {
         }
         let reply = sending.elapsed();
         // the author's next reply may go now
-        self.lanes.queues.lock().expect("lanes lock").reply_done(&author);
-        self.lanes.reply.notify_one();
-        self.lanes.work.notify_one();
+        drop(release);
         let total = r.queued.elapsed();
         tracing::info!(
             "mention {} handled in {} ms (queued {} ms, checks {} ms, execute {} ms, reply queued {} ms, reply {} ms{})",
@@ -278,6 +322,24 @@ impl App {
         }
         if let Some(d) = r.done {
             let _ = d.send(Some(r.text));
+        }
+    }
+
+    /// On the way out: waits until every queued trade and reply is done, at most `limit` (a
+    /// deploy stops the process, and a claimed post is never handled again, so a reply cut
+    /// off here would be lost).
+    pub async fn drain(&self, limit: Duration) {
+        let until = Instant::now() + limit;
+        let mut left = self.queues().in_flight();
+        if left != (0, 0) {
+            tracing::info!("finishing {} trade(s) and {} reply(ies) before stopping", left.0, left.1);
+        }
+        while left != (0, 0) && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            left = self.queues().in_flight();
+        }
+        if left != (0, 0) {
+            tracing::warn!("stopping with {} trade(s) and {} reply(ies) not done after {} s", left.0, left.1, limit.as_secs());
         }
     }
 

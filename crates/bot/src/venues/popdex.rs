@@ -81,9 +81,11 @@ pub struct PopdexLive {
     prepared: Mutex<Option<(String, u32, Instant)>>,
 }
 
-/// How long a leverage read ahead by `prepare` stays good for `open`. A user's posts run one
-/// after another, so nothing of theirs changes it in between.
-const PREPARED_FOR: Duration = Duration::from_secs(10);
+/// How long a leverage read ahead by `prepare` stays good for `open`, which follows within
+/// milliseconds (sizing is all that lies between). Short, so a value read for a trade that
+/// stopped at sizing is not used by a later one. A user's posts never run at the same time,
+/// so nothing of theirs changes it in between.
+const PREPARED_FOR: Duration = Duration::from_secs(2);
 
 /// What the receipt said about an order.
 struct Sent {

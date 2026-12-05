@@ -471,7 +471,12 @@ async fn main() -> Result<(), String> {
     tracing::info!("site on {} (listening on {})", cfg.public_url, cfg.bind);
     // Nothing to switch off on the way out: both streams bill what they deliver, and with no
     // stream open nothing is delivered. Rules and subscriptions are reused on the next start.
-    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown()).await.map_err(|e| e.to_string())
+    let served =
+        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown()).await.map_err(|e| e.to_string());
+    // trades already taken and replies already queued finish before the process exits,
+    // within the 27 s Kubernetes gives a stopping pod (deploy/k3s/pins.yaml)
+    app.drain(Duration::from_secs(20)).await;
+    served
 }
 
 /// Ctrl-C, or SIGTERM (what `docker stop` and systemd send).

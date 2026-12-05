@@ -75,6 +75,11 @@ impl<T, R> Queues<T, R> {
     pub fn trades_waiting(&self) -> usize {
         self.trades.len()
     }
+
+    /// (trades queued or running, replies queued or being sent): (0, 0) when all is done.
+    pub fn in_flight(&self) -> (usize, usize) {
+        (self.trades.len() + self.busy.len(), self.replies.len() + self.replying.len())
+    }
 }
 
 /// The queues and what wakes their workers.
@@ -110,9 +115,13 @@ mod tests {
         assert_eq!(q.next_trade(), Some(("bob".into(), "bob long")));
         assert_eq!(q.next_trade(), None, "ana is busy and nothing else waits");
         assert_eq!(q.trades_waiting(), 1);
+        assert_eq!(q.in_flight(), (3, 0), "one queued, two running");
         q.trade_done("ana");
         assert_eq!(q.next_trade(), Some(("ana".into(), "ana close")));
         assert_eq!(q.trades_waiting(), 0);
+        q.trade_done("ana");
+        q.trade_done("bob");
+        assert_eq!(q.in_flight(), (0, 0));
     }
 
     #[test]
