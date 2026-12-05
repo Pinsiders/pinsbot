@@ -20,6 +20,7 @@ use alloy_primitives::{Address, B256};
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
 use bot_popdex::calls::{self, BuilderFee, Call};
+use bot_popdex::order_params::stp;
 use bot_popdex::receipts::{OrderEvent, order_events};
 use bot_popdex::rest::{RestClient, SharedBudget};
 use bot_popdex::rpc::{RpcClient, SendGate};
@@ -38,6 +39,21 @@ use crate::prices::PriceBook;
 const GAS: GasParams = GasParams { gas_price: 0, gas_limit: 50_000_000 };
 /// A market order may fill up to 1% from the price PopDEX sees.
 const SLIPPAGE: &str = "0.01";
+
+/// The self-trade byte on market orders (`BOT_POPDEX_STP`): `cancel_maker` (the default)
+/// cancels the account's own resting order instead of trading with it; `none` leaves the
+/// byte at 0. PopDEX's matching engine refused market orders with it set on testnet
+/// ("[10402] Operation not supported"), which `none` tests.
+fn stp_from_env() -> u8 {
+    match std::env::var("BOT_POPDEX_STP").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "none" | "0" => stp::NONE,
+        "" | "cancel_maker" => stp::CANCEL_MAKER,
+        other => {
+            tracing::warn!("BOT_POPDEX_STP={other} is not cancel_maker or none; using cancel_maker");
+            stp::CANCEL_MAKER
+        }
+    }
+}
 const SEND_LOCKED: &str = "sending is locked on this server (BOT_ALLOW_SEND)";
 
 // -- live ----------------------------------------------------------------------------------
@@ -53,6 +69,8 @@ pub struct PopdexLive {
     nonce: Mutex<NonceClock>,
     /// One order at a time for the account, so nonces, leverage and positions stay in step.
     ops: tokio::sync::Mutex<()>,
+    /// The self-trade byte on market orders (`BOT_POPDEX_STP`).
+    stp: u8,
 }
 
 /// What the receipt said about an order.
@@ -90,6 +108,7 @@ impl PopdexLive {
             prices,
             nonce: Mutex::default(),
             ops: tokio::sync::Mutex::new(()),
+            stp: stp_from_env(),
         })
     }
 
@@ -244,7 +263,7 @@ impl Venue for PopdexLive {
             return Err(format!("no price for {} yet; try again in a moment", market.name()));
         }
         let qty = size(usd, px, m.lot).0;
-        let call = calls::market_order(self.account, &m.market_ref(), self.client_id()?, side, qty, SLIPPAGE, self.fee).map_err(|e| e.to_string())?;
+        let call = calls::market_order(self.account, &m.market_ref(), self.client_id()?, side, qty, SLIPPAGE, self.fee, self.stp).map_err(|e| e.to_string())?;
         let sent = self.send(call).await?;
         let estimate = if px > 0.0 { f64::from(side) * size(usd, px, m.lot).0 } else { 0.0 };
         let (qty, px) = match sent.order_id {
@@ -263,8 +282,8 @@ impl Venue for PopdexLive {
         }
         let side: i8 = if held > 0.0 { -1 } else { 1 };
         let px = self.prices.quote(&m.symbol, now_ms()).map(|q| q.touch(side)).unwrap_or(0.0);
-        let call =
-            calls::reduce_only_market(self.account, &m.market_ref(), self.client_id()?, side, held.abs(), SLIPPAGE, self.fee).map_err(|e| e.to_string())?;
+        let call = calls::reduce_only_market(self.account, &m.market_ref(), self.client_id()?, side, held.abs(), SLIPPAGE, self.fee, self.stp)
+            .map_err(|e| e.to_string())?;
         let sent = self.send(call).await?;
         let (qty, px) = match sent.order_id {
             Some(id) => self.fill_of(id, side).await?.unwrap_or((-held, px)),

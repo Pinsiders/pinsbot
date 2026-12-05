@@ -124,15 +124,16 @@ pub fn cancel_all(account: Address, symbol_id: u16) -> Call {
 }
 
 /// A market order that may open a position (a trade the user asked for), with a slippage cap
-/// (e.g. "0.01" = 1%) and STP CancelMaker so it cancels our own resting quote instead of
-/// trading with it.
-pub fn market_order(account: Address, m: &MarketRef, client_id: B256, side_: i8, qty: f64, slippage: &str, fee: Option<BuilderFee>) -> Result<Call> {
+/// (e.g. "0.01" = 1%) and the self-trade mode `stp` (byte 9; `stp::CANCEL_MAKER` cancels the
+/// account's own resting order instead of trading with it, `stp::NONE` leaves the byte 0).
+#[allow(clippy::too_many_arguments)]
+pub fn market_order(account: Address, m: &MarketRef, client_id: B256, side_: i8, qty: f64, slippage: &str, fee: Option<BuilderFee>, stp: u8) -> Result<Call> {
     let (builder, builder_fee_rate) = builder_args(fee);
     let data = IOrder::placeOrderCall {
         account,
         clientOrderId: client_id,
         symbolId: m.symbol_id,
-        orderParams: OrderParams::market(side_byte(side_)?).pack(Function::PlaceOrder)?.into(),
+        orderParams: OrderParams { stp_mode: stp, ..OrderParams::market(side_byte(side_)?) }.pack(Function::PlaceOrder)?.into(),
         price: U256::ZERO,
         qty: f64_to_u256(qty, m.qty_decimals)?,
         slippage: dec_to_u256(slippage)?,
@@ -163,15 +164,25 @@ pub fn market_order_usd(account: Address, m: &MarketRef, client_id: B256, side_:
     Ok(Call { to: precompile::ORDER, data: data.into() })
 }
 
-/// Emergency exit: reduce-only market order with a slippage cap (e.g. "0.01" = 1%),
-/// STP CancelMaker so it cancels our own resting quote instead of trading with it.
-pub fn reduce_only_market(account: Address, m: &MarketRef, client_id: B256, side_: i8, qty: f64, slippage: &str, fee: Option<BuilderFee>) -> Result<Call> {
+/// Emergency exit: reduce-only market order with a slippage cap (e.g. "0.01" = 1%) and the
+/// self-trade mode `stp`, as for [`market_order`].
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_only_market(
+    account: Address,
+    m: &MarketRef,
+    client_id: B256,
+    side_: i8,
+    qty: f64,
+    slippage: &str,
+    fee: Option<BuilderFee>,
+    stp: u8,
+) -> Result<Call> {
     let (builder, builder_fee_rate) = builder_args(fee);
     let data = IOrder::placeOrderCall {
         account,
         clientOrderId: client_id,
         symbolId: m.symbol_id,
-        orderParams: OrderParams::reduce_only_market(side_byte(side_)?).pack(Function::PlaceOrder)?.into(),
+        orderParams: OrderParams { stp_mode: stp, ..OrderParams::reduce_only_market(side_byte(side_)?) }.pack(Function::PlaceOrder)?.into(),
         price: U256::ZERO,
         qty: f64_to_u256(qty, m.qty_decimals)?,
         slippage: dec_to_u256(slippage)?,
@@ -266,5 +277,18 @@ mod tests {
         assert_eq!(word(0), U256::from_be_slice(builder.as_slice()));
         assert_eq!(word(1), U256::from(1u8), "PopDEX refuses a spot cap of 0; 1e-18 is its minimum");
         assert_eq!(word(2), U256::from(1_000_000_000_000_000u64), "0.1% on futures");
+    }
+
+    #[test]
+    fn the_self_trade_byte_follows_the_setting() {
+        use crate::order_params::stp;
+        let m = MarketRef { symbol_id: 20000, price_decimals: 1, qty_decimals: 4 };
+        let params = |c: Call| c.data[4 + 3 * 32..4 + 4 * 32].to_vec();
+        let with = params(market_order(Address::ZERO, &m, B256::ZERO, 1, 0.001, "0.01", None, stp::CANCEL_MAKER).unwrap());
+        let without = params(market_order(Address::ZERO, &m, B256::ZERO, 1, 0.001, "0.01", None, stp::NONE).unwrap());
+        assert_eq!((with[9], without[9]), (stp::CANCEL_MAKER, 0));
+        assert_eq!(with[..9], without[..9], "nothing else changes");
+        let close = params(reduce_only_market(Address::ZERO, &m, B256::ZERO, -1, 0.001, "0.01", None, stp::NONE).unwrap());
+        assert_eq!((close[6], close[9]), (1, 0), "reduce-only, and no self-trade byte");
     }
 }
