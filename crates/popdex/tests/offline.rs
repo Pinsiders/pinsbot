@@ -32,6 +32,10 @@ fn signer_signs_only_trading_calls_for_its_own_user() {
     let btc = MarketRef { symbol_id: 20000, price_decimals: 0, qty_decimals: 4 };
     let q = [NewQuote { client_id: client_order_id("pm-1").unwrap(), side: 1, px: 61000.0, sz: 0.0004 }];
     assert!(s.sign(&calls::batch_place_post_only(USER, &btc, &q, None).unwrap(), 1, GAS).is_ok());
+    // market making's quotes and cancels, one transaction each
+    let quote = calls::post_only_order(USER, &btc, client_order_id("mm-1").unwrap(), 1, 0.0075, 61000.0, None).unwrap();
+    assert!(s.sign(&quote, 5, GAS).is_ok());
+    assert!(s.sign(&calls::cancel_order(USER, 42, alloy_primitives::B256::ZERO), 6, GAS).is_ok());
     assert!(s.sign(&calls::cancel_all(USER, 0), 2, GAS).is_ok());
     assert!(s.sign(&calls::update_leverage(USER, 20000, 3), 3, GAS).is_ok());
 

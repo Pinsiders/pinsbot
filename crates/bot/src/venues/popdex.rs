@@ -18,7 +18,6 @@
 //! (`succeeded`, `code`), and that is what decides. The $15 minimum after lot rounding is
 //! checked on the ticker the price book polls (`prices.rs`).
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -216,16 +215,11 @@ impl PopdexLive {
         Ok(None)
     }
 
-    /// Takes back quotes whose ids are not known (their receipt was late or said nothing):
-    /// cancelled by the client ids we gave them, so none is left on the book unfollowed.
-    async fn withdraw(&self, symbol_id: u16, quotes: &[NewQuote], t: &mut Stages) {
-        let ids: Vec<B256> = quotes.iter().map(|q| q.client_id).collect();
-        let sent = match calls::batch_cancel_by_client_id(self.account, symbol_id, &ids) {
-            Ok(call) => self.submit(call, "withdraw", t).await.map(|_| ()),
-            Err(e) => Err(e.to_string()),
-        };
-        if let Err(e) = sent {
-            tracing::error!("PopDEX: could not withdraw {} quote(s) of {} whose ids are unknown: {e}", quotes.len(), self.account);
+    /// Takes back a quote whose id is not known (its receipt was late): cancelled by the client
+    /// id we gave it, so none is left on the book unfollowed.
+    async fn withdraw(&self, symbol_id: u16, quote: &NewQuote, t: &mut Stages) {
+        if let Err(e) = self.submit(calls::cancel_order(self.account, 0, quote.client_id), "withdraw", t).await {
+            tracing::error!("PopDEX: could not withdraw a quote of {} on symbol {symbol_id} whose id is unknown: {e}", self.account);
         }
     }
 
@@ -465,33 +459,13 @@ fn fee_of(o: &Value) -> f64 {
     o["feeDetail"].as_array().into_iter().flatten().map(|f| num(&f["fee"])).sum::<f64>() + num(&o["builderFee"])
 }
 
-/// What a batch of post-only quotes became, from its receipt: each quote's order id, or None
-/// for one PopDEX did not take. An error when the receipt lists none of them.
-fn batch_ids(receipt: &Value, quotes: &[NewQuote]) -> Result<Vec<Option<u128>>, String> {
-    let mut by_client: HashMap<B256, u128> = HashMap::new();
-    let mut listed = false;
-    for e in order_events(receipt) {
-        match e {
-            OrderEvent::BatchCreated { order_ids, client_ids, ok, succeeded, code, .. } => {
-                listed = true;
-                if !succeeded && ok == 0 {
-                    return Err(format!("PopDEX refused the orders (code {code})"));
-                }
-                by_client.extend(client_ids.into_iter().zip(order_ids).filter(|(_, id)| *id != 0));
-            }
-            OrderEvent::Created { order_id, client_id, succeeded, .. } => {
-                listed = true;
-                if succeeded && order_id != 0 {
-                    by_client.insert(client_id, order_id);
-                }
-            }
-            _ => {}
-        }
+/// The order id a quote's receipt gives, or why PopDEX did not take it.
+fn quote_id(receipt: &Value) -> Result<u128, String> {
+    match order_events(receipt).into_iter().find(|e| matches!(e, OrderEvent::Created { .. })) {
+        Some(OrderEvent::Created { succeeded: true, order_id, .. }) if order_id != 0 => Ok(order_id),
+        Some(OrderEvent::Created { code, .. }) => Err(format!("PopDEX refused the quote (code {code})")),
+        _ => Err("the receipt did not list the quote".into()),
     }
-    if !listed {
-        return Err("the receipt did not list the orders".into());
-    }
-    Ok(quotes.iter().map(|q| by_client.get(&q.client_id).copied()).collect())
 }
 
 /// A filled order's details from Get Order Details.
@@ -635,8 +609,9 @@ impl Venue for PopdexLive {
         found.map(|o| state_from(o, r)).ok_or_else(|| "not in PopDEX's order history yet".into())
     }
 
-    /// The cancel and the quotes go back to back (time-based nonces keep their order), and the
-    /// two receipts are awaited together.
+    /// Each cancel and each quote is a transaction of its own, sent back to back (time-based
+    /// nonces keep their order), then their receipts read: PopDEX's RPC refuses batched orders
+    /// ("-32007 Method temporarily disabled", testnet, 2026-12-05).
     async fn maker_orders(&self, market: &Market, cancel: &[u128], place: &[MakerOrder]) -> Result<Vec<Option<u128>>, String> {
         if cancel.is_empty() && place.is_empty() {
             return Ok(Vec::new());
@@ -658,46 +633,67 @@ impl Venue for PopdexLive {
         let mut t = Stages::start();
         let _one_at_a_time = self.ops.lock().await;
         t.mark("turn");
-        let cancel_tx = match cancel {
-            [] => None,
-            ids => Some(self.submit(calls::batch_cancel_by_order_id(self.account, m.symbol_id, ids).map_err(|e| e.to_string())?, "cancel", &mut t).await?),
-        };
-        let place_tx = match quotes.as_slice() {
-            [] => None,
-            q => Some(
-                self.submit(calls::batch_place_post_only(self.account, &m.market_ref(), q, self.maker_fee).map_err(|e| e.to_string())?, "quotes", &mut t)
-                    .await?,
-            ),
-        };
-        let wait = |hash: Option<B256>| async move {
-            match hash {
-                Some(h) => self.receipt_of(h).await,
-                None => Ok(None),
-            }
-        };
-        let (cancelled, placed) = tokio::join!(wait(cancel_tx), wait(place_tx));
-        t.mark("receipts");
-        if let Err(e) = cancelled {
-            // an order that filled meanwhile cannot be cancelled: its state says what happened
-            tracing::info!("PopDEX market making cancel on {}: {e}", m.symbol);
+        // the cancels first; a cancel that cannot be sent stops the quotes, so no quote is
+        // ever placed beside one that should have gone
+        let mut cancels = Vec::new();
+        for &id in cancel {
+            cancels.push((id, self.submit(calls::cancel_order(self.account, id, B256::ZERO), "cancel", &mut t).await?));
         }
-        let ids = match (place_tx, placed) {
-            (None, _) => Vec::new(),
-            (Some(_), Err(e)) => return Err(e),
-            (Some(_), Ok(Some(receipt))) => match batch_ids(&receipt, &quotes) {
-                Ok(ids) => ids,
+        let mut sent = Vec::new();
+        let mut first_error = None;
+        for q in &quotes {
+            let call = calls::post_only_order(self.account, &m.market_ref(), q.client_id, q.side, q.sz, q.px, self.maker_fee).map_err(|e| e.to_string())?;
+            match self.submit(call, "quote", &mut t).await {
+                Ok(hash) => sent.push(Some(hash)),
                 Err(e) => {
-                    self.withdraw(m.symbol_id, &quotes, &mut t).await;
-                    return Err(e);
+                    first_error.get_or_insert(e);
+                    sent.push(None);
                 }
-            },
-            (Some(_), Ok(None)) => {
-                self.withdraw(m.symbol_id, &quotes, &mut t).await;
-                return Err("PopDEX did not confirm the orders in time".into());
             }
-        };
+        }
+        for (id, hash) in cancels {
+            // an order that filled meanwhile cannot be cancelled: its state says what happened
+            if let Err(e) = self.receipt_of(hash).await {
+                tracing::info!("PopDEX market making cancel of {id} on {}: {e}", m.symbol);
+            }
+        }
+        let mut ids = Vec::new();
+        for (q, hash) in quotes.iter().zip(sent) {
+            let id = match hash {
+                None => None,
+                Some(hash) => match self.receipt_of(hash).await {
+                    Ok(Some(receipt)) => match quote_id(&receipt) {
+                        Ok(id) => Some(id),
+                        Err(e) => {
+                            first_error.get_or_insert(e);
+                            None
+                        }
+                    },
+                    // not confirmed in time: taken back by its client id, so none rests unfollowed
+                    Ok(None) => {
+                        self.withdraw(m.symbol_id, q, &mut t).await;
+                        first_error.get_or_insert("PopDEX did not confirm the quote in time".into());
+                        None
+                    }
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                        None
+                    }
+                },
+            };
+            ids.push(id);
+        }
+        t.mark("receipts");
         tracing::debug!("PopDEX market making {}: {}; {} cancelled, {} placed", m.symbol, t.line(), cancel.len(), ids.iter().flatten().count());
-        Ok(ids)
+        match first_error {
+            // none of the quotes went: say why
+            Some(e) if !quotes.is_empty() && ids.iter().all(Option::is_none) => Err(e),
+            Some(e) => {
+                tracing::info!("PopDEX market making on {}: a quote did not go: {e}", m.symbol);
+                Ok(ids)
+            }
+            None => Ok(ids),
+        }
     }
 
     /// The open orders (weight 5), then the history (weight 20) for those that left it; both
@@ -1051,18 +1047,20 @@ mod tests {
         }
     }
 
-    /// A receipt carrying one `OrderBatchCreate` event.
-    fn batch_receipt(order_ids: Vec<u128>, client_ids: Vec<B256>, ok: u8, failed: u8, succeeded: bool) -> Value {
+    /// A receipt carrying one `OrderCreate` event.
+    fn create_receipt(order_id: u128, succeeded: bool, code: u32) -> Value {
         use alloy_sol_types::SolEvent;
-        let ev = bot_popdex::abi::IOrder::OrderBatchCreate {
+        let ev = bot_popdex::abi::IOrder::OrderCreate {
             account: Address::ZERO,
             symbol: 20000,
-            orderIds: order_ids,
-            clientOids: client_ids,
-            succeededCount: ok,
-            failedCount: failed,
+            orderId: order_id,
+            clientOid: B256::ZERO,
+            price: alloy_primitives::I256::ZERO,
+            qty: alloy_primitives::I256::ZERO,
+            borrowAmount: alloy_primitives::I256::ZERO,
+            status: 0,
             succeeded,
-            code: if succeeded { 0 } else { 3010 },
+            code,
         };
         let data = ev.encode_log_data();
         let topics: Vec<String> = data.topics().iter().map(|t| format!("{t}")).collect();
@@ -1071,17 +1069,10 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_of_quotes_reads_each_one_s_id_from_its_receipt() {
-        let cid = |s: &str| calls::client_order_id(s).unwrap();
-        let quotes =
-            [NewQuote { client_id: cid("mm-1"), side: 1, px: 60_000.0, sz: 0.0075 }, NewQuote { client_id: cid("mm-2"), side: -1, px: 60_010.0, sz: 0.0074 }];
-        let both = batch_receipt(vec![11, 12], vec![cid("mm-1"), cid("mm-2")], 2, 0, true);
-        assert_eq!(batch_ids(&both, &quotes), Ok(vec![Some(11), Some(12)]));
-        let one = batch_receipt(vec![0, 12], vec![cid("mm-1"), cid("mm-2")], 1, 1, true);
-        assert_eq!(batch_ids(&one, &quotes), Ok(vec![None, Some(12)]), "one not taken");
-        let none = batch_receipt(vec![0, 0], vec![cid("mm-1"), cid("mm-2")], 0, 2, false);
-        assert_eq!(batch_ids(&none, &quotes), Err("PopDEX refused the orders (code 3010)".into()));
-        assert_eq!(batch_ids(&json!({"status": "0x1", "logs": []}), &quotes), Err("the receipt did not list the orders".into()), "unknown: withdrawn");
+    fn a_quote_reads_its_id_from_its_receipt() {
+        assert_eq!(quote_id(&create_receipt(11, true, 0)), Ok(11));
+        assert_eq!(quote_id(&create_receipt(0, false, 3010)), Err("PopDEX refused the quote (code 3010)".into()));
+        assert_eq!(quote_id(&json!({"status": "0x1", "logs": []})), Err("the receipt did not list the quote".into()), "unknown: withdrawn");
         let row = json!({"feeDetail": [{"fee": "0.12"}, {"fee": "0.03"}], "builderFee": "0.45"});
         assert!((fee_of(&row) - 0.6).abs() < 1e-9);
     }

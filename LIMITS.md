@@ -95,7 +95,7 @@ Weights of the calls PINS makes:
 | `eth_sendRawTransaction` | 1 by PopDEX's text, 10 by its table | each order and each leverage change |
 | Symbols and futures tiers | 1 each | once an hour |
 | Open orders, order history | 5, 20 | market making: every check of a run (5 s), the history only for quotes that left the open list; background reads |
-| A batch of post-only quotes, a batch cancel | 1 each by text, 10 by the table, plus their receipts | market making: when a quote moves, back to back |
+| A post-only quote, a cancel | 1 each by text, 10 by the table, plus their receipts | market making: when a quote moves, one transaction each, back to back (PopDEX's RPC refuses batched orders: `-32007 Method temporarily disabled`, testnet, 2026-12-05) |
 
 Market making, per run: about 60 weight a minute while its quotes sit (one open orders read
 every 5 s), up to about 400 when the price moves fast (a history read and a cancel and place

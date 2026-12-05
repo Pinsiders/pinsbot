@@ -104,6 +104,34 @@ pub fn batch_place_post_only(account: Address, m: &MarketRef, quotes: &[NewQuote
     Ok(Call { to: precompile::ORDER, data: data.into() })
 }
 
+/// A post-only order at `price` for `qty` (`placeOrder`), with the Builder fee `fee`: it rests
+/// on the book and never takes; PopDEX cancels one that would trade at once
+/// (`PostOnlyWouldTrade`). One transaction a quote: PopDEX's RPC refuses `batchPlaceOrders`
+/// ("-32007 Method temporarily disabled", testnet, 2026-12-05).
+pub fn post_only_order(account: Address, m: &MarketRef, client_id: B256, side_: i8, qty: f64, price: f64, fee: Option<BuilderFee>) -> Result<Call> {
+    let (builder, builder_fee_rate) = builder_args(fee);
+    let data = IOrder::placeOrderCall {
+        account,
+        clientOrderId: client_id,
+        symbolId: m.symbol_id,
+        orderParams: OrderParams::post_only(side_byte(side_)?).pack(Function::PlaceOrder)?.into(),
+        price: f64_to_u256(price, m.price_decimals)?,
+        qty: f64_to_u256(qty, m.qty_decimals)?,
+        slippage: U256::ZERO,
+        builder,
+        builderFeeRate: builder_fee_rate,
+    }
+    .abi_encode();
+    Ok(Call { to: precompile::ORDER, data: data.into() })
+}
+
+/// Cancel one order (`cancelOrder`): by PopDEX's order id, or with an id of 0 by the client id
+/// we gave it.
+pub fn cancel_order(account: Address, order_id: u128, client_id: B256) -> Call {
+    let data = IOrder::cancelOrderCall { account, orderId: order_id, clientOrderId: client_id }.abi_encode();
+    Call { to: precompile::ORDER, data: data.into() }
+}
+
 /// Cancel orders in one market by PopDEX's order ids (`batchCancelOrders`).
 pub fn batch_cancel_by_order_id(account: Address, symbol_id: u16, order_ids: &[u128]) -> Result<Call> {
     if order_ids.is_empty() {
