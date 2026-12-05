@@ -1,0 +1,136 @@
+# LIMITS
+
+Every rate limit, cap and price PINS runs into today, and what PINS uses of each. Checked on
+2026-12-05 against X's and PopDEX's docs, the X Developer Console and measurements on the
+production server (pinsider.bot, PopDEX testnet).
+
+**Keep SCALE.md in step:** SCALE.md works out what each number of users needs from the values
+here. When a value in this file changes, update SCALE.md in the same commit.
+
+Windows are sliding: "100 per 15 min" means at most 100 in any 15 minutes, not 100 per clock
+quarter hour. None of the X endpoints PINS uses has a 1-second limit.
+
+## X API: reading posts
+
+PINS reads mentions through the Filtered Stream (`BOT_MENTIONS=filtered`), with a recent search
+as a backup. Plan: Pay Per Use. Limits are per app (the PINS app) unless marked per user (the
+X account whose token signs the request).
+
+| Endpoint | What PINS does with it | Limit | PINS's use |
+|---|---|---|---|
+| `GET /2/tweets/search/stream` | the Filtered Stream connection | 1 connection at a time; 50 connects per 15 min; 250 posts per second | 1 connection; a reconnect only on a restart or a drop |
+| Filtered Stream rules | who is followed: `@pinsbot` plus `from:<id>` per ready user | 1,000 rules of 1,024 characters: about 34 users a rule, about 34,000 users | 1 rule for 3 ready users |
+| `GET /2/tweets/search/stream/rules` | read the rules | 450 per 15 min | at start and on a user change |
+| `POST /2/tweets/search/stream/rules` | change the rules | 100 per 15 min | when a user becomes ready, is blocked or leaves |
+| `GET /2/tweets/search/recent` | the backup search | 450 per 15 min per app, 300 per user; 512 characters a query | every 30 s: 30 per 15 min |
+| `GET /2/tweets/:id` | read a post again when its text may be cut short | 450 per 15 min per app, 900 per user | rare |
+| `GET /2/users/me` | who the bot's keys belong to; who signed in with X on the site | 75 per 15 min per user | once at start; once per site sign-in, with that user's own token |
+| `POST /2/oauth2/token`, `POST /2/oauth2/revoke` | "Connect X" on the site | not in X's table | once per sign-in |
+| Post reads, whole project | every post X delivers or returns | 3,000,000 per month (`project_cap`), Pay Per Use | 103 on 2026-12-04 |
+
+In the code but off with today's settings: `GET /2/activity/stream` (450 per 15 min, 2
+connections, 250 posts per second), `GET` and `POST /2/activity/subscriptions` (500 per 15 min)
+for `BOT_MENTIONS=activity`, and `GET /2/users/:id/mentions` (450 per 15 min per app, 300 per
+user) for `BOT_MENTIONS=poll`.
+
+Delivery time: X gives the standard streams a P99 of about 4 to 5 s; measured 4.2 to 4.4 s from
+the post to PINS (2026-12-04).
+
+## X API: replies (writes)
+
+| Endpoint | Limit | PINS's use |
+|---|---|---|
+| `POST /2/tweets` | **100 per 15 min per user** and 10,000 per 24 hours per app | one reply per trade post, every reply from @pinsbot |
+
+- "Per user" is the X account whose token posts, and every PINS reply is posted by @pinsbot. So
+  all replies, from every PINS user, share @pinsbot's 100 per 15 minutes: at most 400 an hour,
+  and 10,000 a day for the whole app.
+- Only trade posts get a reply (filled or "Not executed"); talk and unreadable turbo tries get
+  none.
+- @pinsbot's X Premium (blue check) does not change API limits: they come from the developer
+  plan. Only an Enterprise plan has custom limits.
+- A reply X refuses with 429 is lost today (`pipeline.rs`, `send_reply`). Pending: re-queue it
+  and send it after X's reset. Trades are never held back by this limit.
+
+## X API: prices (Pay Per Use)
+
+Not a limit, but it sets the cost of every number above. From third-party guides dated
+August to December 2026; X's own pricing page was not reachable to check.
+
+| Item | Price |
+|---|---|
+| Post read (a post X delivers or returns; the same post counts once per UTC day) | $0.005 |
+| User read | $0.010 |
+| Owned read (the app's own account data) | $0.001 |
+| Reply when summoned (a reply to a post that mentions the bot) | $0.010 |
+| Post create | $0.015 |
+| Post create with a link | $0.200 |
+
+Measured on 2026-12-04, the only day billed so far: 103 post reads ($0.52), 30 replies ($0.30)
+and a few account reads (about $0.05), $0.87 in all. Credit left: $4.13 free (expires
+2027-03-04) and $5.00 prepaid.
+
+## PopDEX: request budget
+
+| Limit | Value |
+|---|---|
+| REST and RPC reads, per IP | 1,200 weight per 60 s, sliding; the server's one IP |
+| Burst | an upstream per-second limit may also apply (PopDEX does not give it) |
+| On 429 | stop, wait `Retry-After` (or back off), then retry |
+| WebSocket, per IP | 10 connections, 30 new a minute, 1,000 subscriptions; **PINS uses none** |
+
+Weights of the calls PINS makes:
+
+| Call | Weight | When |
+|---|---|---|
+| Tickers, all markets | 2 | every 2 s (60 a minute); optional: skipped first when the budget runs hot |
+| Futures leverage | 1 | each open |
+| Token balance | 1 | an open whose size needs the balance |
+| Position | 5 | each close |
+| Order details | 5 | after each fill (PopDEX keeps it searchable for 30 s only) |
+| `eth_getTransactionReceipt` | 2 (measured) | one or two a transaction |
+| `eth_sendRawTransaction` | 1 by PopDEX's text, 10 by its table | each order and each leverage change |
+| Symbols and futures tiers | 1 each | once an hour |
+
+A trade costs about 9 to 13 weight (18 to 30 if a send weighs 10). With the ticker poll's 60 a
+minute, that is about **100 trades a minute per IP** (about 50 at the higher send weight). PINS
+keeps optional reads under 700 a minute, and a trade's calls wait out a throttle for up to 5 s
+before they fail.
+
+## PopDEX: orders and accounts
+
+| Limit | Value |
+|---|---|
+| Write quota per account (place, amend, cancel) | 10,000 base, plus 1 per USD of lifetime volume, up to 500,000; never expires |
+| Cancel quota per account | 10,000 base, same growth; used after the write quota runs out |
+| Quota exhausted | JSON-RPC error -32001 (writes) or -32002 (cancels), `Retry-After: 10` |
+| Price band | 10% from PopDEX's price on every market (`buyLimitPriceRatio` and `sellLimitPriceRatio` 0.1); PINS sends the full 10% |
+| Smallest order | $10 notional on PopDEX's markets; PINS's own minimum is $15 (`BOT_MIN_TRADE_USD`) |
+| Leverage | each market's first tier (100x on BTC, ETH and SOL); no cap of PINS's own |
+| Builder fee | futures at most 0.15% (testnet config), PINS charges 0.1%; spot at most 1% |
+| Builder account | at least $1,000 of equity to collect fees; fees are withdrawn at $1 or more, by the Builder's own key (not on the server) |
+| Call time from the server | about 0.3 s a call on a warm connection (PopDEX's servers are far from Frankfurt) |
+
+## PINS itself
+
+| Limit | Value |
+|---|---|
+| Trade workers | 32, shared with replies (`pipeline.rs`, `WORKERS`) |
+| Reply workers | 1 that only replies, helped by the trade workers when no trade waits |
+| One account | one command at a time, in posting order |
+| A post's age | executed only within 600 s of being posted (`BOT_MAX_AGE_SECS`) |
+| Waiting for a receipt | up to 100 checks, 50 ms apart plus each check's call |
+| Stopping (a deploy) | finishes queued trades and replies for up to 20 s; Kubernetes allows 27 s |
+| Process | one pod; the X stream allows one connection, so one reader |
+| Pod resources | 768 MiB memory limit; the host has 8 cores and 15 GB |
+| User store | one redb file on the pod's volume |
+| Allowlist | `BOT_ALLOWED_AUTHORS`, read at start (a change restarts the bot) |
+
+## Measured (2026-12-04, testnet)
+
+| Step | Time |
+|---|---|
+| Post to PINS (X's delivery) | 4.2 to 4.4 s |
+| PINS's own work to the fill | 0.5 s (close) to 0.7 s (open with a leverage change) |
+| Post to fill (PopDEX's clock) | 4.7 to 5.0 s |
+| Fill to reply on X | about 0.9 to 1.0 s (the fill read plus the reply) |
