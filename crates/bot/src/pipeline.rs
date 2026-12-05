@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
+use tracing::Instrument;
 
 use crate::accounts::Accounts;
 use crate::command::{Action, parse};
@@ -26,6 +27,7 @@ use crate::mentions::MentionRef;
 use crate::onboarding::Onboarding;
 use crate::reply::Replier;
 use crate::resolve::{Resolver, Size, sizing};
+use crate::stages::Stages;
 use crate::state::ClaimLog;
 use crate::venues::Fill;
 use crate::xapi::{Since, XApi, XError};
@@ -293,7 +295,9 @@ impl App {
         }
 
         // a linked account that cannot trade on the venue it asked for gets the reason
-        let reply = self.execute(&m.author_id, &text).await;
+        let ready = started.elapsed();
+        // the venue's own timing lines carry the post's id through this span
+        let reply = self.execute(&m.author_id, &text).instrument(tracing::info_span!("mention", id = %m.id)).await;
         let executed = started.elapsed();
         let exclude: Vec<String> = m.others.iter().filter(|id| **id != self.bot_user_id).cloned().collect();
         match self.replier.reply(&m.id, &reply, &exclude).await {
@@ -303,10 +307,12 @@ impl App {
         }
         let total = started.elapsed();
         tracing::info!(
-            "mention {} handled in {} ms ({} ms to execute{})",
+            "mention {} handled in {} ms (checks {} ms, execute {} ms, reply {} ms{})",
             m.id,
             total.as_millis(),
-            executed.as_millis(),
+            ready.as_millis(),
+            (executed - ready).as_millis(),
+            (total - executed).as_millis(),
             if fast { "" } else { ", post read by id" }
         );
         let mut h = self.health.lock().expect("health lock");
@@ -340,9 +346,19 @@ impl App {
     }
 
     /// Parse, resolve and execute on the author's venue for it; always returns the reply text.
+    /// Logs how long each stage took.
     pub async fn execute(&self, author_id: &str, text: &str) -> String {
+        let mut t = Stages::start();
+        let reply = self.execute_timed(author_id, text, &mut t).await;
+        tracing::info!("trade: {}", t.line());
+        reply
+    }
+
+    async fn execute_timed(&self, author_id: &str, text: &str, t: &mut Stages) -> String {
         let parsed = parse(text, self.accounts.catalog());
-        let intent = match self.resolver.intent(parsed, text).await {
+        let intent = self.resolver.intent(parsed, text).await;
+        t.mark("command read");
+        let intent = match intent {
             Ok(i) => i,
             Err(why) => return format!("Not executed: {why}. Try: long btc 10$ 2x"),
         };
@@ -360,16 +376,22 @@ impl App {
         let label = venue.label();
         let name = intent.market.name();
         match intent.action {
-            Action::Close => match venue.close(&intent.market).await {
-                Ok(f) => filled(&f, label, &format!("Closed {name}")),
-                Err(e) => refused(author_id, &e),
-            },
+            Action::Close => {
+                let closed = venue.close(&intent.market).await;
+                t.mark(format!("{label} close"));
+                match closed {
+                    Ok(f) => filled(&f, label, &format!("Closed {name}")),
+                    Err(e) => refused(author_id, &e),
+                }
+            }
             side_action => {
                 let size = Size::of(intent.usd, intent.pct);
                 let available = if !size.needs_balance(intent.leverage) {
                     f64::INFINITY
                 } else {
-                    match venue.available_usd().await {
+                    let balance = venue.available_usd().await;
+                    t.mark("balance read");
+                    match balance {
                         Ok(a) => a,
                         Err(e) => return format!("Not executed: could not read the balance ({e})."),
                     }
@@ -389,7 +411,9 @@ impl App {
                 } else {
                     String::new()
                 };
-                match venue.open(&intent.market, side, s.usd, s.leverage).await {
+                let opened = venue.open(&intent.market, side, s.usd, s.leverage).await;
+                t.mark(format!("{label} open"));
+                match opened {
                     Ok(f) => {
                         let lev = match f.leverage {
                             Some(kept) if kept != s.leverage => format!("{kept}x (kept: an open position)"),

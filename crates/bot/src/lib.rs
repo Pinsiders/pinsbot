@@ -34,6 +34,7 @@ pub mod release;
 pub mod reply;
 pub mod resolve;
 pub mod siwe;
+pub mod stages;
 pub mod state;
 pub mod users;
 pub mod venues;
