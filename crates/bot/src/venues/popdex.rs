@@ -117,20 +117,23 @@ struct Held {
     /// Signed: + long, - short.
     qty: f64,
     avg_open: f64,
-    /// The opening trading fees, the Builder fee included.
+    /// The opening trading fees, the Builder fee included, as Get Position gives them: a
+    /// fee paid is negative there (the order details give it as positive).
     open_fee: f64,
-    /// The margin it holds, for its return on equity.
+    leverage: f64,
+    /// Get Position's initial margin, used only when the leverage is missing.
     margin: f64,
 }
 
 impl Held {
-    /// What closing `filled` of it made: the price move, less the opening fees (in proportion)
-    /// and the closing fees.
+    /// What closing `filled` of it made, as PopDEX's own `netProfit` counts it: the price
+    /// move, less the opening fees (in proportion) and the closing fees; and its return on
+    /// the margin it opened with (PopDEX's `roi`: the opening value over the leverage).
     fn pnl(&self, filled: &Filled) -> Pnl {
         let closed = (-filled.qty).clamp(-self.qty.abs(), self.qty.abs());
         let share = if self.qty.abs() > 0.0 { closed.abs() / self.qty.abs() } else { 1.0 };
-        let usd = (filled.px - self.avg_open) * closed - self.open_fee * share - filled.fee;
-        let margin = self.margin * share;
+        let usd = (filled.px - self.avg_open) * closed + self.open_fee * share - filled.fee;
+        let margin = if self.leverage > 0.0 { self.avg_open * closed.abs() / self.leverage } else { self.margin * share };
         Pnl { usd, roe_pct: (margin > 0.0).then(|| usd / margin * 100.0) }
     }
 }
@@ -307,7 +310,13 @@ fn held_in(positions: &Value, symbol: &str) -> Held {
     let qty: f64 = rows.iter().map(|p| signed(p)).sum();
     let size: f64 = rows.iter().map(|p| num(&p["holdQty"]).abs()).sum();
     let avg_open = if size > 0.0 { rows.iter().map(|p| num(&p["holdQty"]).abs() * num(&p["avgOpenPrice"])).sum::<f64>() / size } else { 0.0 };
-    Held { qty, avg_open, open_fee: rows.iter().map(|p| num(&p["openFee"])).sum(), margin: rows.iter().map(|p| num(&p["initialMargin"])).sum() }
+    Held {
+        qty,
+        avg_open,
+        open_fee: rows.iter().map(|p| num(&p["openFee"])).sum(),
+        leverage: rows.first().map_or(0.0, |p| num(&p["symbolLeverage"])),
+        margin: rows.iter().map(|p| num(&p["initialMargin"])).sum(),
+    }
 }
 
 /// The stage name for a confirmation.
@@ -502,26 +511,27 @@ mod tests {
         assert_eq!((f.qty, f.px, f.at_ms, f.exact), (-0.644, 1552.9, Some(1_796_405_588_965), true));
         assert!((f.fee - 1.4).abs() < 1e-9, "trading fee and Builder fee: {}", f.fee);
         let positions = json!([
-            {"symbol": "ETHUSDT", "positionSide": "Long", "holdQty": "0.644", "avgOpenPrice": "1552.1", "openFee": "1.4", "initialMargin": "50"},
-            {"symbol": "BTCUSDT", "positionSide": "Short", "holdQty": "0.01", "avgOpenPrice": "50000", "openFee": "0.5", "initialMargin": "500"}
+            {"symbol": "ETHUSDT", "positionSide": "Long", "holdQty": "0.644", "avgOpenPrice": "1552.1", "openFee": "-1.4", "symbolLeverage": "20", "initialMargin": "50"},
+            {"symbol": "BTCUSDT", "positionSide": "Short", "holdQty": "0.01", "avgOpenPrice": "50000", "openFee": "-0.5", "symbolLeverage": "1", "initialMargin": "500"}
         ]);
         let eth = held_in(&positions, "ETHUSDT");
-        assert_eq!((eth.qty, eth.avg_open, eth.open_fee, eth.margin), (0.644, 1552.1, 1.4, 50.0));
+        assert_eq!((eth.qty, eth.avg_open, eth.open_fee, eth.leverage, eth.margin), (0.644, 1552.1, -1.4, 20.0, 50.0));
         assert_eq!(held_in(&positions, "BTCUSDT").qty, -0.01, "a short is negative");
         assert_eq!(held_in(&positions, "SOLUSDT").qty, 0.0);
     }
 
     #[test]
-    fn a_close_reports_its_pnl_after_both_fees() {
-        let long = Held { qty: 0.644, avg_open: 1552.1, open_fee: 1.4, margin: 50.0 };
-        let sold = Filled { qty: -0.644, px: 1562.1, at_ms: None, fee: 1.4, exact: true };
-        let p = long.pnl(&sold);
-        // 10 x 0.644 = 6.44 made, less 2.80 of fees
-        assert!((p.usd - 3.64).abs() < 1e-9, "{p:?}");
-        assert!((p.roe_pct.unwrap() - 7.28).abs() < 1e-9, "{p:?}");
-        let short = Held { qty: -0.01, avg_open: 50_000.0, open_fee: 0.5, margin: 500.0 };
+    fn a_close_reports_its_pnl_as_popdex_counts_it() {
+        // testnet, 2026-12-04: l5b2k then cb; PopDEX's history gives realizedPnl -7.38,
+        // openFee -2.637641, closeFee -2.6279, netProfit -12.645541, roi -0.031642
+        let held = Held { qty: 0.0414, avg_open: 48_266.0, open_fee: -2.637641, leverage: 5.0, margin: 398.4 };
+        let sold = Filled { qty: -0.0414, px: 48_087.739_130_434_784, at_ms: None, fee: 2.6279, exact: true };
+        let p = held.pnl(&sold);
+        assert!((p.usd - -12.645541).abs() < 1e-6, "{p:?}");
+        assert!((p.roe_pct.unwrap() - -3.1642).abs() < 1e-3, "{p:?}");
+        let short = Held { qty: -0.01, avg_open: 50_000.0, open_fee: -0.5, leverage: 1.0, margin: 500.0 };
         let bought = Filled { qty: 0.01, px: 50_500.0, at_ms: None, fee: 0.5, exact: true };
-        assert!((short.pnl(&bought).usd - -6.0).abs() < 1e-9, "a short loses when the price rises");
+        assert!((short.pnl(&bought).usd - -6.0).abs() < 1e-9, "a short loses when the price rises, and both fees count");
     }
 
     #[test]
