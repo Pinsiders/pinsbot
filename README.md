@@ -68,8 +68,10 @@ readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
      followed for 7 days; after that they stay on PopDEX unfollowed.
    - **Market making**, the long form only: `make start` (BTC at 1x), `make start btc 10x`
      (or `make start 10x btc`, `make start btc`), and `make stop` (or `make stop btc`). It
-     takes no amount: it places small quotes, $25 each (`BOT_MAKER_QUOTE_USD`), again and
-     again, whatever the balance; the leverage only lowers their margin. The whole balance may
+     takes no amount: it places small quotes, $100 each (`BOT_MAKER_QUOTE_USD`), or what the
+     balance carries when that is less (the balance times the leverage over 2.2, both sides at
+     once), again and again; as the balance runs down the quotes shrink to fit, down to the
+     market's smallest. The whole balance may
      be spent over time on fees and small losses, never all at once. Its Builder fee is 0.002%
      of each fill (`BOT_MAKER_BUILDER_FEE`), not the trades' 0.1%. A service of its own
      (`maker.rs`), beside the queues and the limit watcher, quotes post-only orders on the
@@ -270,7 +272,7 @@ export BOT_ALLOW_SEND=testnet      # must equal POPDEX_NETWORK
 | `BOT_MAKER_BUILDER_FEE` | `0.00002` (0.002%) | the Builder fee on market making orders, 0 to 0.001; `0` charges none |
 | `BOT_MAKER_CHECK_MS` | `5000` | how often a run reads its quotes (at least 1000) |
 | `BOT_MAKER_REQUOTE_BPS` | `5` | how far behind the price a quote may fall before it moves, in basis points |
-| `BOT_MAKER_QUOTE_USD` | `25` | each quote's size in USD (raised to the market's minimum) |
+| `BOT_MAKER_QUOTE_USD` | `100` | each quote's size in USD, or what the balance carries when that is less (raised to the market's minimum) |
 | `BOT_MAKER_PAUSE_BPS` | `30` | a price jump between two checks larger than this (basis points) pulls the quotes for 60 s; `0` never |
 | `BOT_MAKER_MAX_HOLD_MIN` | `10` | what a run has held this long is closed at the market; `0` never |
 | `POPDEX_WEIGHT_LIMIT` | `1200` | PopDEX's request weight a minute for this server's IP; background reads give way at 7/12 of it. Set it when PopDEX raises the limit |

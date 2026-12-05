@@ -254,7 +254,7 @@ impl Config {
         let maker = crate::maker::Settings {
             on: switch("BOT_MAKER", false)?,
             market: get("BOT_MAKER_MARKET").unwrap_or_else(|| "BTC".into()).trim().to_uppercase(),
-            quote_usd: parse("BOT_MAKER_QUOTE_USD", get("BOT_MAKER_QUOTE_USD"), 25.0)?,
+            quote_usd: parse("BOT_MAKER_QUOTE_USD", get("BOT_MAKER_QUOTE_USD"), 100.0)?,
             check_ms: parse("BOT_MAKER_CHECK_MS", get("BOT_MAKER_CHECK_MS"), 5_000)?,
             requote_bps: parse("BOT_MAKER_REQUOTE_BPS", get("BOT_MAKER_REQUOTE_BPS"), 5.0)?,
             pause_bps: parse("BOT_MAKER_PAUSE_BPS", get("BOT_MAKER_PAUSE_BPS"), 30.0)?,

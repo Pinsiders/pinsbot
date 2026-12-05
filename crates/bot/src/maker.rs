@@ -9,9 +9,11 @@
 //!   else trades against it. A run never takes while it quotes, so its quotes can never meet
 //!   each other or another PINS user's; PopDEX cancels a post-only order that would trade at
 //!   once.
-//! - **Small quotes, again and again.** Each quote is `quote_usd` ($25 unless set; the owner's
-//!   call on 2026-12-05), whatever the balance: the run goes on for as long as the balance
-//!   carries its quotes. The leverage only lowers the margin they need.
+//! - **Small quotes, again and again.** Each quote is `quote_usd` ($100 unless set; the
+//!   owner's call on 2026-12-05), or what the balance carries when that is less (the balance
+//!   times the leverage over [`MARGIN_ROOM`]: both sides at once). As the balance runs down,
+//!   the quotes shrink to fit, down to the market's minimum; the run goes on for as long as
+//!   the balance carries one.
 //! - **One quote's worth at most.** Flat, it quotes both sides at the touch (a buy at the best
 //!   bid, a sell at the best ask). Holding something, it quotes only the side that brings it
 //!   back to flat.
@@ -90,7 +92,7 @@ impl Default for Settings {
         Self {
             on: false,
             market: "BTC".into(),
-            quote_usd: 25.0,
+            quote_usd: 100.0,
             check_ms: 5_000,
             requote_bps: 5.0,
             pause_bps: 30.0,
@@ -132,6 +134,9 @@ pub struct Run {
     pub balance_usd: f64,
     /// Each quote's size in USD.
     pub quote_usd: f64,
+    /// The market's smallest quote, in USD: the balance must carry at least this.
+    #[serde(default)]
+    pub min_quote: f64,
     /// The position the account held in the market when it started: what the run holds is the
     /// position less this.
     pub base_qty: f64,
@@ -205,6 +210,7 @@ impl Run {
             started_ms: now_ms,
             balance_usd,
             quote_usd,
+            min_quote: 0.0,
             base_qty,
             traded_usd: 0.0,
             fills: 0,
@@ -383,6 +389,7 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings) -
     }
     // quotes of the size set now, for a run kept from before a change
     run.quote_usd = run.quote_usd.min(s.quote_usd.max(spec.min_notional));
+    run.min_quote = spec.min_notional;
     // no sound price (a crossed or empty book): the quotes stay as they are until there is one
     let Some((bid, ask)) = venue.price(&m).filter(|(b, a)| *b > 0.0 && a > b) else { return Step::Continue };
     let mid = (bid + ask) / 2.0;
@@ -477,17 +484,30 @@ async fn close_held(run: &mut Run, venue: &dyn Venue, m: &Market, now_ms: i64, s
     }
 }
 
-/// A refusal: tried again later each time, never given up, unless the balance can no longer
-/// carry one quote (its own quotes' margin counted back in).
+/// The largest quote `balance` carries at `leverage`: both sides at once, with room for fees,
+/// to the cent.
+pub fn quote_fits(balance: f64, leverage: u32) -> f64 {
+    (balance * f64::from(leverage.max(1)) / MARGIN_ROOM * 100.0).floor() / 100.0
+}
+
+/// A refusal: tried again later each time, never given up. When the balance (its own quotes'
+/// margin counted back in) no longer carries the quote, the quote shrinks to what it carries;
+/// the run ends only when that is under the market's smallest quote.
 async fn refused(run: &mut Run, venue: &dyn Venue, e: String, now_ms: i64, s: &Settings) -> Step {
     run.errors += 1;
     tracing::info!("market making of {} on {}: refused ({} in a row): {e}", run.author_id, run.market, run.errors);
     run.last_error = Some(e);
     let leverage = f64::from(run.leverage.max(1));
     if let Ok(available) = venue.available_usd().await {
-        let carried = available + run.quotes.len() as f64 * run.quote_usd / leverage;
-        if carried < run.quote_usd * 1.1 / leverage {
-            return Step::End(End::Spent);
+        let fits = quote_fits(available + run.quotes.len() as f64 * run.quote_usd / leverage, run.leverage);
+        if fits < run.quote_usd {
+            if fits < run.min_quote.max(1.0) {
+                return Step::End(End::Spent);
+            }
+            tracing::info!("market making of {} on {}: the balance now carries ${fits} quotes, not ${}", run.author_id, run.market, run.quote_usd);
+            run.quote_usd = fits;
+            run.next_check_ms = now_ms + s.check_ms;
+            return Step::Continue;
         }
     }
     run.next_check_ms = now_ms + s.check_ms * (1 << run.errors.min(MAX_BACKOFF));
@@ -585,7 +605,7 @@ pub fn ended_reply(run: &Run, why: &End, closed: Option<&Reduced>, left: Option<
     let name = &run.market;
     let mut r = match why {
         End::User => format!("⏹ Market making stopped: {name}"),
-        End::Spent => format!("⚪ Market making ended: {name}\n📝 Your balance can no longer carry a ${} quote", with_commas(run.quote_usd, 2)),
+        End::Spent => format!("⚪ Market making ended: {name}\n📝 Your balance is spent: it can no longer carry the smallest quote"),
     };
     r.push_str(&format!("\n⏱ Ran {}", duration_words(now_ms - run.started_ms)));
     let fills = if run.fills == 1 { "1 fill".to_string() } else { format!("{} fills", run.fills) };
@@ -810,8 +830,12 @@ mod tests {
             ended_reply(&r, &End::User, Some(&closed), None, 2 * 3_600_000 + 14 * 60_000),
             "⏹ Market making stopped: BTC\n⏱ Ran 2 h 14 min\n🔄 412 fills · $10,012.40 traded\n🎯 Sold the 0.0075 BTC it held at 61,240.00\n📉 PnL: -$0.99 after $2.10 in fees\n🏦 PopDEX"
         );
-        let text = ended_reply(&Run { quote_usd: 25.0, ..r.clone() }, &End::Spent, None, Some(0.0002), 90_000);
-        assert!(text.starts_with("⚪ Market making ended: BTC\n📝 Your balance can no longer carry a $25.00 quote\n⏱ Ran 1 min 30 s"), "{text}");
+        let text = ended_reply(&r, &End::Spent, None, Some(0.0002), 90_000);
+        assert!(
+            text.starts_with("⚪ Market making ended: BTC\n📝 Your balance is spent: it can no longer carry the smallest quote\n⏱ Ran 1 min 30 s"),
+            "{text}"
+        );
+        assert_eq!((quote_fits(1_000.0, 1), quote_fits(150.0, 1), quote_fits(150.0, 10), quote_fits(20.0, 1)), (454.54, 68.18, 681.81, 9.09));
         assert!(text.contains("\n⚠️ 0.0002 BTC from it is still open; close btc closes it"), "{text}");
     }
 

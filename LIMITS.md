@@ -111,7 +111,7 @@ before they fail.
 
 | Limit | Value |
 |---|---|
-| Write quota per account (place, amend, cancel) | 10,000 base, plus 1 per USD of lifetime volume, up to 500,000; never expires. Market making spends 2 a move of a quote (a cancel and a place), and each $25 fill adds 25 |
+| Write quota per account (place, amend, cancel) | 10,000 base, plus 1 per USD of lifetime volume, up to 500,000; never expires. Market making spends 2 a move of a quote (a cancel and a place), and each $100 fill adds 100 |
 | Cancel quota per account | 10,000 base, same growth; used after the write quota runs out |
 | Quota exhausted | JSON-RPC error -32001 (writes) or -32002 (cancels), `Retry-After: 10` |
 | Price band | 10% from PopDEX's price on every market (`buyLimitPriceRatio` and `sellLimitPriceRatio` 0.1); PINS sends the full 10% on market orders, and refuses a buy limit more than 10% above the price or a sell limit more than 10% below it |
@@ -139,7 +139,7 @@ before they fail.
 | Limit watcher | looks at the prices every 2 s; checks one account per tick at most (30 a minute: about 150 weight a minute, plus 20 per order that ends); background reads only |
 | Limit watcher's backup timer | 10 min when the price is more than 5% from the limit, 90 s past 1%, 20 s nearer; at once when the price reaches it, then every 10 s while it stays there |
 | A limit order followed | 7 days at most; kept in `limits.json` beside the users store |
-| Market making | off until `BOT_MAKER=on`; one run per user; quotes of $25 (`BOT_MAKER_QUOTE_USD`); checks every 5 s (`BOT_MAKER_CHECK_MS`), 16 runs at once at most; a quote moves when 5 basis points behind (`BOT_MAKER_REQUOTE_BPS`); quotes pulled for 60 s after a jump over 30 basis points (`BOT_MAKER_PAUSE_BPS`); what it held 10 min is closed (`BOT_MAKER_MAX_HOLD_MIN`); never stops on its own: only `make stop` or a balance that cannot carry a quote; refusals retried up to 16 checks apart; kept in `makers.json` |
+| Market making | off until `BOT_MAKER=on`; one run per user; quotes of $100, or what the balance carries if less, shrinking as it runs down (`BOT_MAKER_QUOTE_USD`); checks every 5 s (`BOT_MAKER_CHECK_MS`), 16 runs at once at most; a quote moves when 5 basis points behind (`BOT_MAKER_REQUOTE_BPS`); quotes pulled for 60 s after a jump over 30 basis points (`BOT_MAKER_PAUSE_BPS`); what it held 10 min is closed (`BOT_MAKER_MAX_HOLD_MIN`); never stops on its own: only `make stop` or a balance that cannot carry a quote; refusals retried up to 16 checks apart; kept in `makers.json` |
 
 ## Measured (2026-12-04, testnet)
 

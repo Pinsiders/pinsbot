@@ -809,17 +809,17 @@ async fn market_making_quotes_both_sides_then_stops_and_closes_what_it_holds() {
     assert_eq!(app.poll_once().await, 1);
     assert_eq!(
         replies(&s)[0].1,
-        "🤖 Market making: BTC · 10x\n💵 Quotes: $25.00 a side, from your $1,000.00 balance\n🧾 Maker orders only: buys at the bid, sells at the ask\n🛡 Holds one quote at most, 10 min at most, pauses on jumps\n🛑 make stop ends it\n🏦 PopDEX paper",
+        "🤖 Market making: BTC · 10x\n💵 Quotes: $100.00 a side, from your $1,000.00 balance\n🧾 Maker orders only: buys at the bid, sells at the ask\n🛡 Holds one quote at most, 10 min at most, pauses on jumps\n🛑 make stop ends it\n🏦 PopDEX paper",
         "small quotes of a set size, whatever the balance and the leverage"
     );
     // a buy at the bid and a sell at the ask
     until(&app, "two quotes", |a| a.makers.get(ANA).is_some_and(|r| r.quotes.len() == 2)).await;
     let quotes = app.makers.get(ANA).unwrap().quotes;
     assert_eq!((quotes[0].side, quotes[0].price, quotes[1].side, quotes[1].price), (1, 60_000.0, -1, 60_010.0));
-    assert!((quotes[0].qty - 0.0004).abs() < 1e-12, "$25 at 60,000 is 0.0004 BTC on the lot: {quotes:?}");
-    // someone sells into the bid: it holds 0.0004 BTC and quotes only the sell back
+    assert!((quotes[0].qty - 0.0016).abs() < 1e-12, "$100 at 60,000 is 0.0016 BTC on the lot: {quotes:?}");
+    // someone sells into the bid: it holds 0.0016 BTC and quotes only the sell back
     book.set("BTCUSDT", 59_990.0, 60_000.0, bot_popdex::ws::now_ms());
-    until(&app, "the buy filled", |a| a.makers.get(ANA).is_some_and(|r| (r.inventory - 0.0004).abs() < 1e-12 && r.quotes.iter().all(|q| q.side < 0))).await;
+    until(&app, "the buy filled", |a| a.makers.get(ANA).is_some_and(|r| (r.inventory - 0.0016).abs() < 1e-12 && r.quotes.iter().all(|q| q.side < 0))).await;
     // the price falls away; the user stops it: the quotes go, and what it holds is sold
     book.set("BTCUSDT", 59_900.0, 59_910.0, bot_popdex::ws::now_ms());
     add(&s, 2, ANA, "@pinbot make stop", 0);
@@ -827,7 +827,7 @@ async fn market_making_quotes_both_sides_then_stops_and_closes_what_it_holds() {
     let r = replies(&s);
     assert_eq!(
         steady(&r[1].1),
-        "⏹ Market making stopped: BTC\n🔄 2 fills · $47.96 traded\n🎯 Sold the 0.0004 BTC it held at 59,900.00\n📉 PnL: -$0.04 after $0.00 in fees\n🏦 PopDEX paper"
+        "⏹ Market making stopped: BTC\n🔄 2 fills · $191.84 traded\n🎯 Sold the 0.0016 BTC it held at 59,900.00\n📉 PnL: -$0.16 after $0.00 in fees\n🏦 PopDEX paper"
     );
     assert!(r[1].1.contains("\n⏱ Ran "), "{}", r[1].1);
     assert!(app.makers.is_empty());
@@ -845,7 +845,7 @@ async fn a_trade_in_its_market_pulls_the_quotes_and_market_making_goes_on() {
     let (app, s) = rig_with(Some(paper_on(&book)), 1_000.0, &[ANA], &claims).await;
     add(&s, 1, ANA, "@pinbot make start eth", 1);
     assert_eq!(app.poll_once().await, 1);
-    assert!(replies(&s)[0].1.starts_with("🤖 Market making: ETH · 1x\n💵 Quotes: $25.00 a side"), "{}", replies(&s)[0].1);
+    assert!(replies(&s)[0].1.starts_with("🤖 Market making: ETH · 1x\n💵 Quotes: $100.00 a side"), "{}", replies(&s)[0].1);
     until(&app, "two quotes", |a| a.makers.get(ANA).is_some_and(|r| r.quotes.len() == 2)).await;
     add(&s, 2, ANA, "@pinbot long eth 100$", 0);
     assert_eq!(app.poll_once().await, 1);
@@ -862,10 +862,10 @@ async fn a_trade_in_its_market_pulls_the_quotes_and_market_making_goes_on() {
     let _ = std::fs::remove_file(&claims);
 }
 
-/// A venue that refuses every quote, and whose balance is gone once `spent` is set.
+/// A venue that refuses every quote, with the balance the test sets (None: the paper one).
 struct Refuses {
     inner: Paper,
-    spent: std::sync::atomic::AtomicBool,
+    balance: Mutex<Option<f64>>,
 }
 
 #[async_trait::async_trait]
@@ -880,7 +880,11 @@ impl Venue for Refuses {
         self.inner.spec(m)
     }
     async fn available_usd(&self) -> Result<f64, String> {
-        if self.spent.load(std::sync::atomic::Ordering::Relaxed) { Ok(1.0) } else { self.inner.available_usd().await }
+        let set = *self.balance.lock().unwrap();
+        match set {
+            Some(b) => Ok(b),
+            None => self.inner.available_usd().await,
+        }
     }
     async fn open(&self, m: &Market, side: i8, usd: f64, leverage: u32) -> Result<bot::venues::Fill, String> {
         self.inner.open(m, side, usd, leverage).await
@@ -912,25 +916,27 @@ impl Venue for Refuses {
 }
 
 #[tokio::test]
-async fn market_making_tries_again_and_ends_only_when_the_balance_is_spent() {
+async fn market_making_tries_again_shrinks_its_quotes_and_ends_only_when_the_balance_is_spent() {
     let claims = temp("makespent");
     let book = prices();
-    let v = Arc::new(Refuses {
-        inner: Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(popdex_markets()), book.clone(), 1_000.0),
-        spent: std::sync::atomic::AtomicBool::new(false),
-    });
+    let v =
+        Arc::new(Refuses { inner: Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(popdex_markets()), book.clone(), 1_000.0), balance: Mutex::new(None) });
     let (app, s) = rig_with(Some(v.clone()), 1_000.0, &[ANA], &claims).await;
     let started = add(&s, 1, ANA, "@pinbot make start btc", 1);
     assert_eq!(app.poll_once().await, 1);
     // refused again and again, with money left: it never stops and says nothing
     until(&app, "five refusals and still going", |a| a.makers.get(ANA).is_some_and(|r| r.errors >= 5)).await;
     assert_eq!(replies(&s).len(), 1);
-    // the balance is spent: now it ends, under the post that started it
-    v.spent.store(true, std::sync::atomic::Ordering::Relaxed);
+    // the balance runs down to $50: the quotes shrink to what it carries, and it goes on
+    *v.balance.lock().unwrap() = Some(50.0);
+    until(&app, "smaller quotes", |a| a.makers.get(ANA).is_some_and(|r| (r.quote_usd - 22.72).abs() < 1e-9)).await;
+    assert_eq!(replies(&s).len(), 1);
+    // spent: under the smallest quote, now it ends, under the post that started it
+    *v.balance.lock().unwrap() = Some(1.0);
     let r = replies_reach(&s, 2).await;
     assert!(app.makers.is_empty());
     assert_eq!(r[1].0, started);
-    assert!(r[1].1.starts_with("⚪ Market making ended: BTC\n📝 Your balance can no longer carry a $25.00 quote\n⏱ Ran "), "{}", r[1].1);
+    assert!(r[1].1.starts_with("⚪ Market making ended: BTC\n📝 Your balance is spent: it can no longer carry the smallest quote\n⏱ Ran "), "{}", r[1].1);
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -946,7 +952,7 @@ async fn market_making_refusals_say_why() {
     assert_eq!(app.poll_once().await, 4);
     let r: Vec<String> = replies(&s).into_iter().map(|(_, t)| t).collect();
     assert_eq!(r[0], "⛔ Not executed\n📝 Market making is not running\n💡 Try: make start btc 10x");
-    assert_eq!(r[1], "⛔ Not executed\n📝 Market making on BTC at 1x needs $55.00 available for $25.00 quotes");
+    assert_eq!(r[1], "⛔ Not executed\n📝 Market making on BTC at 1x needs $33.00 available for $15.00 quotes");
     assert!(r[2].starts_with("⛔ Not executed\n📝 I found market making quotes with your balance, so it takes no amount"), "{}", r[2]);
     assert_eq!(r[3], "⛔ Not executed\n📝 BTC takes at most 100x");
     assert!(app.makers.is_empty());

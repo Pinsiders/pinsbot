@@ -37,8 +37,9 @@ every market and code.
   background reads only; a second reply when it fills or ends; followed for 7 days.
 - **Market making, never "volume".** `make start [market] [leverage]` and `make stop` (the
   owner's call on 2026-12-05): no turbo form, no target amount, no "volume" wording anywhere
-  (it reads like wash trading). The least risk: small post-only quotes, $25 each
-  (`BOT_MAKER_QUOTE_USD`), again and again on the user's own account; the whole balance may be
+  (it reads like wash trading). The least risk: small post-only quotes, $100 each or what the
+  balance carries if less (`BOT_MAKER_QUOTE_USD`), again and again on the user's own account,
+  shrinking as the balance runs down; the whole balance may be
   spent over time on fees, never used at once. BTC and 1x by default, one run per user.
   **It never stops on its own:** only `make stop`, or a balance that can no longer carry one
   quote; no loss stop, refusals are retried, a trade of the user's own in that market only

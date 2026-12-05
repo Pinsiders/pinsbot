@@ -26,7 +26,7 @@ use tracing::Instrument;
 use crate::accounts::Accounts;
 use crate::command::{Action, Parsed, parse};
 use crate::lanes::{Lanes, Queues};
-use crate::maker::{self, End, MARGIN_ROOM, MAX_PARALLEL, Makers, Run, Step};
+use crate::maker::{self, End, MARGIN_ROOM, MAX_PARALLEL, Makers, Run, Step, quote_fits};
 use crate::markets::Market;
 use crate::mentions::{MentionRef, snowflake_ms};
 use crate::onboarding::Onboarding;
@@ -540,12 +540,12 @@ impl App {
             Err(e) => return refused(author_id, &e).into(),
         };
         t.mark("leverage set");
-        // small quotes of a set size, whatever the balance; the leverage lowers their margin
-        let quote_usd = s.quote_usd.max(spec.min_notional);
-        let need = quote_usd * MARGIN_ROOM / f64::from(leverage);
-        if balance < need {
+        // quotes of the set size, or what the balance carries when that is less
+        let quote_usd = s.quote_usd.max(spec.min_notional).min(quote_fits(balance, leverage));
+        if quote_usd < spec.min_notional {
+            let need = spec.min_notional * MARGIN_ROOM / f64::from(leverage);
             return not_executed(
-                &format!("market making on {name} at {leverage}x needs ${} available for ${} quotes", with_commas(need, 2), with_commas(quote_usd, 2)),
+                &format!("market making on {name} at {leverage}x needs ${} available for ${} quotes", with_commas(need, 2), with_commas(spec.min_notional, 2)),
                 None,
             )
             .into();
@@ -554,7 +554,8 @@ impl App {
         if leverage != asked {
             notes.push(format!("Kept {leverage}x: you hold an open {name} position"));
         }
-        let run = Run::new(author_id, name, venue.label(), leverage, now, balance, quote_usd, held);
+        let mut run = Run::new(author_id, name, venue.label(), leverage, now, balance, quote_usd, held);
+        run.min_quote = spec.min_notional;
         Executed { text: maker::started_reply(&run, &notes, s), resting: None, maker: Some(Box::new(run)) }
     }
 
