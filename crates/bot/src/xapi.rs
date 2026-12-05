@@ -436,8 +436,12 @@ fn looks_like_link(word: &str) -> bool {
 /// reply with a link is billed as a post with a URL ($0.20 instead of $0.01).
 pub fn reply_text(text: &str) -> String {
     let no_at: String = text.chars().filter(|c| !matches!(c, '@' | '\u{FF20}')).collect();
-    let words = no_at.split(' ').map(|w| if looks_like_link(w) { "(link removed)".to_string() } else { no_long_hex(w) });
-    words.collect::<Vec<_>>().join(" ")
+    // line by line, so a reply keeps its lines and a word never runs into the next line
+    no_at
+        .split('\n')
+        .map(|line| line.split(' ').map(|w| if looks_like_link(w) { "(link removed)".to_string() } else { no_long_hex(w) }).collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A reply is public: an address, order id or hash (`0x` and 16 or more hex digits) never
@@ -445,19 +449,23 @@ pub fn reply_text(text: &str) -> String {
 fn no_long_hex(word: &str) -> String {
     let b = word.as_bytes();
     let mut out = String::with_capacity(word.len());
-    let mut i = 0;
+    // copied in slices between the ids, so multi-byte characters (an emoji) stay whole: every
+    // cut falls on an ASCII byte
+    let (mut i, mut copied) = (0, 0);
     while i < b.len() {
         if b[i] == b'0' && b.get(i + 1).is_some_and(|c| *c == b'x' || *c == b'X') {
             let digits = b[i + 2..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
             if digits >= 16 {
+                out.push_str(&word[copied..i]);
                 out.push_str("(id removed)");
                 i += 2 + digits;
+                copied = i;
                 continue;
             }
         }
-        out.push(b[i] as char);
         i += 1;
     }
+    out.push_str(&word[copied..]);
     out
 }
 
@@ -488,6 +496,10 @@ mod tests {
         );
         assert!(!leak.contains("d20296") && !leak.contains("517d546"), "no address or hash in a public reply: {leak}");
         assert!(leak.contains("account=(id removed)") && leak.ends_with("fee 0x10."), "short hex stays: {leak}");
+        // a multi-line reply with emojis goes out exactly as written (an id still goes)
+        let card = "🟢 Long ETH · 20x\n💵 Size: $1,000.00\n🎯 Bought 0.644 ETH at 1,552.10\n⚡ Post to fill: 5.83 s\n🏦 PopDEX";
+        assert_eq!(reply_text(card), card);
+        assert_eq!(reply_text("⛔ Not executed\n📝 tx 0x517d546bc06ec0ef4435f81d714e11e4 ✅"), "⛔ Not executed\n📝 tx (id removed) ✅");
         let b = reply_body("190", "@ana long btc", &["7".into(), "8".into()]);
         assert_eq!(b, json!({"text": "ana long btc", "reply": {"in_reply_to_tweet_id": "190", "exclude_reply_user_ids": ["7", "8"]}}));
         assert_eq!(reply_body("190", "ok", &[]), json!({"text": "ok", "reply": {"in_reply_to_tweet_id": "190"}}), "no empty exclude list");

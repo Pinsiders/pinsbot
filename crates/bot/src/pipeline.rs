@@ -150,27 +150,109 @@ fn qty_words(q: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-fn price_words(px: f64) -> String {
-    if px >= 1_000.0 {
-        let whole = px.round() as u64;
-        let s = whole.to_string();
-        let mut out = String::new();
-        for (i, c) in s.chars().enumerate() {
-            if i > 0 && (s.len() - i).is_multiple_of(3) {
-                out.push(',');
-            }
-            out.push(c);
+/// `v` with `decimals` places and thousands separators: 1,552.10
+fn with_commas(v: f64, decimals: usize) -> String {
+    let fixed = format!("{:.*}", decimals, v.abs());
+    let (whole, frac) = fixed.split_once('.').map_or((fixed.as_str(), None), |(w, f)| (w, Some(f)));
+    let mut out = String::new();
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i).is_multiple_of(3) {
+            out.push(',');
         }
-        out
+        out.push(c);
+    }
+    if let Some(f) = frac {
+        out.push('.');
+        out.push_str(f);
+    }
+    if v < 0.0 { format!("-{out}") } else { out }
+}
+
+/// A price as traders read it: 50,583.00, 61.84, 0.01235 (four significant digits under 1).
+fn price_words(px: f64) -> String {
+    if px >= 1.0 || px <= 0.0 {
+        with_commas(px, 2)
     } else {
-        format!("{px:.2}")
+        let places = (3 - px.log10().floor() as i32).max(2) as usize;
+        let s = format!("{px:.places$}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }
 
-fn filled(f: &Fill, venue: &str, what: &str) -> String {
-    let verb = if f.qty > 0.0 { "bought" } else { "sold" };
-    let note = if f.confirmed { String::new() } else { format!(" Sent; {} has not confirmed it yet.", venue.trim_end_matches(" paper")) };
-    format!("{what} on {venue}: {verb} {} at ~{}.{note}", qty_words(f.qty), price_words(f.px))
+/// +$3.64, -$1.20, and under a cent up to four places (-$0.003), so a small loss never reads
+/// as nothing
+fn signed_usd(v: f64) -> String {
+    let sign = if v < 0.0 { "-" } else { "+" };
+    if v == 0.0 {
+        "$0.00".into()
+    } else if v.abs() >= 0.01 {
+        format!("{sign}${}", with_commas(v.abs(), 2))
+    } else {
+        format!("{sign}${}", format!("{:.4}", v.abs()).trim_end_matches('0'))
+    }
+}
+
+/// 5.83 s, or 1 min 05 s
+fn duration_words(ms: i64) -> String {
+    let ms = ms.max(0);
+    if ms < 60_000 { format!("{:.2} s", ms as f64 / 1000.0) } else { format!("{} min {:02} s", ms / 60_000, ms % 60_000 / 1000) }
+}
+
+/// The first letter in capitals, for a line of its own.
+fn sentence(s: &str) -> String {
+    let mut c = s.trim().trim_end_matches('.').chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// The timing line: from the post to the fill (the venue's time), never to the reply.
+fn timing_line(f: &Fill, posted_ms: Option<i64>, venue: &str) -> String {
+    match (f.confirmed, f.filled_at_ms.zip(posted_ms)) {
+        (true, Some((filled, posted))) => format!("\n⚡ Post to fill: {}", duration_words(filled - posted)),
+        (true, None) => String::new(),
+        (false, _) => format!("\n⏳ Sent; {} has not confirmed it yet", venue.trim_end_matches(" paper")),
+    }
+}
+
+/// The reply to an opened position, one line for each thing.
+fn opened_reply(f: &Fill, venue: &str, name: &str, usd: f64, leverage: u32, notes: &[String], posted_ms: Option<i64>) -> String {
+    let (dot, side, verb) = if f.qty > 0.0 { ("🟢", "Long", "Bought") } else { ("🔴", "Short", "Sold") };
+    let approx = if f.confirmed { "" } else { "~" };
+    let mut r =
+        format!("{dot} {side} {name} · {leverage}x\n💵 Size: ${}\n🎯 {verb} {} {name} at {approx}{}", with_commas(usd, 2), qty_words(f.qty), price_words(f.px));
+    for n in notes {
+        r.push_str(&format!("\n📝 {n}"));
+    }
+    r.push_str(&timing_line(f, posted_ms, venue));
+    r.push_str(&format!("\n🏦 {venue}"));
+    r
+}
+
+/// The reply to a closed position, with its PnL.
+fn closed_reply(f: &Fill, venue: &str, name: &str, posted_ms: Option<i64>) -> String {
+    let (was, verb) = if f.qty < 0.0 { ("long", "Sold") } else { ("short", "Bought") };
+    let approx = if f.confirmed { "" } else { "~" };
+    let mut r = format!("✅ Closed {name} {was}\n🎯 {verb} {} {name} at {approx}{}", qty_words(f.qty), price_words(f.px));
+    if let Some(p) = f.pnl {
+        let trend = if p.usd < 0.0 { "📉" } else { "📈" };
+        r.push_str(&format!("\n{trend} PnL: {}", signed_usd(p.usd)));
+        if let Some(roe) = p.roe_pct {
+            // two places under 10%, so a small move never reads as 0.0%
+            let places = if roe.abs() < 10.0 { 2 } else { 1 };
+            r.push_str(&format!(" · ROE {}{roe:.places$}%", if roe < 0.0 { "" } else { "+" }));
+        }
+    }
+    r.push_str(&timing_line(f, posted_ms, venue));
+    r.push_str(&format!("\n🏦 {venue}"));
+    r
+}
+
+/// The reply when nothing was executed: the reason, and how to write it when that helps.
+fn not_executed(why: &str, example: Option<&str>) -> String {
+    let mut r = format!("⛔ Not executed\n📝 {}", sentence(why));
+    if let Some(e) = example {
+        r.push_str(&format!("\n💡 Try: {e}"));
+    }
+    r
 }
 
 impl App {
@@ -501,7 +583,7 @@ impl App {
         // a linked account that cannot trade on the venue it asked for gets the reason
         let checks = started.elapsed();
         // the venue's own timing lines carry the post's id through this span
-        let text = self.execute(&m.author_id, &text).instrument(tracing::info_span!("mention", id = %m.id)).await;
+        let text = self.execute(&m.author_id, &text, snowflake_ms(&m.id)).instrument(tracing::info_span!("mention", id = %m.id)).await;
         let execute = started.elapsed() - checks;
         let exclude: Vec<String> = m.others.iter().filter(|id| **id != self.bot_user_id).cloned().collect();
         Traded::Done { text, exclude, checks, execute, fast }
@@ -533,31 +615,31 @@ impl App {
 
     /// Parse, resolve and execute on the author's venue for it; always returns the reply text.
     /// Logs how long each stage took.
-    pub async fn execute(&self, author_id: &str, text: &str) -> String {
+    pub async fn execute(&self, author_id: &str, text: &str, posted_ms: Option<i64>) -> String {
         let mut t = Stages::start();
-        let reply = self.execute_timed(author_id, text, &mut t).await;
+        let reply = self.execute_timed(author_id, text, posted_ms, &mut t).await;
         tracing::info!("trade: {}", t.line());
         reply
     }
 
-    async fn execute_timed(&self, author_id: &str, text: &str, t: &mut Stages) -> String {
+    async fn execute_timed(&self, author_id: &str, text: &str, posted_ms: Option<i64>, t: &mut Stages) -> String {
         let parsed = parse(text, self.accounts.catalog());
         let intent = self.resolver.intent(parsed, text).await;
         t.mark("command read");
         let intent = match intent {
             Ok(i) => i,
-            Err(why) => return format!("Not executed: {why}. Try: long btc 10$ 2x"),
+            Err(why) => return not_executed(&why, Some("long btc 10$ 2x")),
         };
         if !intent.from_model.is_empty() {
             tracing::info!("model supplied {:?} for {text:?}", intent.from_model);
         }
         let venue = match self.accounts.pick(author_id, intent.exchange, bot_popdex::ws::now_ms()) {
             Ok(v) => v,
-            Err(why) => return format!("Not executed: {why}."),
+            Err(why) => return not_executed(&why, None),
         };
         let spec = match venue.spec(&intent.market) {
             Ok(s) => s,
-            Err(why) => return format!("Not executed: {why}."),
+            Err(why) => return not_executed(&why, None),
         };
         let label = venue.label();
         let name = intent.market.name();
@@ -566,7 +648,7 @@ impl App {
                 let closed = venue.close(&intent.market).await;
                 t.mark(format!("{label} close"));
                 match closed {
-                    Ok(f) => filled(&f, label, &format!("Closed {name}")),
+                    Ok(f) => closed_reply(&f, label, name, posted_ms),
                     Err(e) => refused(author_id, &e),
                 }
             }
@@ -580,35 +662,40 @@ impl App {
                     t.mark("balance and leverage read");
                     match balance {
                         Ok(a) => a,
-                        Err(e) => return format!("Not executed: could not read the balance ({e})."),
+                        Err(e) => return not_executed(&format!("could not read the balance ({e})"), None),
                     }
                 };
                 let s = match sizing(size, intent.leverage, available, spec.max_leverage, self.fee_room) {
                     Ok(s) => s,
-                    Err(why) => return format!("Not executed: {why}."),
+                    Err(why) => return not_executed(&why, None),
                 };
                 let side: i8 = if side_action == Action::Long { 1 } else { -1 };
-                let note = if let Some(pct) = s.share {
-                    let share = if pct >= 100.0 { "all".to_string() } else { format!("{pct}%") };
-                    format!(" ({share} of your ${available:.2} balance)")
+                let mut notes = Vec::new();
+                if let Some(pct) = s.share {
+                    let share = if pct >= 100.0 { "All".to_string() } else { format!("{pct}%") };
+                    notes.push(format!("{share} of your ${} balance", with_commas(available, 2)));
                 } else if s.shrunk {
-                    format!(" (cut from ${:.2} to fit your ${available:.2} balance)", intent.usd.unwrap_or_default())
+                    notes.push(format!("Cut from ${} to fit your ${} balance", with_commas(intent.usd.unwrap_or_default(), 2), with_commas(available, 2)));
                 } else if s.implied {
-                    " (size over balance)".to_string()
-                } else {
-                    String::new()
-                };
+                    notes.push(format!("Larger than your balance, so {}x", s.leverage));
+                }
                 let opened = venue.open(&intent.market, side, s.usd, s.leverage).await;
                 t.mark(format!("{label} open"));
                 match opened {
                     Ok(f) => {
-                        let lev = match f.leverage {
-                            Some(kept) if kept > s.leverage => format!("{kept}x (kept: an open position)"),
+                        let leverage = match f.leverage {
+                            Some(kept) if kept > s.leverage => {
+                                notes.push(format!("Kept {kept}x: you hold an open {name} position"));
+                                kept
+                            }
                             // the change was refused after the order had gone: it went at this
-                            Some(kept) if kept != s.leverage => format!("{kept}x (PopDEX did not raise it)"),
-                            _ => format!("{}x", s.leverage),
+                            Some(kept) if kept != s.leverage => {
+                                notes.push(format!("{label} kept {kept}x instead of {}x", s.leverage));
+                                kept
+                            }
+                            _ => s.leverage,
                         };
-                        filled(&f, label, &format!("{} {name} ${:.2} at {lev}{note}", if side > 0 { "Long" } else { "Short" }, s.usd))
+                        opened_reply(&f, label, name, s.usd, leverage, &notes, posted_ms)
                     }
                     Err(e) => refused(author_id, &e),
                 }
@@ -622,25 +709,73 @@ impl App {
 fn refused(author_id: &str, e: &str) -> String {
     tracing::warn!("trade for {author_id} not executed: {e}");
     let public = e.split(" | ").next().unwrap_or(e).trim();
-    format!("Not executed: {public}.")
+    not_executed(public, None)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::venues::Pnl;
 
     #[test]
     fn a_refusal_shows_the_code_and_never_the_account() {
         let raw = "PopDEX rejected the transaction: [10402] Operation not supported | OrderCreate account=0xd20296aE61E638Fb352f67144690313cB28c7E6b symbol=20000 order=1242040915061637127 client_oid=bot-1796401198338 qty=0 price=0";
-        assert_eq!(refused("1795229570859229185", raw), "Not executed: PopDEX rejected the transaction: [10402] Operation not supported.");
+        assert_eq!(refused("1795229570859229185", raw), "⛔ Not executed\n📝 PopDEX rejected the transaction: [10402] Operation not supported");
     }
-    use super::*;
 
     #[test]
-    fn reply_words() {
-        assert_eq!(price_words(61_240.4), "61,240");
+    fn numbers_read_as_traders_read_them() {
+        assert_eq!(price_words(61_240.4), "61,240.40");
         assert_eq!(price_words(123.456), "123.46");
+        assert_eq!(price_words(0.0123456), "0.01235");
+        assert_eq!(price_words(0.00001234), "0.00001234");
         assert_eq!(qty_words(-0.0049), "0.0049");
-        let f = Fill { qty: 0.0049, px: 60_010.0, tx: None, confirmed: true, leverage: None };
-        assert_eq!(filled(&f, "PopDEX paper", "Long BTC $300.00 at 5x"), "Long BTC $300.00 at 5x on PopDEX paper: bought 0.0049 at ~60,010.");
+        assert_eq!(with_commas(1_000_000.0, 2), "1,000,000.00");
+        assert_eq!(
+            (signed_usd(3.64), signed_usd(-1.2), signed_usd(-0.003), signed_usd(0.0)),
+            ("+$3.64".into(), "-$1.20".into(), "-$0.003".into(), "$0.00".into())
+        );
+        assert_eq!((duration_words(5_830), duration_words(65_400), duration_words(-20)), ("5.83 s".into(), "1 min 05 s".into(), "0.00 s".into()));
+        assert_eq!(sentence("the smallest BTC trade is $15."), "The smallest BTC trade is $15");
+    }
+
+    #[test]
+    fn an_open_reply_has_a_line_for_each_thing_and_the_post_to_fill_time() {
+        let f = Fill { qty: 0.644, px: 1552.1, confirmed: true, filled_at_ms: Some(10_000 + 5_830), ..Fill::default() };
+        assert_eq!(
+            opened_reply(&f, "PopDEX", "ETH", 1000.0, 20, &[], Some(10_000)),
+            "🟢 Long ETH · 20x\n💵 Size: $1,000.00\n🎯 Bought 0.644 ETH at 1,552.10\n⚡ Post to fill: 5.83 s\n🏦 PopDEX"
+        );
+        let short = Fill { qty: -0.016, px: 3000.0, confirmed: false, ..Fill::default() };
+        assert_eq!(
+            opened_reply(&short, "PopDEX", "ETH", 50.0, 1, &["All of your $50.00 balance".into()], Some(10_000)),
+            "🔴 Short ETH · 1x\n💵 Size: $50.00\n🎯 Sold 0.016 ETH at ~3,000.00\n📝 All of your $50.00 balance\n⏳ Sent; PopDEX has not confirmed it yet\n🏦 PopDEX"
+        );
+    }
+
+    #[test]
+    fn a_close_reply_gives_the_pnl_and_the_post_to_fill_time() {
+        let win =
+            Fill { qty: -0.644, px: 1562.1, confirmed: true, filled_at_ms: Some(15_300), pnl: Some(Pnl { usd: 3.64, roe_pct: Some(7.28) }), ..Fill::default() };
+        assert_eq!(
+            closed_reply(&win, "PopDEX", "ETH", Some(10_000)),
+            "✅ Closed ETH long\n🎯 Sold 0.644 ETH at 1,562.10\n📈 PnL: +$3.64 · ROE +7.28%\n⚡ Post to fill: 5.30 s\n🏦 PopDEX"
+        );
+        let loss =
+            Fill { qty: 0.01, px: 50_500.0, confirmed: true, filled_at_ms: Some(16_000), pnl: Some(Pnl { usd: -6.0, roe_pct: Some(-1.2) }), ..Fill::default() };
+        assert!(
+            closed_reply(&loss, "PopDEX", "BTC", Some(10_000))
+                .contains("✅ Closed BTC short\n🎯 Bought 0.01 BTC at 50,500.00\n📉 PnL: -$6.00 · ROE -1.20%\n⚡ Post to fill: 6.00 s")
+        );
+    }
+
+    #[test]
+    fn a_reply_fits_in_a_post() {
+        let f = Fill { qty: 19.99, px: 50_583.0, confirmed: true, filled_at_ms: Some(70_000), ..Fill::default() };
+        let notes = ["Cut from $1,000,000.00 to fit your $999,999.99 balance".to_string(), "Kept 100x: you hold an open BTC position".to_string()];
+        let r = opened_reply(&f, "PopDEX paper", "kPEPE", 1_000_000.0, 100, &notes, Some(1_000));
+        // X counts an emoji as two characters
+        let weighted: usize = r.chars().map(|c| if (c as u32) > 0x2000 { 2 } else { 1 }).sum();
+        assert!(weighted <= 280, "{weighted}: {r}");
     }
 }

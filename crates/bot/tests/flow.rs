@@ -682,6 +682,11 @@ fn replies(s: &S) -> Vec<(String, String)> {
     s.lock().unwrap().replies.clone()
 }
 
+/// A reply without its timing line, which differs on every run (the post-to-fill time).
+fn card(t: &str) -> String {
+    t.lines().filter(|l| !l.starts_with("⚡ Post to fill: ")).collect::<Vec<_>>().join("\n")
+}
+
 fn temp(name: &str) -> std::path::PathBuf {
     let p = std::env::temp_dir().join(format!("bot-flow-{name}-{}", std::process::id()));
     let _ = std::fs::remove_file(&p);
@@ -701,9 +706,11 @@ async fn mention_to_reply_for_the_spec_examples() {
 
     let r = replies(&s);
     assert_eq!(r.len(), 5);
-    assert_eq!(r[0], (first.clone(), "Long BTC $20.00 at 10x on PopDEX paper: bought 0.0003 at ~60,010.".into()), "PopDEX, the only venue");
-    assert_eq!(r[1].1, "Short ETH $50.00 at 1x on PopDEX paper: sold 0.016 at ~3,000.");
-    assert_eq!(r[4].1, "Closed ETH on PopDEX paper: bought 0.016 at ~3,001.", "* is PopDEX");
+    assert_eq!(r[0].0, first);
+    assert_eq!(card(&r[0].1), "🟢 Long BTC · 10x\n💵 Size: $20.00\n🎯 Bought 0.0003 BTC at 60,010.00\n🏦 PopDEX paper", "PopDEX, the only venue");
+    assert!(r[0].1.contains("\n⚡ Post to fill: "), "every trade reply says how long after the post it filled: {}", r[0].1);
+    assert_eq!(card(&r[1].1), "🔴 Short ETH · 1x\n💵 Size: $50.00\n🎯 Sold 0.016 ETH at 3,000.00\n🏦 PopDEX paper");
+    assert_eq!(card(&r[4].1), "✅ Closed ETH short\n🎯 Bought 0.016 ETH at 3,001.00\n📉 PnL: -$0.02 · ROE -0.03%\n🏦 PopDEX paper", "* is PopDEX");
 
     // the first read starts at a time, the next from the newest id seen
     assert_eq!(app.poll_once().await, 0);
@@ -730,12 +737,17 @@ async fn implied_leverage_and_refusals() {
     app.poll_once().await;
     let r = replies(&s);
     assert_eq!(
-        r[0].1, "Long BTC $49.50 at 5x (cut from $50.00 to fit your $10.00 balance) on PopDEX paper: bought 0.0008 at ~60,010.",
+        card(&r[0].1),
+        "🟢 Long BTC · 5x\n💵 Size: $49.50\n🎯 Bought 0.0008 BTC at 60,010.00\n📝 Cut from $50.00 to fit your $10.00 balance\n🏦 PopDEX paper",
         "5 times the balance: 5x, room left for fees"
     );
-    assert_eq!(r[1].1, "Long BTC $20.00 at 50x on PopDEX paper: bought 0.0003 at ~60,010.", "written leverage is taken as written: no cap of PINS's own");
-    assert_eq!(r[2].1, "Not executed: 500x is above this market's 100x maximum.");
-    assert!(r[3].1.starts_with("Not executed: the smallest BTC trade is $15"), "cut to what is left, under the minimum: {}", r[3].1);
+    assert_eq!(
+        card(&r[1].1),
+        "🟢 Long BTC · 50x\n💵 Size: $20.00\n🎯 Bought 0.0003 BTC at 60,010.00\n🏦 PopDEX paper",
+        "written leverage is taken as written: no cap of PINS's own"
+    );
+    assert_eq!(r[2].1, "⛔ Not executed\n📝 500x is above this market's 100x maximum");
+    assert!(r[3].1.starts_with("⛔ Not executed\n📝 The smallest BTC trade is $15"), "cut to what is left, under the minimum: {}", r[3].1);
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -753,8 +765,8 @@ async fn the_model_only_fills_a_missing_action_or_market_when_sure() {
     add(&s, 3, ANA, "long btc eth 20$", 1);
     app.poll_once().await;
     let r = replies(&s);
-    assert!(r[0].1.starts_with("Long BTC $20.00 at 1x on PopDEX paper"), "{}", r[0].1);
-    assert!(r[1].1.starts_with("Not executed: I could not tell"), "low confidence is not used: {}", r[1].1);
+    assert!(r[0].1.starts_with("🟢 Long BTC · 1x\n💵 Size: $20.00"), "{}", r[0].1);
+    assert!(r[1].1.starts_with("⛔ Not executed\n📝 I could not tell"), "low confidence is not used: {}", r[1].1);
     assert!(r[2].1.contains("two markets"), "a conflict never goes to the model: {}", r[2].1);
     let _ = std::fs::remove_file(&claims);
 }
@@ -767,13 +779,16 @@ async fn a_post_is_read_by_id_only_when_it_may_have_been_cut_short() {
 
     // a pushed mention whose text is already a complete command runs at once
     let id = add(&s, 1, ANA, "@pinbot long btc 20$", 1);
-    assert!(app.dispatch(pushed(&id, ANA, "@pinbot long btc 20$")).await.unwrap().unwrap().starts_with("Long BTC $20.00"));
+    assert!(app.dispatch(pushed(&id, ANA, "@pinbot long btc 20$")).await.unwrap().unwrap().contains("🟢 Long BTC · 1x\n💵 Size: $20.00"));
     assert_eq!(reads(&s), 0);
 
     // a pushed mention that is not a complete command is read in full once
     let id = add(&s, 2, ANA, "@pinbot short eth", 1);
     s.lock().unwrap().post_override = Some((id.clone(), "@pinbot short eth 50 PD".into()));
-    assert_eq!(app.dispatch(pushed(&id, ANA, "@pinbot short eth")).await.unwrap().unwrap(), "Short ETH $50.00 at 1x on PopDEX paper: sold 0.016 at ~3,000.");
+    assert_eq!(
+        card(&app.dispatch(pushed(&id, ANA, "@pinbot short eth")).await.unwrap().unwrap()),
+        "🔴 Short ETH · 1x\n💵 Size: $50.00\n🎯 Sold 0.016 ETH at 3,000.00\n🏦 PopDEX paper"
+    );
     assert_eq!(reads(&s), 1);
 
     // the full text names two exchanges: claimed, never executed, never answered
@@ -800,7 +815,7 @@ async fn a_post_is_read_by_id_only_when_it_may_have_been_cut_short() {
     assert_eq!(reads(&s), 3);
     let r = replies(&s);
     assert_eq!(r.len(), before + 2);
-    assert!(r[before + 1].1.starts_with("Short ETH $") && r[before + 1].1.contains("at 1x (all of your $"), "{}", r[before + 1].1);
+    assert!(r[before + 1].1.starts_with("🔴 Short ETH · 1x\n💵 Size: $") && r[before + 1].1.contains("\n📝 All of your $"), "{}", r[before + 1].1);
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -917,7 +932,7 @@ async fn the_balance_and_the_venues_read_ahead_cost_one_wait() {
     assert_eq!(app.poll_once().await, 1);
     assert_eq!(*venue.log.lock().unwrap(), ["open ETH (read ahead: ETH)", "open BTC (read ahead: nothing)"]);
     let r = replies(&s);
-    assert!(r.iter().any(|(_, t)| t.starts_with("Long ETH")) && r.iter().any(|(_, t)| t.starts_with("Long BTC")), "{r:?}");
+    assert!(r.iter().any(|(_, t)| t.contains("Long ETH")) && r.iter().any(|(_, t)| t.contains("Long BTC")), "{r:?}");
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -962,7 +977,7 @@ async fn a_trade_never_waits_for_a_reply() {
     let first_reply = s.lock().unwrap().reply_times[0];
     assert!(orders[1].1 < first_reply, "the close ran before the long's reply reached X");
     let r = replies(&s);
-    assert!(r[0].1.starts_with("Long ETH") && r[1].1.starts_with("Closed ETH"), "one person's replies stay in order: {r:?}");
+    assert!(r[0].1.contains("Long ETH") && r[1].1.contains("Closed ETH"), "one person's replies stay in order: {r:?}");
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -1002,11 +1017,11 @@ async fn a_panic_in_one_trade_never_blocks_the_person_or_the_workers() {
     assert_eq!(app.poll_once().await, 1, "the BTC trade died, the ETH one ran");
     let r = replies(&s);
     assert_eq!(r.len(), 1);
-    assert!(r[0].1.starts_with("Long ETH"), "{r:?}");
+    assert!(r[0].1.contains("Long ETH"), "{r:?}");
     // and the same person trades again afterwards
     add(&s, 3, ANA, "close eth", 0);
     assert_eq!(app.poll_once().await, 1);
-    assert!(replies(&s)[1].1.starts_with("Closed ETH"));
+    assert!(replies(&s)[1].1.contains("Closed ETH"));
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -1041,7 +1056,7 @@ async fn authors_run_in_parallel_and_each_in_order() {
     let took = t.elapsed();
     assert!(took < Duration::from_millis(1_000), "4 orders of 300 ms in {took:?}: two authors at once");
     let r = replies(&s);
-    let text = |prefix: &str| r.iter().filter(|(_, t)| t.starts_with(prefix)).count();
+    let text = |prefix: &str| r.iter().filter(|(_, t)| t.contains(prefix)).count();
     assert_eq!((text("Long BTC"), text("Closed BTC"), text("Long ETH"), text("Closed ETH")), (1, 1, 1, 1), "{r:?}");
     let _ = std::fs::remove_file(&claims);
 }
@@ -1118,8 +1133,11 @@ async fn the_activity_stream_pushes_mentions_through_the_whole_flow() {
 
     assert_eq!(handled.iter().filter(|r| r.is_some()).count(), 2, "the repeat, the stranger, the repost and the bio change do nothing: {handled:?}");
     let r = replies(&s);
-    assert_eq!(r[0], (id, "Long BTC $20.00 at 1x on PopDEX paper: bought 0.0003 at ~60,010.".into()));
-    assert_eq!(r[1], (reply_id, "Closed BTC on PopDEX paper: sold 0.0003 at ~60,000.".into()));
+    assert_eq!((r[0].0.clone(), card(&r[0].1)), (id, "🟢 Long BTC · 1x\n💵 Size: $20.00\n🎯 Bought 0.0003 BTC at 60,010.00\n🏦 PopDEX paper".into()));
+    assert_eq!(
+        (r[1].0.clone(), card(&r[1].1)),
+        (reply_id, "✅ Closed BTC long\n🎯 Sold 0.0003 BTC at 60,000.00\n📉 PnL: -$0.003 · ROE -0.02%\n🏦 PopDEX paper".into())
+    );
     assert_eq!(s.lock().unwrap().post_reads, 0, "complete commands are not read again");
     let _ = std::fs::remove_file(&claims);
 }
@@ -1152,7 +1170,7 @@ async fn chatter_gets_no_reply_no_second_read_no_model_and_no_claim() {
     // not claimed: the same post, read in full from another source, is still handled
     let mut full = pushed(&id, ANA, "@pinbot gm, long btc 20$");
     full.full_text = true;
-    assert!(app.dispatch(full).await.unwrap().unwrap().starts_with("Long BTC $20.00"));
+    assert!(app.dispatch(full).await.unwrap().unwrap().contains("🟢 Long BTC · 1x\n💵 Size: $20.00"));
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -1217,7 +1235,8 @@ async fn the_filtered_stream_delivers_trades_and_a_search_catches_up_after_a_dro
     }
     assert!(matches!(runner.await.unwrap(), Stop::Refused(e) if e.contains("401")));
     assert_eq!(handled.len(), 1, "a post only another rule matched is not ours");
-    assert_eq!(replies(&s)[0], (live.clone(), "Long BTC $20.00 at 1x on PopDEX paper: bought 0.0003 at ~60,010.".into()));
+    let first = replies(&s)[0].clone();
+    assert_eq!((first.0, card(&first.1)), (live.clone(), "🟢 Long BTC · 1x\n💵 Size: $20.00\n🎯 Bought 0.0003 BTC at 60,010.00\n🏦 PopDEX paper".into()));
     assert!(matches!(links.lock().unwrap()[..], [Link::Up, Link::Down { .. }]));
     let q = s.lock().unwrap().filtered_queries.clone();
     assert!(q.len() == 2 && q.iter().all(|q| !q.contains_key("backfill_minutes")), "no backfill on pay-per-use: {q:?}");
@@ -1233,7 +1252,11 @@ async fn the_filtered_stream_delivers_trades_and_a_search_catches_up_after_a_dro
     add(&s, 5, STRANGER, "@pinbot long btc 20$", 1);
     s.lock().unwrap().posts.push((live.clone(), ANA.into(), "@pinbot long btc 20$".into()));
     assert_eq!(app.catch_up(&queries, now_secs() - 60).await.unwrap(), 1, "the stream's post is not handled twice");
-    assert_eq!(replies(&s)[1], (missed, "Closed BTC on PopDEX paper: sold 0.0003 at ~60,000.".into()));
+    let second = replies(&s)[1].clone();
+    assert_eq!(
+        (second.0, card(&second.1)),
+        (missed, "✅ Closed BTC long\n🎯 Sold 0.0003 BTC at 60,000.00\n📉 PnL: -$0.003 · ROE -0.02%\n🏦 PopDEX paper".into())
+    );
     let m = s.lock().unwrap();
     assert_eq!(m.search_returned, 5, "the registered author's mentions, chatter included; never the stranger's");
     assert_eq!((m.searches.len(), m.searches[0]["query"].as_str()), (1, queries[0].as_str()), "one search, with the trade rule");
@@ -1249,15 +1272,15 @@ async fn the_smallest_trade_counts_after_rounding_to_the_lot() {
     let id = add(&s, 1, ANA, "@pinbot long btc 15$ pd", 1);
     let r = app.dispatch(pushed(&id, ANA, "@pinbot long btc 15$ pd")).await.unwrap().unwrap();
     assert_eq!(
-        r, "Not executed: the smallest BTC trade is $15; BTC trades in steps of $6.00 at this price, so use $18.01 or more.",
+        r, "⛔ Not executed\n📝 The smallest BTC trade is $15; BTC trades in steps of $6.00 at this price, so use $18.01 or more",
         "$15 of BTC rounds down to $12 on PopDEX"
     );
     let id = add(&s, 2, ANA, "@pinbot short eth 16$ pd", 1);
     let r = app.dispatch(pushed(&id, ANA, "@pinbot short eth 16$ pd")).await.unwrap().unwrap();
-    assert_eq!(r, "Short ETH $16.00 at 1x on PopDEX paper: sold 0.005 at ~3,000.", "$15.00 after rounding is enough");
+    assert_eq!(card(&r), "🔴 Short ETH · 1x\n💵 Size: $16.00\n🎯 Sold 0.005 ETH at 3,000.00\n🏦 PopDEX paper", "$15.00 after rounding is enough");
     let id = add(&s, 3, ANA, "@pinbot lb18.01", 1);
     let r = app.dispatch(pushed(&id, ANA, "@pinbot lb18.01")).await.unwrap().unwrap();
-    assert_eq!(r, "Long BTC $18.01 at 1x on PopDEX paper: bought 0.0003 at ~60,010.", "the size the reply named is enough");
+    assert_eq!(card(&r), "🟢 Long BTC · 1x\n💵 Size: $18.01\n🎯 Bought 0.0003 BTC at 60,010.00\n🏦 PopDEX paper", "the size the reply named is enough");
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -1266,11 +1289,11 @@ async fn each_user_trades_only_their_own_account() {
     let claims = temp("own");
     let (app, s) = rig_with(None, 1_000.0, &[ANA, "222"], &claims).await;
     let a = add(&s, 1, ANA, "@pinbot long btc 20$", 2);
-    assert!(app.dispatch(pushed(&a, ANA, "@pinbot long btc 20$")).await.unwrap().unwrap().starts_with("Long BTC"));
+    assert!(app.dispatch(pushed(&a, ANA, "@pinbot long btc 20$")).await.unwrap().unwrap().starts_with("🟢 Long BTC"));
     let b = add(&s, 2, "222", "@pinbot close btc", 1);
     assert_eq!(
         app.dispatch(pushed(&b, "222", "@pinbot close btc")).await.unwrap().unwrap(),
-        "Not executed: there is no open BTC position.",
+        "⛔ Not executed\n📝 There is no open BTC position",
         "Ana's position is not 222's"
     );
     let _ = std::fs::remove_file(&claims);
@@ -1427,7 +1450,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     let trade = || pushed(&snowflake(9, 0), "555", "@pinbot long eth 30$ pd");
     assert_eq!(
         app.dispatch(trade()).await.unwrap().unwrap(),
-        "Not executed: PopDEX access is not approved; approve it on the PINS site.",
+        "⛔ Not executed\n📝 PopDEX access is not approved; approve it on the PINS site",
         "linked, not set up yet: a try at a trade gets the reason"
     );
 
@@ -1468,11 +1491,11 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
 
     // 5. her venue is warm and her trade runs on her own account
     assert_eq!(app.accounts.sync(bot_popdex::ws::now_ms()), 2, "Ana and Carol");
-    assert_eq!(app.dispatch(trade()).await.unwrap().unwrap(), "Long ETH $30.00 at 1x on PopDEX paper: bought 0.009 at ~3,001.");
+    assert_eq!(card(&app.dispatch(trade()).await.unwrap().unwrap()), "🟢 Long ETH · 1x\n💵 Size: $30.00\n🎯 Bought 0.009 ETH at 3,001.00\n🏦 PopDEX paper");
     let unnamed = pushed(&snowflake(11, 0), "555", "@pinbot le30");
     assert_eq!(
-        app.dispatch(unnamed).await.unwrap().unwrap(),
-        "Long ETH $30.00 at 1x on PopDEX paper: bought 0.009 at ~3,001.",
+        card(&app.dispatch(unnamed).await.unwrap().unwrap()),
+        "🟢 Long ETH · 1x\n💵 Size: $30.00\n🎯 Bought 0.009 ETH at 3,001.00\n🏦 PopDEX paper",
         "turbo, no exchange named: PopDEX"
     );
     // the agent key is on disk only sealed
@@ -1501,7 +1524,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     assert!(app.accounts.users.get(&wallet).unwrap().agent.unwrap().sealed.is_none(), "the revoked key is gone from the store");
     assert_eq!(app.accounts.sync(bot_popdex::ws::now_ms()), 1);
     let again = pushed(&snowflake(10, 0), "555", "@pinbot long eth 30$ p");
-    assert!(app.dispatch(again).await.unwrap().unwrap().starts_with("Not executed: PopDEX access is not approved"));
+    assert!(app.dispatch(again).await.unwrap().unwrap().starts_with("⛔ Not executed\n📝 PopDEX access is not approved"));
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -1566,7 +1589,7 @@ async fn site_with_carol(app: &Arc<App>, s: &S) -> (Http, reqwest::Client, Priva
     }
     assert!(st >= 400, "confirm refused too: {st}");
     let r = app.dispatch(pushed(&snowflake(2, 0), ANA, "@pinbot long btc 20$")).await.unwrap().unwrap();
-    assert!(r.ends_with("on PopDEX paper: bought 0.0003 at ~60,010."), "{r}");
+    assert!(r.contains("🎯 Bought 0.0003 BTC at 60,010.00") && r.ends_with("🏦 PopDEX paper"), "{r}");
     let _ = std::fs::remove_file(&claims);
 }
 
@@ -1597,7 +1620,7 @@ async fn two_unreadable_turbo_commands_block_the_user_until_the_admin_unblocks()
     let mut whole = pushed(&snowflake(3, 1), ANA, "@pinbot l10b");
     whole.full_text = true;
     let r = app.dispatch(whole).await.unwrap().unwrap();
-    assert!(r.starts_with("Long BTC $9803.92 at 10x (all of your $1000.00 balance) on PopDEX paper"), "{r}");
+    assert!(r.starts_with("🟢 Long BTC · 10x\n💵 Size: $9,803.92\n") && r.contains("\n📝 All of your $1,000.00 balance\n"), "{r}");
     // the second strike blocks, still without a reply
     assert_eq!(app.dispatch(pushed(&snowflake(4, 1), ANA, "@pinbot l0b50")).await.unwrap(), Some(String::new()));
     let u = app.accounts.users.by_x(ANA).unwrap();
@@ -1616,7 +1639,7 @@ async fn two_unreadable_turbo_commands_block_the_user_until_the_admin_unblocks()
     app.accounts.sync(now);
     assert_eq!(app.accounts.users.tradeable(now, app.accounts.terms()), [ANA]);
     let r = app.dispatch(pushed(&snowflake(6, 1), ANA, "@pinbot cb")).await.unwrap().unwrap();
-    assert!(r.starts_with("Closed BTC on PopDEX paper"), "{r}");
+    assert!(r.starts_with("✅ Closed BTC long"), "{r}");
     assert!(app.accounts.users.by_x(ANA).unwrap().strikes.is_empty());
     let audit = std::fs::read_to_string(claims.with_extension("audit.log")).unwrap();
     assert!(audit.contains("\"strike\"") && audit.contains("\"blocked\"") && audit.contains("\"unblocked\""));

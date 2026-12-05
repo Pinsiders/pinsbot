@@ -10,7 +10,7 @@ use crate::command::Exchange;
 use crate::markets::Market;
 
 /// What a venue did with an order.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Fill {
     /// Base quantity, signed (+ bought, - sold).
     pub qty: f64,
@@ -22,6 +22,21 @@ pub struct Fill {
     /// The leverage the position really has, when it is not the one asked for (PopDEX keeps
     /// a higher leverage under an open position).
     pub leverage: Option<u32>,
+    /// When the order filled, in ms since the epoch: the venue's own time where it gives one,
+    /// else when the bot learned of it. The reply says how long after the post that was.
+    pub filled_at_ms: Option<i64>,
+    /// A close's profit or loss, where the venue gives what it takes.
+    pub pnl: Option<Pnl>,
+}
+
+/// What a closed position made or lost.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pnl {
+    /// In USD, after the trading fees of the open and the close (the Builder fee included);
+    /// funding is left out.
+    pub usd: f64,
+    /// As a share of the margin the position held (its return on equity), in percent.
+    pub roe_pct: Option<f64>,
 }
 
 /// What sizing an order in one market needs, in the venue's own terms.

@@ -35,7 +35,7 @@ use bot_popdex::{Error as PdError, Network};
 use serde_json::Value;
 use std::sync::Arc;
 
-use super::{Fill, Spec, Specs, Venue, check_notional, size};
+use super::{Fill, Pnl, Spec, Specs, Venue, check_notional, size};
 use crate::command::Exchange;
 use crate::markets::{Market, MarketInfo, Markets};
 use crate::prices::PriceBook;
@@ -94,6 +94,45 @@ struct Sent {
     confirmed: bool,
     /// The order's id, from its event.
     order_id: Option<u128>,
+    /// When the bot had the receipt (ms since the epoch): the fill time when PopDEX's own is
+    /// not to be had.
+    seen_ms: i64,
+}
+
+/// What PopDEX says about a filled order (Get Order Details).
+struct Filled {
+    /// Signed: + bought, - sold.
+    qty: f64,
+    px: f64,
+    /// PopDEX's time for the fill (`updatedAt`, ms).
+    at_ms: Option<i64>,
+    /// The trading fee and the Builder fee it took, in USDT.
+    fee: f64,
+    /// From PopDEX's details, not the estimate.
+    exact: bool,
+}
+
+/// The position held in a market before a close (Get Position), for its PnL.
+struct Held {
+    /// Signed: + long, - short.
+    qty: f64,
+    avg_open: f64,
+    /// The opening trading fees, the Builder fee included.
+    open_fee: f64,
+    /// The margin it holds, for its return on equity.
+    margin: f64,
+}
+
+impl Held {
+    /// What closing `filled` of it made: the price move, less the opening fees (in proportion)
+    /// and the closing fees.
+    fn pnl(&self, filled: &Filled) -> Pnl {
+        let closed = (-filled.qty).clamp(-self.qty.abs(), self.qty.abs());
+        let share = if self.qty.abs() > 0.0 { closed.abs() / self.qty.abs() } else { 1.0 };
+        let usd = (filled.px - self.avg_open) * closed - self.open_fee * share - filled.fee;
+        let margin = self.margin * share;
+        Pnl { usd, roe_pct: (margin > 0.0).then(|| usd / margin * 100.0) }
+    }
 }
 
 impl PopdexLive {
@@ -130,16 +169,10 @@ impl PopdexLive {
         })
     }
 
-    /// The signed size held in `symbol` (REST, weight 5).
-    async fn position(&self, symbol: &str) -> Result<f64, String> {
+    /// The position held in `symbol` (REST, weight 5).
+    async fn position(&self, symbol: &str) -> Result<Held, String> {
         let positions = self.rest.positions(self.account).await.map_err(|e| e.to_string())?;
-        Ok(positions
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|p| p["symbol"].as_str() == Some(symbol))
-            .map(|p| if p["positionSide"].as_str() == Some("Short") { -num(&p["holdQty"]) } else { num(&p["holdQty"]) })
-            .sum())
+        Ok(held_in(&positions, symbol))
     }
 
     /// Signs and sends; the transaction's hash once PopDEX took it. `what` names the stage.
@@ -167,10 +200,11 @@ impl PopdexLive {
                     let why = self.rpc.tx_failure(hash).await.ok().flatten().unwrap_or_else(|| "rejected".into());
                     return (checks, Err(format!("PopDEX rejected the transaction: {why}")));
                 }
-                return (checks, outcome(&r).map(|order_id| Sent { hash: format!("{hash}"), confirmed: true, order_id }));
+                let seen_ms = now_ms();
+                return (checks, outcome(&r).map(|order_id| Sent { hash: format!("{hash}"), confirmed: true, order_id, seen_ms }));
             }
         }
-        (100, Ok(Sent { hash: format!("{hash}"), confirmed: false, order_id: None }))
+        (100, Ok(Sent { hash: format!("{hash}"), confirmed: false, order_id: None, seen_ms: now_ms() }))
     }
 
     /// Submits and confirms one order.
@@ -203,7 +237,7 @@ impl PopdexLive {
 
     /// The real fill of `order_id` (REST, weight 5), read again briefly until PopDEX has it.
     /// None when it cannot be read: the reply then gives the estimate.
-    async fn fill_of(&self, order_id: u128, side: i8, t: &mut Stages) -> Result<Option<(f64, f64)>, String> {
+    async fn fill_of(&self, order_id: u128, side: i8, t: &mut Stages) -> Result<Option<Filled>, String> {
         t.note(format!("order {order_id}"));
         for attempt in 0..6 {
             if attempt > 0 {
@@ -214,7 +248,7 @@ impl PopdexLive {
             let filled = num(&o["filledQty"]);
             if filled > 0.0 && status != "PartiallyFilled" {
                 t.mark(format!("fill read ({} tries)", attempt + 1));
-                return Ok(Some((f64::from(side) * filled, num(&o["avgDealPrice"]))));
+                return Ok(Some(filled_from(&o, side)));
             }
             if matches!(status, "Cancelled" | "Rejected" | "Expired") || status.ends_with("Canceled") {
                 t.mark(format!("fill read ({} tries)", attempt + 1));
@@ -223,6 +257,19 @@ impl PopdexLive {
         }
         t.mark("fill not read (6 tries)");
         Ok(None)
+    }
+
+    /// The fill of a sent order: PopDEX's details when it has them, else the estimate, timed
+    /// when the bot had the receipt.
+    async fn fill(&self, sent: &Sent, side: i8, estimate: (f64, f64), t: &mut Stages) -> Result<Filled, String> {
+        let read = match sent.order_id {
+            Some(id) => self.fill_of(id, side, t).await?,
+            None => None,
+        };
+        Ok(match read {
+            Some(f) => Filled { at_ms: f.at_ms.or(Some(sent.seen_ms)), ..f },
+            None => Filled { qty: estimate.0, px: estimate.1, at_ms: sent.confirmed.then_some(sent.seen_ms), fee: 0.0, exact: false },
+        })
     }
 
     /// The timing line for one open or close, with the fill or the error.
@@ -240,6 +287,27 @@ impl PopdexLive {
     fn client_id(&self) -> Result<B256, String> {
         calls::client_order_id(&format!("bot-{}", now_ms())).map_err(|e| e.to_string())
     }
+}
+
+/// A filled order's details from Get Order Details.
+fn filled_from(o: &Value, side: i8) -> Filled {
+    let trading: f64 = o["feeDetail"].as_array().into_iter().flatten().map(|f| num(&f["fee"])).sum();
+    let at_ms = match &o["updatedAt"] {
+        Value::String(s) => s.parse().ok(),
+        Value::Number(n) => n.as_i64(),
+        _ => None,
+    };
+    Filled { qty: f64::from(side) * num(&o["filledQty"]), px: num(&o["avgDealPrice"]), at_ms, fee: trading + num(&o["builderFee"]), exact: true }
+}
+
+/// The position in `symbol` from Get Position's list (one row in one-way mode).
+fn held_in(positions: &Value, symbol: &str) -> Held {
+    let rows: Vec<&Value> = positions.as_array().into_iter().flatten().filter(|p| p["symbol"].as_str() == Some(symbol)).collect();
+    let signed = |p: &Value| if p["positionSide"].as_str() == Some("Short") { -num(&p["holdQty"]) } else { num(&p["holdQty"]) };
+    let qty: f64 = rows.iter().map(|p| signed(p)).sum();
+    let size: f64 = rows.iter().map(|p| num(&p["holdQty"]).abs()).sum();
+    let avg_open = if size > 0.0 { rows.iter().map(|p| num(&p["holdQty"]).abs() * num(&p["avgOpenPrice"])).sum::<f64>() / size } else { 0.0 };
+    Held { qty, avg_open, open_fee: rows.iter().map(|p| num(&p["openFee"])).sum(), margin: rows.iter().map(|p| num(&p["initialMargin"])).sum() }
 }
 
 /// The stage name for a confirmation.
@@ -395,11 +463,8 @@ impl PopdexLive {
         };
         let sent = sent?;
         let estimate = if px > 0.0 { f64::from(side) * size(usd, px, m.lot).0 } else { 0.0 };
-        let (qty, px) = match sent.order_id {
-            Some(id) => self.fill_of(id, side, t).await?.unwrap_or((estimate, px)),
-            None => (estimate, px),
-        };
-        Ok(Fill { qty, px, tx: Some(sent.hash), confirmed: sent.confirmed, leverage: used })
+        let f = self.fill(&sent, side, (estimate, px), t).await?;
+        Ok(Fill { qty: f.qty, px: f.px, tx: Some(sent.hash), confirmed: sent.confirmed, leverage: used, filled_at_ms: f.at_ms, pnl: None })
     }
 
     async fn close_timed(&self, market: &Market, t: &mut Stages) -> Result<Fill, String> {
@@ -409,19 +474,18 @@ impl PopdexLive {
         let held = self.position(&m.symbol).await;
         t.mark("position read");
         let held = held?;
-        if held.abs() < m.lot / 2.0 {
+        if held.qty.abs() < m.lot / 2.0 {
             return Err(format!("there is no open {} position", market.name()));
         }
-        let side: i8 = if held > 0.0 { -1 } else { 1 };
+        let side: i8 = if held.qty > 0.0 { -1 } else { 1 };
         let px = self.prices.quote(&m.symbol, now_ms()).map(|q| q.touch(side)).unwrap_or(0.0);
-        let call = calls::reduce_only_market(self.account, &m.market_ref(), self.client_id()?, side, held.abs(), SLIPPAGE, self.fee, self.stp)
+        let call = calls::reduce_only_market(self.account, &m.market_ref(), self.client_id()?, side, held.qty.abs(), SLIPPAGE, self.fee, self.stp)
             .map_err(|e| e.to_string())?;
         let sent = self.send(call, "order", t).await?;
-        let (qty, px) = match sent.order_id {
-            Some(id) => self.fill_of(id, side, t).await?.unwrap_or((-held, px)),
-            None => (-held, px),
-        };
-        Ok(Fill { qty, px, tx: Some(sent.hash), confirmed: sent.confirmed, leverage: None })
+        let f = self.fill(&sent, side, (-held.qty, px), t).await?;
+        // a PnL only from PopDEX's own fill: an estimate's price would make one up
+        let pnl = f.exact.then(|| held.pnl(&f));
+        Ok(Fill { qty: f.qty, px: f.px, tx: Some(sent.hash), confirmed: sent.confirmed, leverage: None, filled_at_ms: f.at_ms, pnl })
     }
 }
 
@@ -431,8 +495,38 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_fill_and_a_position_read_from_popdex() {
+        let o = json!({"status": "Filled", "filledQty": "0.644", "avgDealPrice": "1552.9", "updatedAt": "1796405588965",
+            "feeDetail": [{"feeToken": "USDT", "fee": "0.4"}], "builderFee": "1.0"});
+        let f = filled_from(&o, -1);
+        assert_eq!((f.qty, f.px, f.at_ms, f.exact), (-0.644, 1552.9, Some(1_796_405_588_965), true));
+        assert!((f.fee - 1.4).abs() < 1e-9, "trading fee and Builder fee: {}", f.fee);
+        let positions = json!([
+            {"symbol": "ETHUSDT", "positionSide": "Long", "holdQty": "0.644", "avgOpenPrice": "1552.1", "openFee": "1.4", "initialMargin": "50"},
+            {"symbol": "BTCUSDT", "positionSide": "Short", "holdQty": "0.01", "avgOpenPrice": "50000", "openFee": "0.5", "initialMargin": "500"}
+        ]);
+        let eth = held_in(&positions, "ETHUSDT");
+        assert_eq!((eth.qty, eth.avg_open, eth.open_fee, eth.margin), (0.644, 1552.1, 1.4, 50.0));
+        assert_eq!(held_in(&positions, "BTCUSDT").qty, -0.01, "a short is negative");
+        assert_eq!(held_in(&positions, "SOLUSDT").qty, 0.0);
+    }
+
+    #[test]
+    fn a_close_reports_its_pnl_after_both_fees() {
+        let long = Held { qty: 0.644, avg_open: 1552.1, open_fee: 1.4, margin: 50.0 };
+        let sold = Filled { qty: -0.644, px: 1562.1, at_ms: None, fee: 1.4, exact: true };
+        let p = long.pnl(&sold);
+        // 10 x 0.644 = 6.44 made, less 2.80 of fees
+        assert!((p.usd - 3.64).abs() < 1e-9, "{p:?}");
+        assert!((p.roe_pct.unwrap() - 7.28).abs() < 1e-9, "{p:?}");
+        let short = Held { qty: -0.01, avg_open: 50_000.0, open_fee: 0.5, margin: 500.0 };
+        let bought = Filled { qty: 0.01, px: 50_500.0, at_ms: None, fee: 0.5, exact: true };
+        assert!((short.pnl(&bought).usd - -6.0).abs() < 1e-9, "a short loses when the price rises");
+    }
+
+    #[test]
     fn confirmations_are_named_for_the_log() {
-        let ok = |confirmed| Ok(Sent { hash: "0x1".into(), confirmed, order_id: None });
+        let ok = |confirmed| Ok(Sent { hash: "0x1".into(), confirmed, order_id: None, seen_ms: 0 });
         assert_eq!(confirmed("order", 2, &ok(true)), "order confirmed (2 checks)");
         assert_eq!(confirmed("leverage", 100, &ok(false)), "leverage not confirmed in time");
         assert_eq!(confirmed("order", 1, &Err("refused".into())), "order confirmed (1 checks)", "a receipt arrived, saying no");

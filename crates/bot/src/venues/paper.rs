@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
-use super::{Fill, Spec, Specs, Venue, check_notional, size};
+use super::{Fill, Pnl, Spec, Specs, Venue, check_notional, size};
 use crate::command::Exchange;
 use crate::markets::Market;
 use crate::prices::PriceBook;
@@ -96,7 +96,7 @@ impl Venue for Paper {
             }
         }
         b.available += released + pnl - new_margin;
-        Ok(Fill { qty: s * qty, px, tx: None, confirmed: true, leverage: None })
+        Ok(Fill { qty: s * qty, px, confirmed: true, filled_at_ms: Some(bot_popdex::ws::now_ms()), ..Fill::default() })
     }
 
     async fn close(&self, m: &Market) -> Result<Fill, String> {
@@ -108,9 +108,11 @@ impl Venue for Paper {
         }
         let side: i8 = if pos.qty > 0.0 { -1 } else { 1 };
         let px = self.touch(&spec, side)?;
-        b.available += pos.margin + pos.qty * (px - pos.entry);
+        let made = pos.qty * (px - pos.entry);
+        b.available += pos.margin + made;
         b.positions.remove(m);
-        Ok(Fill { qty: -pos.qty, px, tx: None, confirmed: true, leverage: None })
+        let pnl = Pnl { usd: made, roe_pct: (pos.margin > 0.0).then(|| made / pos.margin * 100.0) };
+        Ok(Fill { qty: -pos.qty, px, confirmed: true, filled_at_ms: Some(bot_popdex::ws::now_ms()), pnl: Some(pnl), ..Fill::default() })
     }
 }
 
