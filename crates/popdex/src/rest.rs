@@ -225,7 +225,11 @@ impl RestClient {
             q.push(("cursor", cursor.clone()));
             q.push(("limit", limit.to_string()));
             let body = self.get(path, &q, optional).await?;
-            let page: Vec<T> = serde_json::from_value(body.get("data").cloned().unwrap_or(Value::Null))?;
+            // an empty list comes back as `"data": null` (authorized builders, for one)
+            let page: Vec<T> = match body.get("data") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(rows) => serde_json::from_value(rows.clone())?,
+            };
             let n = page.len();
             out.extend(page);
             let next = cursor_of(&body, "cursor").unwrap_or_default();

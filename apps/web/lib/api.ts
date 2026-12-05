@@ -108,8 +108,9 @@ export class ApiError extends Error {
 /**
  * The server is one process by design (one X stream per app, one store), so a deploy of it
  * leaves a gap of a few seconds while the new one takes over. The proxy answers 502, 503 or
- * 504 then, before the request reaches the server, so asking again is safe; a read also
- * retries a dropped connection. About 10 s in all, then the error stands.
+ * 504 then, in plain text, before the request reaches the server, so asking again is safe; a
+ * read also retries a dropped connection. About 10 s in all, then the error stands. An error
+ * the server itself sends (JSON) is the answer and shows at once.
  */
 const RETRY_MS = [400, 900, 1800, 3000, 4000];
 
@@ -121,6 +122,7 @@ async function fetchRiding(url: string, init: RequestInit, read: boolean): Promi
     try {
       const res = await fetch(url, init);
       if (wait === undefined || ![502, 503, 504].includes(res.status)) return res;
+      if (res.headers.get('content-type')?.includes('application/json')) return res;
     } catch (e) {
       if (wait === undefined || !read) throw e;
     }

@@ -382,7 +382,10 @@ async fn pd_agents(State(s): State<S>, UrlPath(w): UrlPath<String>) -> Response 
 
 async fn pd_builders(State(s): State<S>, UrlPath(w): UrlPath<String>) -> Response {
     let rows = s.lock().unwrap().pd_builders.get(&w.to_lowercase()).cloned().unwrap_or_default();
-    Json(json!({"code": "200", "msg": "success", "data": rows, "cursor": rows.len().to_string(), "total": rows.len().to_string()})).into_response()
+    // as PopDEX answers: no rows is `"data": null`, not an empty list
+    let data = if rows.is_empty() { Value::Null } else { json!(rows) };
+    Json(json!({"code": "200", "msg": "success", "data": data, "cursor": rows.len().to_string(), "total": rows.len().to_string(), "limit": "20"}))
+        .into_response()
 }
 
 /// PopDEX's leverage tiers, 20 markets a page whatever limit is asked (as mainnet does).
@@ -1271,6 +1274,8 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     let listed =
         json!({"agent": agent, "expiresAt": (bot_popdex::ws::now_ms() + 30 * 86_400_000).to_string(), "name": "PINS", "isExpired": false, "agentType": "0"});
     s.lock().unwrap().pd_agents.insert(wallet.clone(), vec![listed]);
+    // pressed again before the confirm went through: PopDEX lists it, so nothing to sign again
+    assert_eq!(web.post("/agent/prepare", json!({})).await.1["step"], Value::Null, "an approved agent is never prepared twice");
     let (_, me) = web.post("/confirm", json!({})).await;
     assert_eq!((me["popdex"]["agent"]["status"].as_str(), me["ready"].as_bool()), (Some("active"), Some(false)), "the fee is not authorized yet");
     assert_eq!(web.post("/agent/prepare", json!({})).await.1["step"], Value::Null, "nothing more to sign");

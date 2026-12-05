@@ -315,6 +315,11 @@ impl Onboarding {
             self.hand_out(wallet, &call, now_ms);
             return Ok(Some(json!({"kind": "renew_agent", "call": call_json(&call), "expires_at_ms": expires})));
         }
+        // a pending agent PopDEX already lists: it was approved, nothing to sign; confirm records it
+        // (so a confirm that failed after the approval never costs the user another signature)
+        if current.as_ref().is_some_and(|a| a.status == AgentStatus::Pending && a.sealed.is_some() && listed_ok(&a.address)) {
+            return Ok(None);
+        }
         // a pending agent prepared recently, against the same PopDEX state: hand out the same call
         if let Some(a) = current
             .as_ref()

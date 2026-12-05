@@ -122,6 +122,11 @@ function VenueCard({ name, tag, status, children }: { name: string; tag?: ReactN
 }
 
 function NoticeBar({ notice, onClose }: { notice: Notice; onClose: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  // a new message is brought into view: the button pressed may be far below it
+  useEffect(() => {
+    if (notice) ref.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [notice]);
   if (!notice) return null;
   const look = {
     info: 'border-line bg-surface-2 text-fg',
@@ -129,7 +134,7 @@ function NoticeBar({ notice, onClose }: { notice: Notice; onClose: () => void })
     error: 'border-bad/50 bg-bad/10 text-[#ffd6d6]',
   }[notice.kind];
   return (
-    <div role={notice.kind === 'error' ? 'alert' : 'status'} className={`mb-4 flex items-start gap-3 rounded-2xl border px-4 py-3 ${look}`}>
+    <div ref={ref} role={notice.kind === 'error' ? 'alert' : 'status'} className={`mb-4 flex scroll-mt-24 items-start gap-3 rounded-2xl border px-4 py-3 ${look}`}>
       <p className="flex-1">{notice.text}</p>
       <button type="button" onClick={onClose} className="text-muted hover:text-fg" aria-label="Dismiss">
         ✕
