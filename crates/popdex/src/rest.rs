@@ -340,6 +340,23 @@ impl RestClient {
         self.data(&format!("/api/v1/account/{wallet}/orders"), &[("category", "Futures".into())], false).await
     }
 
+    /// The open orders, as a background read that gives way to trades (weight 5): skipped
+    /// when the budget runs hot, never waits out a throttle.
+    pub async fn open_orders_quiet(&self, wallet: Address) -> Result<Value> {
+        self.data(&format!("/api/v1/account/{wallet}/orders"), &[("category", "Futures".into()), ("limit", "100".into())], true).await
+    }
+
+    /// The account's recent orders in `symbol`, finished ones included, as a background read
+    /// (weight 20): how an order that left the open list ended.
+    pub async fn order_history_quiet(&self, wallet: Address, symbol: &str) -> Result<Value> {
+        self.data(
+            &format!("/api/v1/account/{wallet}/history/orders"),
+            &[("symbol", symbol.into()), ("category", "Futures".into()), ("limit", "50".into())],
+            true,
+        )
+        .await
+    }
+
     pub async fn settings(&self, wallet: Address) -> Result<Value> {
         self.data(&format!("/api/v1/account/{wallet}/settings"), &[], true).await
     }

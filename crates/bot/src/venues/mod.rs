@@ -39,6 +39,55 @@ pub struct Pnl {
     pub roe_pct: Option<f64>,
 }
 
+/// A limit order once placed: on the book, or filled at once because it crossed the price.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Placed {
+    Resting(Resting),
+    Filled(Fill),
+}
+
+/// A limit order on the book, as the limit watcher (`watch.rs`) follows it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Resting {
+    pub order_id: u128,
+    /// Signed: + buy, - sell.
+    pub qty: f64,
+    pub price: f64,
+    /// When the venue took it (ms since the epoch).
+    pub placed_at_ms: i64,
+    /// A take-profit close (reduce-only).
+    pub closing: bool,
+    /// The leverage it opens at, when it opens.
+    pub leverage: Option<u32>,
+    /// For a close: the position it closes, for the PnL when it fills.
+    pub entry: Option<Entry>,
+}
+
+/// A position as it stood before a close, enough for that close's PnL.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Entry {
+    /// Signed: + long, - short.
+    pub qty: f64,
+    pub avg_open: f64,
+    /// The opening fees as the venue reports them (PopDEX: a fee paid is negative).
+    pub open_fee: f64,
+    pub leverage: f64,
+    pub margin: f64,
+}
+
+/// Where a resting limit order stands.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LimitState {
+    /// Still on the book.
+    Open,
+    Filled(Fill),
+    /// Gone without filling in full: the venue's reason, and what did fill, if anything.
+    Cancelled {
+        reason: String,
+        filled: Option<Fill>,
+    },
+}
+
 /// What sizing an order in one market needs, in the venue's own terms.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spec {
@@ -74,6 +123,32 @@ pub trait Venue: Send + Sync {
     async fn open(&self, m: &Market, side: i8, usd: f64, leverage: u32) -> Result<Fill, String>;
     /// Closes the whole position in `m` with a reduce-only market order.
     async fn close(&self, m: &Market) -> Result<Fill, String>;
+
+    /// The best bid and ask in `m`, from prices already polled (no call): the limit watcher
+    /// times its checks by how far the price is from a limit.
+    fn price(&self, _m: &Market) -> Option<(f64, f64)> {
+        None
+    }
+    /// A limit order of `usd` at `price` on `side`, at `leverage`.
+    async fn open_limit(&self, _m: &Market, _side: i8, _usd: f64, _leverage: u32, _price: f64) -> Result<Placed, String> {
+        Err(format!("limit orders are not available on {}", self.label()))
+    }
+    /// A take-profit close: a reduce-only limit order for the whole position at `price`.
+    async fn close_limit(&self, _m: &Market, _price: f64) -> Result<Placed, String> {
+        Err(format!("limit orders are not available on {}", self.label()))
+    }
+    /// Cancels every open order in `m`.
+    async fn cancel_all(&self, _m: &Market) -> Result<(), String> {
+        Err(format!("cancelling is not available on {}", self.label()))
+    }
+    /// The ids of the account's open orders, as a background read that gives way to trades.
+    async fn open_order_ids(&self) -> Result<Vec<u128>, String> {
+        Ok(Vec::new())
+    }
+    /// How a resting order that left the open list ended (a background read).
+    async fn limit_outcome(&self, _m: &Market, _r: &Resting) -> Result<LimitState, String> {
+        Err(format!("limit orders are not available on {}", self.label()))
+    }
 }
 
     match e {

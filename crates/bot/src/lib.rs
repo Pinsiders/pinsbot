@@ -39,6 +39,7 @@ pub mod stages;
 pub mod state;
 pub mod users;
 pub mod venues;
+pub mod watch;
 pub mod web;
 pub mod xapi;
 pub mod xlogin;

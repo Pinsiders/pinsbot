@@ -366,6 +366,8 @@ async fn main() -> Result<(), String> {
     let ready = accounts.sync(now_ms());
     let model = cfg.model_url.as_deref().map(|u| ModelClient::new(u, cfg.model_min_confidence)).transpose()?;
     let claims = ClaimLog::open(&cfg.state_file).map_err(|e| format!("{}: {e}", cfg.state_file.display()))?;
+    // the limit orders followed, kept beside the users store (`watch.rs`)
+    let watch = bot::watch::Watch::open(&cfg.users_file.with_file_name("limits.json"))?;
     let app = Arc::new(App {
         bot_handle: cfg.bot_handle.clone(),
         bot_user_id: bot_user_id.clone(),
@@ -382,7 +384,14 @@ async fn main() -> Result<(), String> {
         since: Mutex::new(Since::Time(now_secs() - cfg.max_age_secs)),
         resume_at_ms: Mutex::new(0),
         lanes: Default::default(),
+        watch,
     });
+    // the workers and the limit watcher, now: orders kept from before a restart are followed
+    // before any new post arrives
+    if !app.watch.is_empty() {
+        tracing::info!("following {} limit order(s) kept from before", app.watch.len());
+    }
+    app.start_workers();
     let shared = Arc::new(Shared {
         app: app.clone(),
         admin_token: cfg.admin_token.as_ref().map(|t| t.0.clone()),

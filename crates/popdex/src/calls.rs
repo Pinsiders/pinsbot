@@ -164,6 +164,37 @@ pub fn market_order_usd(account: Address, m: &MarketRef, client_id: B256, side_:
     Ok(Call { to: precompile::ORDER, data: data.into() })
 }
 
+/// A limit order at `price` for `qty`, resting until it fills (GTC); `reduce_only` makes it a
+/// take-profit close that can only shrink the position. The self-trade mode `stp` as for
+/// [`market_order`]. No slippage: the price is the limit.
+#[allow(clippy::too_many_arguments)]
+pub fn limit_order(
+    account: Address,
+    m: &MarketRef,
+    client_id: B256,
+    side_: i8,
+    qty: f64,
+    price: f64,
+    reduce_only: bool,
+    fee: Option<BuilderFee>,
+    stp: u8,
+) -> Result<Call> {
+    let (builder, builder_fee_rate) = builder_args(fee);
+    let data = IOrder::placeOrderCall {
+        account,
+        clientOrderId: client_id,
+        symbolId: m.symbol_id,
+        orderParams: OrderParams { stp_mode: stp, ..OrderParams::limit(side_byte(side_)?, reduce_only) }.pack(Function::PlaceOrder)?.into(),
+        price: f64_to_u256(price, m.price_decimals)?,
+        qty: f64_to_u256(qty, m.qty_decimals)?,
+        slippage: U256::ZERO,
+        builder,
+        builderFeeRate: builder_fee_rate,
+    }
+    .abi_encode();
+    Ok(Call { to: precompile::ORDER, data: data.into() })
+}
+
 /// Emergency exit: reduce-only market order with a slippage cap (e.g. "0.01" = 1%) and the
 /// self-trade mode `stp`, as for [`market_order`].
 #[allow(clippy::too_many_arguments)]
@@ -290,5 +321,21 @@ mod tests {
         assert_eq!(with[..9], without[..9], "nothing else changes");
         let close = params(reduce_only_market(Address::ZERO, &m, B256::ZERO, -1, 0.001, "0.01", None, stp::NONE).unwrap());
         assert_eq!((close[6], close[9]), (1, 0), "reduce-only, and no self-trade byte");
+    }
+
+    #[test]
+    fn a_limit_order_carries_its_price_and_size() {
+        use alloy_sol_types::SolCall;
+        let m = MarketRef { symbol_id: 20000, price_decimals: 1, qty_decimals: 4 };
+        let fee = BuilderFee { builder: Address::repeat_byte(7), rate: U256::from(1_000_000_000_000_000u64) };
+        let c = limit_order(Address::ZERO, &m, B256::ZERO, 1, 0.0083, 60_000.5, false, Some(fee), crate::order_params::stp::NONE).unwrap();
+        let call = IOrder::placeOrderCall::abi_decode(&c.data).unwrap();
+        let e18 = U256::from(10u64).pow(U256::from(18));
+        assert_eq!(call.price, U256::from(600_005u64) * e18 / U256::from(10u64), "60,000.5 in 18 places");
+        assert_eq!(call.qty, U256::from(83u64) * e18 / U256::from(10_000u64), "0.0083 in 18 places");
+        assert_eq!((call.slippage, call.builder, call.symbolId), (U256::ZERO, Address::repeat_byte(7), 20000));
+        assert_eq!(call.orderParams[..7], [2, 0, 0, 1, 0, 0, 0], "futures, limit, buy, GTC, opening");
+        let tp = IOrder::placeOrderCall::abi_decode(&limit_order(Address::ZERO, &m, B256::ZERO, -1, 0.0083, 62_000.0, true, None, 0).unwrap().data).unwrap();
+        assert_eq!((tp.orderParams[2], tp.orderParams[6]), (1, 1), "a sell, reduce-only");
     }
 }

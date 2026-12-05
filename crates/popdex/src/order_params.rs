@@ -98,6 +98,12 @@ impl OrderParams {
         Self { category: category::FUTURES, order_type: order_type::LIMIT, side: side_, time_in_force: tif::POST_ONLY, ..Default::default() }
     }
 
+    /// Futures limit order that rests until it fills (GTC: right for a limit, where a market
+    /// order takes Default), optionally reduce-only (a take-profit close).
+    pub fn limit(side_: u8, reduce_only: bool) -> Self {
+        Self { category: category::FUTURES, order_type: order_type::LIMIT, side: side_, time_in_force: tif::GTC, reduce_only, ..Default::default() }
+    }
+
     /// Futures market order that may open or add to a position, cancelling our own resting
     /// orders it would hit.
     pub fn market(side_: u8) -> Self {
@@ -189,6 +195,9 @@ mod tests {
             [2, 1, 0, 0, 0, 0, 1, 0, 0, 2],
             "market orders: time in force Default"
         );
+        // a limit rests until it fills (GTC), and a take-profit close is reduce-only
+        assert_eq!(OrderParams::limit(side::BUY, false).pack(Function::PlaceOrder).unwrap()[..10], [2, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(OrderParams::limit(side::SELL, true).pack(Function::PlaceOrder).unwrap()[..10], [2, 0, 1, 1, 0, 0, 1, 0, 0, 0]);
         // the opening market order differs from the exit only in the reduce-only byte
         assert_eq!(OrderParams::market(side::SELL).pack(Function::PlaceOrder).unwrap()[..10], [2, 1, 1, 0, 0, 0, 0, 0, 0, 2]);
     }

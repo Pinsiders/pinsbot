@@ -35,7 +35,7 @@ use bot_popdex::{Error as PdError, Network};
 use serde_json::Value;
 use std::sync::Arc;
 
-use super::{Fill, Pnl, Spec, Specs, Venue, check_notional, size};
+use super::{Entry, Fill, LimitState, Placed, Pnl, Resting, Spec, Specs, Venue, check_notional, size};
 use crate::command::Exchange;
 use crate::markets::{Market, MarketInfo, Markets};
 use crate::prices::PriceBook;
@@ -47,6 +47,10 @@ const GAS: GasParams = GasParams { gas_price: 0, gas_limit: 50_000_000 };
 /// protection than that (2026-12-05), and 10% is PopDEX's own band on every market
 /// (`buyLimitPriceRatio` and `sellLimitPriceRatio` 0.1, testnet and mainnet).
 const SLIPPAGE: &str = "0.1";
+/// How far a limit may sit on the wrong side of the price: PopDEX refuses a buy limit more
+/// than this above it, and a sell limit more than this below it (`buyLimitPriceRatio` and
+/// `sellLimitPriceRatio`, 0.1 on every market).
+const LIMIT_BAND: f64 = 0.1;
 
 /// The self-trade byte on market orders (`BOT_POPDEX_STP`): `cancel_maker` (the default)
 /// cancels the account's own resting order instead of trading with it; `none` leaves the
@@ -128,6 +132,14 @@ struct Held {
 }
 
 impl Held {
+    fn entry(&self) -> Entry {
+        Entry { qty: self.qty, avg_open: self.avg_open, open_fee: self.open_fee, leverage: self.leverage, margin: self.margin }
+    }
+
+    fn from_entry(e: &Entry) -> Self {
+        Self { qty: e.qty, avg_open: e.avg_open, open_fee: e.open_fee, leverage: e.leverage, margin: e.margin }
+    }
+
     /// What closing `filled` of it made, as PopDEX's own `netProfit` counts it: the price
     /// move, less the opening fees (in proportion) and the closing fees; and its return on
     /// the margin it opened with (PopDEX's `roi`: the opening value over the leverage).
@@ -294,6 +306,82 @@ impl PopdexLive {
     }
 }
 
+/// A market order always fills (or fails); `Resting` here would be a bug.
+fn filled_now(p: Placed) -> Result<Fill, String> {
+    match p {
+        Placed::Filled(f) => Ok(f),
+        Placed::Resting(_) => Err("a market order was left resting".into()),
+    }
+}
+
+/// `price` on the market's tick, up or down.
+fn on_tick(price: f64, tick: f64, up: bool) -> f64 {
+    if tick <= 0.0 {
+        return price;
+    }
+    let n = price / tick;
+    let n = if up { (n - 1e-9).ceil() } else { (n + 1e-9).floor() };
+    ((n * tick) * 1e10).round() / 1e10
+}
+
+/// A limit on the wrong side of the price by more than PopDEX's band is refused here, with
+/// the reason, rather than by PopDEX.
+fn within_band(price: f64, touch: f64, side: i8, name: &str) -> Result<(), String> {
+    let pct = LIMIT_BAND * 100.0;
+    if side > 0 && price > touch * (1.0 + LIMIT_BAND) {
+        return Err(format!("a buy limit on {name} can be at most {pct}% above the price, {touch}"));
+    }
+    if side < 0 && price < touch * (1.0 - LIMIT_BAND) {
+        return Err(format!("a sell limit on {name} can be at most {pct}% below the price, {touch}"));
+    }
+    Ok(())
+}
+
+/// An order id as PopDEX writes it (a string or a number).
+fn id_of(v: &Value) -> Option<u128> {
+    match v {
+        Value::String(s) => s.parse().ok(),
+        Value::Number(n) => n.as_u64().map(u128::from),
+        _ => None,
+    }
+}
+
+/// Where a resting order stands, from its row in the order history.
+fn state_from(o: &Value, r: &Resting) -> LimitState {
+    let side: i8 = if r.qty > 0.0 { 1 } else { -1 };
+    let status = o["status"].as_str().unwrap_or_default();
+    let fill = |f: Filled| {
+        let pnl = r.entry.as_ref().filter(|_| r.closing).map(|e| Held::from_entry(e).pnl(&f));
+        Fill { qty: f.qty, px: f.px, tx: None, confirmed: true, leverage: None, filled_at_ms: f.at_ms, pnl }
+    };
+    if status == "Filled" {
+        return LimitState::Filled(fill(filled_from(o, side)));
+    }
+    if matches!(status, "Cancelled" | "Rejected" | "Expired") || status.ends_with("Canceled") {
+        let reason = o["cancelReason"].as_str().filter(|s| !s.is_empty()).unwrap_or(status).to_string();
+        let partial = (num(&o["filledQty"]) > 0.0).then(|| fill(filled_from(o, side)));
+        return LimitState::Cancelled { reason, filled: partial };
+    }
+    LimitState::Open
+}
+
+/// Whether a cancel-all's receipt says PopDEX took it.
+fn cancel_outcome(receipt: &Value) -> Result<Option<u128>, String> {
+    match order_events(receipt).into_iter().find(|e| matches!(e, OrderEvent::AllCancelled { .. })) {
+        Some(OrderEvent::AllCancelled { succeeded: false, code, .. }) => Err(format!("PopDEX refused the cancel (code {code})")),
+        _ => Ok(None),
+    }
+}
+
+/// The timing line for a limit order, with where it ended up.
+fn log_placed(what: &str, symbol: &str, outcome: &Result<Placed, String>, t: &Stages) {
+    match outcome {
+        Ok(Placed::Resting(r)) => tracing::info!("PopDEX {what} {symbol}: {}; resting: order {} for {} at {}", t.line(), r.order_id, r.qty, r.price),
+        Ok(Placed::Filled(f)) => tracing::info!("PopDEX {what} {symbol}: {}; filled at once: {} at {}", t.line(), f.qty, f.px),
+        Err(e) => tracing::info!("PopDEX {what} {symbol} not done: {}; {e}", t.line()),
+    }
+}
+
 /// Why an order did not fill, for the reply: PopDEX's own reason (`cancelReason`), in words.
 /// Nothing filled, so no fee was taken.
 fn not_filled(status: &str, reason: &str, side: i8) -> String {
@@ -395,32 +483,83 @@ impl Venue for PopdexLive {
 
     async fn open(&self, market: &Market, side: i8, usd: f64, leverage: u32) -> Result<Fill, String> {
         let mut t = Stages::start();
-        let outcome = self.open_timed(market, side, usd, leverage, &mut t).await;
+        let outcome = self.open_timed(market, side, usd, leverage, None, &mut t).await.and_then(filled_now);
         self.log_stages("open", market.name(), &outcome, &t);
         outcome
     }
 
     async fn close(&self, market: &Market) -> Result<Fill, String> {
         let mut t = Stages::start();
-        let outcome = self.close_timed(market, &mut t).await;
+        let outcome = self.close_timed(market, None, &mut t).await.and_then(filled_now);
         self.log_stages("close", market.name(), &outcome, &t);
         outcome
+    }
+
+    fn price(&self, market: &Market) -> Option<(f64, f64)> {
+        let m = self.markets.get(market).ok()?;
+        self.prices.quote(&m.symbol, now_ms()).ok().map(|q| (q.bid, q.ask))
+    }
+
+    async fn open_limit(&self, market: &Market, side: i8, usd: f64, leverage: u32, price: f64) -> Result<Placed, String> {
+        let mut t = Stages::start();
+        let outcome = self.open_timed(market, side, usd, leverage, Some(price), &mut t).await;
+        log_placed("limit open", market.name(), &outcome, &t);
+        outcome
+    }
+
+    async fn close_limit(&self, market: &Market, price: f64) -> Result<Placed, String> {
+        let mut t = Stages::start();
+        let outcome = self.close_timed(market, Some(price), &mut t).await;
+        log_placed("limit close", market.name(), &outcome, &t);
+        outcome
+    }
+
+    async fn cancel_all(&self, market: &Market) -> Result<(), String> {
+        let m = self.markets.get(market)?;
+        let mut t = Stages::start();
+        let _one_at_a_time = self.ops.lock().await;
+        t.mark("turn");
+        let hash = self.submit(calls::cancel_all(self.account, m.symbol_id), "cancel", &mut t).await?;
+        let (checks, sent) = self.confirm(hash, cancel_outcome).await;
+        t.mark(confirmed("cancel", checks, &sent));
+        tracing::info!("PopDEX cancel {}: {}", market.name(), t.line());
+        sent.map(|_| ())
+    }
+
+    async fn open_order_ids(&self) -> Result<Vec<u128>, String> {
+        let v = self.rest.open_orders_quiet(self.account).await.map_err(|e| e.to_string())?;
+        Ok(v.as_array().into_iter().flatten().filter_map(|o| id_of(&o["orderId"])).collect())
+    }
+
+    async fn limit_outcome(&self, market: &Market, r: &Resting) -> Result<LimitState, String> {
+        let m = self.markets.get(market)?;
+        let v = self.rest.order_history_quiet(self.account, &m.symbol).await.map_err(|e| e.to_string())?;
+        let found = v.as_array().into_iter().flatten().find(|o| id_of(&o["orderId"]) == Some(r.order_id));
+        found.map(|o| state_from(o, r)).ok_or_else(|| "not in PopDEX's order history yet".into())
     }
 }
 
 impl PopdexLive {
-    async fn open_timed(&self, market: &Market, side: i8, usd: f64, leverage: u32, t: &mut Stages) -> Result<Fill, String> {
+    /// An open: a market order, or with `limit` a limit order at that price (filled at once
+    /// when it crosses the price, else resting).
+    async fn open_timed(&self, market: &Market, side: i8, usd: f64, leverage: u32, limit: Option<f64>, t: &mut Stages) -> Result<Placed, String> {
         let m = self.markets.get(market)?;
         let spec = self.markets.spec(market)?;
-        // the minimum after lot rounding, on the polled ticker; without one, on the amount
-        let px = match self.prices.quote(&m.symbol, now_ms()) {
-            Ok(q) => {
-                let px = q.touch(side);
+        let touch = self.prices.quote(&m.symbol, now_ms()).ok().map(|q| q.touch(side));
+        // a limit on the market's tick: a buy rounds down, a sell up (never a worse price)
+        let limit = limit.map(|p| on_tick(p, m.tick, side < 0));
+        if let (Some(price), Some(touch)) = (limit, touch) {
+            within_band(price, touch, side, market.name())?;
+        }
+        // the minimum after lot rounding, at the limit or on the polled ticker; without either,
+        // on the amount
+        let px = match limit.or(touch) {
+            Some(px) => {
                 check_notional(size(usd, px, m.lot).1, &spec, px, market.name())?;
                 px
             }
-            Err(_) if usd + 1e-9 < spec.min_notional => return Err(format!("the smallest {} trade is ${:.2}", market.name(), spec.min_notional)),
-            Err(_) => 0.0,
+            None if usd + 1e-9 < spec.min_notional => return Err(format!("the smallest {} trade is ${:.2}", market.name(), spec.min_notional)),
+            None => 0.0,
         };
         let _one_at_a_time = self.ops.lock().await;
         t.mark("turn");
@@ -441,7 +580,11 @@ impl PopdexLive {
             return Err(format!("no price for {} yet; try again in a moment", market.name()));
         }
         let qty = size(usd, px, m.lot).0;
-        let call = calls::market_order(self.account, &m.market_ref(), self.client_id()?, side, qty, SLIPPAGE, self.fee, self.stp).map_err(|e| e.to_string())?;
+        let call = match limit {
+            None => calls::market_order(self.account, &m.market_ref(), self.client_id()?, side, qty, SLIPPAGE, self.fee, self.stp),
+            Some(price) => calls::limit_order(self.account, &m.market_ref(), self.client_id()?, side, qty, price, false, self.fee, self.stp),
+        }
+        .map_err(|e| e.to_string())?;
         // A leverage change goes first and the order right behind it, without waiting for the
         // change's receipt: PopDEX takes an account's transactions in the order they arrive
         // (time-based nonces, each above the last), and the two receipts are awaited together.
@@ -487,12 +630,67 @@ impl PopdexLive {
             }
         };
         let sent = sent?;
+        if let Some(price) = limit {
+            return self.placed(&sent, side, qty, price, None, used, Some(used.unwrap_or(leverage)), t).await;
+        }
         let estimate = if px > 0.0 { f64::from(side) * size(usd, px, m.lot).0 } else { 0.0 };
         let f = self.fill(&sent, side, (estimate, px), t).await?;
-        Ok(Fill { qty: f.qty, px: f.px, tx: Some(sent.hash), confirmed: sent.confirmed, leverage: used, filled_at_ms: f.at_ms, pnl: None })
+        Ok(Placed::Filled(Fill { qty: f.qty, px: f.px, tx: Some(sent.hash), confirmed: sent.confirmed, leverage: used, filled_at_ms: f.at_ms, pnl: None }))
     }
 
-    async fn close_timed(&self, market: &Market, t: &mut Stages) -> Result<Fill, String> {
+    /// What became of a limit order just sent: filled at once, or resting on the book (one
+    /// read of its details, which PopDEX keeps for 30 s).
+    #[allow(clippy::too_many_arguments)]
+    async fn placed(
+        &self,
+        sent: &Sent,
+        side: i8,
+        qty: f64,
+        price: f64,
+        entry: Option<&Held>,
+        used: Option<u32>,
+        opens_at: Option<u32>,
+        t: &mut Stages,
+    ) -> Result<Placed, String> {
+        let Some(id) = sent.order_id else {
+            return Err("PopDEX has not confirmed the order yet; check it on PopDEX".into());
+        };
+        t.note(format!("order {id}"));
+        let read = self.rest.order(self.account, id).await;
+        t.mark("order read");
+        if let Ok(o) = &read {
+            let status = o["status"].as_str().unwrap_or_default();
+            if status == "Filled" {
+                let f = filled_from(o, side);
+                let pnl = entry.map(|h| h.pnl(&f));
+                return Ok(Placed::Filled(Fill {
+                    qty: f.qty,
+                    px: f.px,
+                    tx: Some(sent.hash.clone()),
+                    confirmed: true,
+                    leverage: used,
+                    filled_at_ms: f.at_ms,
+                    pnl,
+                }));
+            }
+            if (matches!(status, "Cancelled" | "Rejected" | "Expired") || status.ends_with("Canceled")) && num(&o["filledQty"]) <= 0.0 {
+                return Err(not_filled(status, o["cancelReason"].as_str().unwrap_or_default(), side));
+            }
+        }
+        Ok(Placed::Resting(Resting {
+            order_id: id,
+            qty: f64::from(side) * qty,
+            price,
+            placed_at_ms: sent.seen_ms,
+            closing: entry.is_some(),
+            leverage: opens_at,
+            entry: entry.map(Held::entry),
+        }))
+    }
+
+    /// A close: a reduce-only market order, or with `limit` a reduce-only limit at that price
+    /// (a take-profit close).
+    async fn close_timed(&self, market: &Market, limit: Option<f64>, t: &mut Stages) -> Result<Placed, String> {
         let m = self.markets.get(market)?;
         let _one_at_a_time = self.ops.lock().await;
         t.mark("turn");
@@ -504,13 +702,23 @@ impl PopdexLive {
         }
         let side: i8 = if held.qty > 0.0 { -1 } else { 1 };
         let px = self.prices.quote(&m.symbol, now_ms()).map(|q| q.touch(side)).unwrap_or(0.0);
+        if let Some(price) = limit {
+            let price = on_tick(price, m.tick, side < 0);
+            if px > 0.0 {
+                within_band(price, px, side, market.name())?;
+            }
+            let call = calls::limit_order(self.account, &m.market_ref(), self.client_id()?, side, held.qty.abs(), price, true, self.fee, self.stp)
+                .map_err(|e| e.to_string())?;
+            let sent = self.send(call, "order", t).await?;
+            return self.placed(&sent, side, held.qty.abs(), price, Some(&held), None, None, t).await;
+        }
         let call = calls::reduce_only_market(self.account, &m.market_ref(), self.client_id()?, side, held.qty.abs(), SLIPPAGE, self.fee, self.stp)
             .map_err(|e| e.to_string())?;
         let sent = self.send(call, "order", t).await?;
         let f = self.fill(&sent, side, (-held.qty, px), t).await?;
         // a PnL only from PopDEX's own fill: an estimate's price would make one up
         let pnl = f.exact.then(|| held.pnl(&f));
-        Ok(Fill { qty: f.qty, px: f.px, tx: Some(sent.hash), confirmed: sent.confirmed, leverage: None, filled_at_ms: f.at_ms, pnl })
+        Ok(Placed::Filled(Fill { qty: f.qty, px: f.px, tx: Some(sent.hash), confirmed: sent.confirmed, leverage: None, filled_at_ms: f.at_ms, pnl }))
     }
 }
 
@@ -548,6 +756,45 @@ mod tests {
         let short = Held { qty: -0.01, avg_open: 50_000.0, open_fee: -0.5, leverage: 1.0, margin: 500.0 };
         let bought = Filled { qty: 0.01, px: 50_500.0, at_ms: None, fee: 0.5, exact: true };
         assert!((short.pnl(&bought).usd - -6.0).abs() < 1e-9, "a short loses when the price rises, and both fees count");
+    }
+
+    #[test]
+    fn a_limit_sits_on_the_tick_and_inside_popdex_s_band() {
+        assert_eq!(on_tick(60_000.7, 1.0, false), 60_000.0, "a buy rounds down");
+        assert_eq!(on_tick(60_000.2, 1.0, true), 60_001.0, "a sell rounds up");
+        assert_eq!(on_tick(61.836, 0.001, false), 61.836, "already on the tick");
+        assert_eq!(on_tick(0.0123456, 0.000001, false), 0.012345);
+        assert!(within_band(65_000.0, 60_000.0, 1, "BTC").is_ok(), "a buy above the price fills at once, within the band");
+        assert!(within_band(30_000.0, 60_000.0, 1, "BTC").is_ok(), "a buy far below rests");
+        assert!(within_band(66_001.0, 60_000.0, 1, "BTC").unwrap_err().contains("at most 10% above"));
+        assert!(within_band(53_999.0, 60_000.0, -1, "BTC").unwrap_err().contains("at most 10% below"));
+        assert!(within_band(90_000.0, 60_000.0, -1, "BTC").is_ok(), "a sell far above rests");
+        assert_eq!((id_of(&json!("1243107303901626371")), id_of(&json!(42)), id_of(&json!(null))), (Some(1_243_107_303_901_626_371), Some(42), None));
+    }
+
+    #[test]
+    fn a_resting_order_s_outcome_from_the_history() {
+        let open = Resting { order_id: 7, qty: 0.0083, price: 60_000.0, placed_at_ms: 0, closing: false, leverage: Some(25), entry: None };
+        let filled = json!({"orderId": "7", "status": "Filled", "filledQty": "0.0083", "avgDealPrice": "60000", "updatedAt": "1796500000000", "feeDetail": [{"fee": "0.2"}], "builderFee": "0.5"});
+        match state_from(&filled, &open) {
+            LimitState::Filled(f) => assert_eq!((f.qty, f.px, f.filled_at_ms, f.pnl), (0.0083, 60_000.0, Some(1_796_500_000_000), None)),
+            other => panic!("{other:?}"),
+        }
+        let part = json!({"orderId": "7", "status": "Cancelled", "cancelReason": "UserRequest", "filledQty": "0.004", "avgDealPrice": "60000"});
+        match state_from(&part, &open) {
+            LimitState::Cancelled { reason, filled } => assert_eq!((reason.as_str(), filled.map(|f| f.qty)), ("UserRequest", Some(0.004))),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(state_from(&json!({"status": "New", "filledQty": "0"}), &open), LimitState::Open);
+        // a take-profit close gives its PnL, as a market close does
+        let entry = Entry { qty: 0.0414, avg_open: 48_266.0, open_fee: -2.637641, leverage: 5.0, margin: 398.4 };
+        let tp = Resting { order_id: 8, qty: -0.0414, price: 48_087.0, placed_at_ms: 0, closing: true, leverage: None, entry: Some(entry) };
+        let sold =
+            json!({"status": "Filled", "filledQty": "0.0414", "avgDealPrice": "48087.739130434784", "feeDetail": [{"fee": "0.6271"}], "builderFee": "2.0008"});
+        match state_from(&sold, &tp) {
+            LimitState::Filled(f) => assert!((f.pnl.unwrap().usd - -12.645541).abs() < 1e-6, "{:?}", f.pnl),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

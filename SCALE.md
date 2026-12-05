@@ -13,11 +13,11 @@ A mixed day, the same for every user count, so each table scales in a straight l
 
 | Assumption | Value |
 |---|---|
-| Trade posts per user per day (opens and closes, filled or refused) | 5 |
+| Trade posts per user per day (an open and a close count alike, so a round trip is 2; filled or refused) | 5 |
 | Other mentions per user per day (talk: read, no reply) | 1 |
-| Replies | one per trade post |
+| Replies | one per trade post (a resting limit order adds one more when it fills or ends) |
 | A burst | a big post makes 10% of users trade within the same minute |
-| PopDEX weight per trade | 11 (22 if a transaction send weighs 10; [LIMITS.md](LIMITS.md#popdex-request-budget)) |
+| PopDEX weight per trade | 12 on average: an open about 11, a close about 13 (about 22 if a transaction send weighs 10; [LIMITS.md](LIMITS.md#popdex-request-budget)) |
 | A trade's time from start to fill | about 1.5 s |
 | X prices | $0.005 a post read, $0.010 a reply ([LIMITS.md](LIMITS.md#x-api-prices-pay-per-use)) |
 
@@ -28,15 +28,15 @@ columns by 10; twice the trades a day doubles the rest.
 
 | Users | Trades a day | Replies per 15 min, average | Trades in a burst minute | PopDEX weight in that minute | Post reads a month | X cost a month | Stream rules |
 |---|---|---|---|---|---|---|---|
-| 10 | 50 | 0.5 | 1 | 11 | 1,800 | $24 | 1 |
-| 100 | 500 | 5 | 10 | 110 | 18,000 | $240 | 3 |
-| 1,000 | 5,000 | 52 | 100 | 1,100 | 180,000 | $2,400 | 30 |
-| 10,000 | 50,000 | 521 | 1,000 | 11,000 | 1,800,000 | $24,000 | 295 |
-| 100,000 | 500,000 | 5,208 | 10,000 | 110,000 | 18,000,000 | $240,000 | 2,942 |
-| 1,000,000 | 5,000,000 | 52,083 | 100,000 | 1,100,000 | 180,000,000 | $2,400,000 | 29,412 |
+| 10 | 50 | 0.5 | 1 | 12 | 1,800 | $24 | 1 |
+| 100 | 500 | 5 | 10 | 120 | 18,000 | $240 | 3 |
+| 1,000 | 5,000 | 52 | 100 | 1,200 | 180,000 | $2,400 | 30 |
+| 10,000 | 50,000 | 521 | 1,000 | 12,000 | 1,800,000 | $24,000 | 295 |
+| 100,000 | 500,000 | 5,208 | 10,000 | 120,000 | 18,000,000 | $240,000 | 2,942 |
+| 1,000,000 | 5,000,000 | 52,083 | 100,000 | 1,200,000 | 180,000,000 | $2,400,000 | 29,412 |
 
 How each column is worked out: trades a day = 5 x users; replies per 15 min = trades a day / 96;
-burst = 10% of users; weight = burst x 11; post reads a month = 6 x users x 30; X cost =
+burst = 10% of users; weight = burst x 12; post reads a month = 6 x users x 30; X cost =
 post reads x $0.005 + 150 replies a user a month x $0.010 (so $2.40 a user a month); stream rules
 = users / 34, rounded up.
 
@@ -52,12 +52,50 @@ Each cell is the share of the limit used, or how many times over it. Limits from
 | [Post reads: 3,000,000 a month](LIMITS.md#x-api-reading-posts) | 0.06% | 0.6% | 6% | 60% | 6x over | 60x over |
 | [Stream rules: 1,000 (about 34,000 users)](LIMITS.md#x-api-reading-posts) | 0.1% | 0.3% | 3% | 30% | 2.9x over | 29x over |
 | [Stream: 250 posts a second](LIMITS.md#x-api-reading-posts), a burst | 0.007% | 0.07% | 0.7% | 7% | 67% | 6.7x over |
-| [PopDEX: 1,140 weight a minute for trades](LIMITS.md#popdex-request-budget), a burst | 1% | 10% | **96%** (1.9x over at weight 22) | 9.6x over | 96x over | 965x over |
+| [PopDEX: 1,140 weight a minute for trades](LIMITS.md#popdex-request-budget), a burst | 1% | 11% | **105%**, just over (1.9x at weight 22) | 10.5x over | 105x over | 1,053x over |
 | [PINS: 32 workers](LIMITS.md#pins-itself), a burst | 0.08% | 0.8% | 8% | 78% | 7.8x over | 78x over |
 | [PopDEX: 10,000 writes per account](LIMITS.md#popdex-orders-and-accounts) | 5 a day each: about 2,000 days to use the base quota, at any size | | | | | |
 
-The first wall is the reply limit, at about 1,000 users in a burst; the trades themselves run
-until PopDEX's budget, at the same size. Reading posts lasts the longest.
+The first walls are the reply limit and PopDEX's budget, both at about 1,000 users in a burst.
+Reading posts lasts the longest.
+
+## The most PINS handles today
+
+The same limits, read the other way: how many trades the current setup carries, spread evenly
+over the day. A trade is an open or a close; a round trip (open, then close) is two.
+
+| Limit (LIMITS.md) | Trades a day | A week | A month (30 days) |
+|---|---|---|---|
+| [X replies: 100 per 15 min](LIMITS.md#x-api-replies-writes), one per trade | **9,600** | 67,200 | 288,000 |
+| [X post reads: 3,000,000 a month](LIMITS.md#x-api-reading-posts), 5 of every 6 posts a trade | 83,300 | 583,000 | 2,500,000 |
+| [PopDEX: 1,140 weight a minute](LIMITS.md#popdex-request-budget), 12 a trade | 136,800 | 957,600 | 4,104,000 |
+| The same, 22 a trade | 74,600 | 522,000 | 2,239,000 |
+| [PINS: 32 workers](LIMITS.md#pins-itself), 1.5 s a trade | about 1,840,000 | | |
+
+| Case | Trades a day / a week / a month | Round trips a day | Users active a day, 5 trades each |
+|---|---|---|---|
+| **Today: every trade gets a reply** | **9,600 / 67,200 / 288,000** | 4,800 | **about 1,900** |
+| Without the reply limit (X Enterprise) | 74,600 to 83,300 / 522,000 to 583,000 / 2.2 to 2.5 million | 37,300 to 41,700 | about 15,000 to 16,700 |
+
+- The stream follows at most about 34,000 registered users (1,000 rules), whatever they trade.
+- These are even days. In a burst the ceilings are about 95 trades a minute (PopDEX) and 100
+  replies in any 15 minutes, so a news-heavy day carries less.
+- Daily capacity does not add up over a week for the same people. If each person trades on 2
+  days a week, the 1,900 a day serves about 6,700 different people a week.
+
+## Limit orders
+
+A resting limit adds a second reply and the watcher's reads. Neither changes the tables
+above while limits are a small share of trades, but both grow with them:
+
+- **Replies:** each limit that rests costs 2 replies in all. If a share `L` of trades are
+  resting limits, every reply column above grows by `L`: at 25%, today's 9,600 replies a day
+  carry about 7,700 trades.
+- **The watcher:** one account per 2 s, about 30 a minute. With `A` accounts holding resting
+  orders that are all due, each is checked about every `A x 2` seconds: 100 such accounts,
+  about every 3 minutes; 1,000, about every 33 minutes. The fill itself is never late (PopDEX
+  fills it); only its reply waits. A faster watcher needs PopDEX budget: about 5 weight per
+  account check.
 
 ## What each size needs
 
@@ -67,8 +105,9 @@ until PopDEX's budget, at the same size. Reading posts lasts the longest.
 - Replies: a burst minute uses @pinsbot's whole 15-minute allowance. Re-queue replies X refuses
   with 429 and send them after the reset (pending; LIMITS.md), or they are lost. They then arrive
   up to 15 minutes late; the trades are not delayed.
-- PopDEX: a burst reaches 96% of the IP's budget (over it if a send weighs 10). Ask PopDEX for a
-  higher limit, or send from a second IP.
+- PopDEX: a burst goes just over the IP's budget (105%; 1.9 times if a send weighs 10): trades
+  wait up to 5 s for it, and some may be refused. Ask PopDEX for a higher limit, or send from a
+  second IP.
 - Alerts on 429s from X and PopDEX.
 - X: about $2,400 a month.
 

@@ -648,6 +648,7 @@ async fn rig_full(mode: ExecMode, venue: Option<Arc<dyn Venue>>, balance: f64, a
         since: Mutex::new(Since::Time(now_secs() - 600)),
         resume_at_ms: Mutex::new(0),
         lanes: Default::default(),
+        watch: bot::watch::Watch::default().with_tick(Duration::from_millis(50)),
     });
     (app, s)
 }
@@ -682,9 +683,103 @@ fn replies(s: &S) -> Vec<(String, String)> {
     s.lock().unwrap().replies.clone()
 }
 
-/// A reply without its timing line, which differs on every run (the post-to-fill time).
+/// A reply without its timing lines, which differ on every run (post to fill, post to order).
 fn card(t: &str) -> String {
-    t.lines().filter(|l| !l.starts_with("⚡ Post to fill: ")).collect::<Vec<_>>().join("\n")
+    t.lines().filter(|l| !l.starts_with("⚡ Post to ") && !l.starts_with("⏱ Post to fill: ")).collect::<Vec<_>>().join("\n")
+}
+
+/// Waits until X has `n` replies (the limit watcher answers on its own time).
+async fn replies_reach(s: &S, n: usize) -> Vec<(String, String)> {
+    for _ in 0..100 {
+        if replies(s).len() >= n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    replies(s)
+}
+
+/// A paper PopDEX venue on a price book the test can move.
+fn paper_on(book: &PriceBook) -> Arc<dyn Venue> {
+    Arc::new(Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(popdex_markets()), book.clone(), 1_000.0))
+}
+
+#[tokio::test]
+async fn a_limit_rests_then_fills_and_the_watcher_replies() {
+    let claims = temp("limitfill");
+    let book = prices();
+    let (app, s) = rig_with(Some(paper_on(&book)), 1_000.0, &[ANA], &claims).await;
+    add(&s, 1, ANA, "@pinbot long btc 500$ limit 59000", 1);
+    assert_eq!(app.poll_once().await, 1);
+    let placed = replies(&s)[0].1.clone();
+    assert_eq!(
+        card(&placed),
+        "📌 Limit long BTC · 1x\n💵 Size: $500.00\n🎯 Buy 0.0084 BTC at 59,000.00\n⏳ On the book; a reply follows here when it fills\n🏦 PopDEX paper"
+    );
+    assert!(placed.contains("\n⚡ Post to order: "), "{placed}");
+    assert_eq!(app.watch.len(), 1, "handed to the watcher");
+    // nothing while the price stays above the limit
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(replies(&s).len(), 1);
+    // the price comes down to it: the watcher sees it, the order fills, the reply follows
+    book.set("BTCUSDT", 58_980.0, 58_990.0, bot_popdex::ws::now_ms());
+    let r = replies_reach(&s, 2).await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r[1].0, r[0].0, "under the same post");
+    assert_eq!(card(&r[1].1), "✅ Limit filled: Long BTC · 1x\n🎯 Bought 0.0084 BTC at 59,000.00\n🏦 PopDEX paper");
+    assert!(r[1].1.contains("\n⏱ Post to fill: "), "{}", r[1].1);
+    assert!(app.watch.is_empty(), "no longer followed");
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+async fn cancel_lets_the_orders_go_without_a_word_more() {
+    let claims = temp("limitcancel");
+    let book = prices();
+    let (app, s) = rig_with(Some(paper_on(&book)), 1_000.0, &[ANA], &claims).await;
+    add(&s, 1, ANA, "@pinbot short eth 100$ limit 3200", 2);
+    add(&s, 2, ANA, "@pinbot cancel eth", 1);
+    assert_eq!(app.poll_once().await, 2);
+    let r = replies(&s);
+    assert!(card(&r[0].1).starts_with("📌 Limit short ETH · 1x\n💵 Size: $100.00\n🎯 Sell 0.031 ETH at 3,200.00"), "{}", r[0].1);
+    assert_eq!(r[1].1, "🗑 Cancelled your open ETH orders\n🏦 PopDEX paper");
+    assert!(app.watch.is_empty());
+    // the price passes the old limit: nothing more is said
+    book.set("ETHUSDT", 3_300.0, 3_301.0, bot_popdex::ws::now_ms());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(replies(&s).len(), 2);
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+async fn a_take_profit_close_fills_with_its_pnl() {
+    let claims = temp("limittp");
+    let book = prices();
+    let (app, s) = rig_with(Some(paper_on(&book)), 1_000.0, &[ANA], &claims).await;
+    add(&s, 1, ANA, "@pinbot long btc 100$ 2x", 2);
+    add(&s, 2, ANA, "@pinbot close btc limit 61000", 1);
+    assert_eq!(app.poll_once().await, 2);
+    let r = replies(&s);
+    assert_eq!(card(&r[1].1), "📌 Limit close: BTC long\n🎯 Sell 0.0016 BTC at 61,000.00\n⏳ On the book; a reply follows here when it fills\n🏦 PopDEX paper");
+    book.set("BTCUSDT", 61_000.0, 61_010.0, bot_popdex::ws::now_ms());
+    let r = replies_reach(&s, 3).await;
+    assert_eq!(card(&r[2].1), "✅ Limit filled: closed BTC long\n🎯 Sold 0.0016 BTC at 61,000.00\n📈 PnL: +$1.58 · ROE +3.30%\n🏦 PopDEX paper");
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+async fn a_limit_through_the_price_fills_at_once() {
+    let claims = temp("limitnow");
+    let book = prices();
+    let (app, s) = rig_with(Some(paper_on(&book)), 1_000.0, &[ANA], &claims).await;
+    add(&s, 1, ANA, "@pinbot long btc 100$ limit 61000", 1);
+    assert_eq!(app.poll_once().await, 1);
+    assert_eq!(
+        card(&replies(&s)[0].1),
+        "🟢 Long BTC · 1x\n💵 Size: $100.00\n🎯 Bought 0.0016 BTC at 60,010.00\n📝 Limit 61,000.00 was through the price: filled at once\n🏦 PopDEX paper"
+    );
+    assert!(app.watch.is_empty(), "nothing to follow");
+    let _ = std::fs::remove_file(&claims);
 }
 
 fn temp(name: &str) -> std::path::PathBuf {

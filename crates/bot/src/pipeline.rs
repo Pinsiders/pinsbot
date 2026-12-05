@@ -26,13 +26,15 @@ use tracing::Instrument;
 use crate::accounts::Accounts;
 use crate::command::{Action, parse};
 use crate::lanes::{Lanes, Queues};
+use crate::markets::Market;
 use crate::mentions::{MentionRef, snowflake_ms};
 use crate::onboarding::Onboarding;
 use crate::reply::Replier;
 use crate::resolve::{Resolver, Size, sizing};
 use crate::stages::Stages;
 use crate::state::ClaimLog;
-use crate::venues::Fill;
+use crate::venues::{Fill, LimitState, Placed, Pnl, Resting};
+use crate::watch::{RETRY_MS, Watch, Watched, backup_interval_ms, distance, reached};
 use crate::xapi::{Since, XApi, XError};
 
 /// Pages of 100 read per poll at most.
@@ -87,8 +89,22 @@ enum Traded {
     Skipped,
     /// Claimed, with nothing to answer.
     Silent,
-    /// Executed (or refused with a reason): the reply to send.
-    Done { text: String, exclude: Vec<String>, checks: Duration, execute: Duration, fast: bool },
+    /// Executed (or refused with a reason): the reply to send, and a limit order left on the
+    /// book for the watcher.
+    Done { text: String, exclude: Vec<String>, checks: Duration, execute: Duration, fast: bool, watch: Option<Box<Watched>> },
+}
+
+/// What the trade step did: the reply, and a limit order left on the book.
+pub struct Executed {
+    pub text: String,
+    /// (the order, its market, the venue's label)
+    pub resting: Option<(Resting, String, &'static str)>,
+}
+
+impl From<String> for Executed {
+    fn from(text: String) -> Self {
+        Self { text, resting: None }
+    }
 }
 
 enum Work {
@@ -143,6 +159,8 @@ pub struct App {
     pub resume_at_ms: Mutex<i64>,
     /// The trade queue and the reply queue, over all posts and all people.
     pub lanes: Lanes<TradeJob, ReplyJob>,
+    /// The limit orders on the book that the watcher follows (`watch.rs`).
+    pub watch: Watch,
 }
 
 fn qty_words(q: f64) -> String {
@@ -192,10 +210,30 @@ fn signed_usd(v: f64) -> String {
     }
 }
 
-/// 5.83 s, or 1 min 05 s
+/// 5.83 s, 1 min 05 s, 2 h 13 min, 1 d 4 h: a limit can take long to fill
 fn duration_words(ms: i64) -> String {
     let ms = ms.max(0);
-    if ms < 60_000 { format!("{:.2} s", ms as f64 / 1000.0) } else { format!("{} min {:02} s", ms / 60_000, ms % 60_000 / 1000) }
+    if ms < 60_000 {
+        format!("{:.2} s", ms as f64 / 1000.0)
+    } else if ms < 3_600_000 {
+        format!("{} min {:02} s", ms / 60_000, ms % 60_000 / 1000)
+    } else if ms < 86_400_000 {
+        format!("{} h {} min", ms / 3_600_000, ms % 3_600_000 / 60_000)
+    } else {
+        format!("{} d {} h", ms / 86_400_000, ms % 86_400_000 / 3_600_000)
+    }
+}
+
+/// 📈 PnL: +$3.64 · ROE +7.28%
+fn pnl_line(p: &Pnl) -> String {
+    let trend = if p.usd < 0.0 { "📉" } else { "📈" };
+    let mut line = format!("\n{trend} PnL: {}", signed_usd(p.usd));
+    if let Some(roe) = p.roe_pct {
+        // two places under 10%, so a small move never reads as 0.0%
+        let places = if roe.abs() < 10.0 { 2 } else { 1 };
+        line.push_str(&format!(" · ROE {}{roe:.places$}%", if roe < 0.0 { "" } else { "+" }));
+    }
+    line
 }
 
 /// The first letter in capitals, for a line of its own.
@@ -232,18 +270,78 @@ fn closed_reply(f: &Fill, venue: &str, name: &str, posted_ms: Option<i64>) -> St
     let (was, verb) = if f.qty < 0.0 { ("long", "Sold") } else { ("short", "Bought") };
     let approx = if f.confirmed { "" } else { "~" };
     let mut r = format!("✅ Closed {name} {was}\n🎯 {verb} {} {name} at {approx}{}", qty_words(f.qty), price_words(f.px));
-    if let Some(p) = f.pnl {
-        let trend = if p.usd < 0.0 { "📉" } else { "📈" };
-        r.push_str(&format!("\n{trend} PnL: {}", signed_usd(p.usd)));
-        if let Some(roe) = p.roe_pct {
-            // two places under 10%, so a small move never reads as 0.0%
-            let places = if roe.abs() < 10.0 { 2 } else { 1 };
-            r.push_str(&format!(" · ROE {}{roe:.places$}%", if roe < 0.0 { "" } else { "+" }));
-        }
+    if let Some(p) = &f.pnl {
+        r.push_str(&pnl_line(p));
     }
     r.push_str(&timing_line(f, posted_ms, venue));
     r.push_str(&format!("\n🏦 {venue}"));
     r
+}
+
+/// The reply to a limit order put on the book: what waits, and that a reply follows its fill.
+fn limit_placed_reply(r: &Resting, venue: &str, name: &str, usd: Option<f64>, notes: &[String], posted_ms: Option<i64>) -> String {
+    let buy = r.qty > 0.0;
+    let verb = if buy { "Buy" } else { "Sell" };
+    let order = format!("🎯 {verb} {} {name} at {}", qty_words(r.qty), price_words(r.price));
+    let mut out = if r.closing {
+        format!("📌 Limit close: {name} {}\n{order}", if buy { "short" } else { "long" })
+    } else {
+        let size = usd.unwrap_or(r.qty.abs() * r.price);
+        format!("📌 Limit {} {name} · {}x\n💵 Size: ${}\n{order}", if buy { "long" } else { "short" }, r.leverage.unwrap_or(1), with_commas(size, 2))
+    };
+    for n in notes {
+        out.push_str(&format!("\n📝 {n}"));
+    }
+    out.push_str("\n⏳ On the book; a reply follows here when it fills");
+    if let Some(posted) = posted_ms {
+        out.push_str(&format!("\n⚡ Post to order: {}", duration_words(r.placed_at_ms - posted)));
+    }
+    out.push_str(&format!("\n🏦 {venue}"));
+    out
+}
+
+/// The watcher's reply when a limit order filled.
+fn limit_filled_reply(w: &Watched, f: &Fill) -> String {
+    let name = &w.market;
+    let buy = f.qty > 0.0;
+    let head = if w.resting.closing {
+        format!("✅ Limit filled: closed {name} {}", if buy { "short" } else { "long" })
+    } else {
+        format!("✅ Limit filled: {} {name} · {}x", if buy { "Long" } else { "Short" }, w.resting.leverage.unwrap_or(1))
+    };
+    let mut out = format!("{head}\n🎯 {} {} {name} at {}", if buy { "Bought" } else { "Sold" }, qty_words(f.qty), price_words(f.px));
+    if let Some(p) = &f.pnl {
+        out.push_str(&pnl_line(p));
+    }
+    if let (Some(at), Some(posted)) = (f.filled_at_ms, w.posted_ms) {
+        out.push_str(&format!("\n⏱ Post to fill: {}", duration_words(at - posted)));
+    }
+    out.push_str(&format!("\n🏦 {}", w.venue));
+    out
+}
+
+/// The watcher's reply when a limit order ended without filling in full.
+fn limit_ended_reply(w: &Watched, reason: &str, filled: Option<&Fill>) -> String {
+    let r = &w.resting;
+    let what = if r.closing {
+        "close"
+    } else if r.qty > 0.0 {
+        "long"
+    } else {
+        "short"
+    };
+    let mut out = format!("⚪ Limit ended: {what} {} at {}\n📝 {} cancelled it ({reason})", w.market, price_words(r.price), w.venue);
+    if let Some(f) = filled {
+        let verb = if f.qty > 0.0 { "Bought" } else { "Sold" };
+        out.push_str(&format!("\n🎯 {verb} {} of {} {} at {} before that", qty_words(f.qty), qty_words(r.qty), w.market, price_words(f.px)));
+    }
+    out.push_str(&format!("\n🏦 {}", w.venue));
+    out
+}
+
+/// The reply to `cancel <market>`.
+fn cancelled_reply(name: &str, venue: &str) -> String {
+    format!("🗑 Cancelled your open {name} orders\n🏦 {venue}")
 }
 
 /// The reply when nothing was executed: the reason, and how to write it when that helps.
@@ -283,15 +381,122 @@ impl App {
         rx
     }
 
-    /// The workers, once: [`WORKERS`] shared by the two queues and one for replies only.
-    fn start_workers(self: &Arc<Self>) {
+    /// The workers, once: [`WORKERS`] shared by the two queues, one for replies only, and the
+    /// limit watcher. Start-up calls it too, so orders kept from before a restart are followed.
+    pub fn start_workers(self: &Arc<Self>) {
         let app = self.clone();
         self.lanes.started.call_once(move || {
             for _ in 0..WORKERS {
                 tokio::spawn(app.clone().worker());
             }
-            tokio::spawn(app.reply_worker());
+            tokio::spawn(app.clone().reply_worker());
+            tokio::spawn(app.watcher());
         });
+    }
+
+    /// The limit watcher (`watch.rs`): each tick, the orders the price reached or whose timer
+    /// ran out, one account per tick through background reads; the news goes to the reply
+    /// queue. It never takes a trade worker.
+    async fn watcher(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(self.watch.tick());
+        // after a slow check, the next tick waits its turn: no burst of checks to catch up
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if self.watch.is_empty() {
+                continue;
+            }
+            let now = bot_popdex::ws::now_ms();
+            for w in self.watch.expire(now) {
+                tracing::info!("limit order {} of {} followed for 7 days: left on {}", w.resting.order_id, w.author_id, w.venue);
+            }
+            let due: Vec<Watched> = self
+                .watch
+                .all()
+                .into_iter()
+                .filter(|w| {
+                    let price = self.accounts.pick(&w.author_id, None, now).ok().and_then(|v| v.price(&Market::new(&w.market)));
+                    w.due(now, price)
+                })
+                .collect();
+            // one account per tick: the one checked longest ago
+            let Some(author) = due.iter().min_by_key(|w| w.checked_ms).map(|w| w.author_id.clone()) else { continue };
+            let mine: Vec<Watched> = due.into_iter().filter(|w| w.author_id == author).collect();
+            self.check_limits(&author, mine, now).await;
+        }
+    }
+
+    /// One account's due orders: the open list once, then how each one that left it ended.
+    async fn check_limits(&self, author: &str, orders: Vec<Watched>, now: i64) {
+        let venue = match self.accounts.pick(author, None, now) {
+            Ok(v) => v,
+            Err(e) => {
+                for w in &orders {
+                    self.watch.remove(w.resting.order_id);
+                }
+                tracing::warn!("stopped following {} limit order(s) of {author}: {e}", orders.len());
+                return;
+            }
+        };
+        let open = match venue.open_order_ids().await {
+            Ok(ids) => ids,
+            Err(e) => {
+                // the budget was hot or the read failed: try again a little later
+                for w in &orders {
+                    self.watch.checked(w.resting.order_id, now, now + RETRY_MS, false);
+                }
+                tracing::debug!("limit check for {author} put off: {e}");
+                return;
+            }
+        };
+        for w in orders {
+            let id = w.resting.order_id;
+            let market = Market::new(&w.market);
+            let price = venue.price(&market);
+            let at_limit = price.is_some_and(|(bid, ask)| reached(&w.resting, bid, ask));
+            if open.contains(&id) {
+                let away = price.map_or(0.0, |(bid, ask)| distance(&w.resting, bid, ask));
+                self.watch.checked(id, now, now + backup_interval_ms(away), at_limit);
+                continue;
+            }
+            match venue.limit_outcome(&market, &w.resting).await {
+                Ok(LimitState::Filled(f)) => {
+                    // a fill is always told, even if a cancel came in meanwhile
+                    self.watch.take(id);
+                    tracing::info!("limit order {id} of {author} filled: {} at {}", f.qty, f.px);
+                    self.queue_reply(&w, limit_filled_reply(&w, &f));
+                }
+                Ok(LimitState::Cancelled { reason, filled }) => {
+                    tracing::info!("limit order {id} of {author} ended: {reason}");
+                    // not when the user's own `cancel` let it go meanwhile: they have their reply
+                    if self.watch.take(id).is_some() {
+                        self.queue_reply(&w, limit_ended_reply(&w, &reason, filled.as_ref()));
+                    }
+                }
+                Ok(LimitState::Open) | Err(_) => self.watch.checked(id, now, now + RETRY_MS, at_limit),
+            }
+        }
+    }
+
+    /// Puts a watcher's reply on the reply queue, under the post that placed the order.
+    fn queue_reply(&self, w: &Watched, text: String) {
+        let m = MentionRef { id: w.post_id.clone(), author_id: w.author_id.clone(), ..Default::default() };
+        let now = Instant::now();
+        let r = ReplyJob {
+            m,
+            text,
+            exclude: w.exclude.clone(),
+            queued: now,
+            executed: now,
+            waited: Duration::ZERO,
+            checks: Duration::ZERO,
+            execute: Duration::ZERO,
+            fast: true,
+            done: None,
+        };
+        self.queues().push_reply(&w.author_id, r);
+        self.lanes.reply.notify_one();
+        self.lanes.work.notify_one();
     }
 
     /// A shared worker: the earliest-posted trade it may run, else a reply, else it waits.
@@ -357,7 +562,7 @@ impl App {
                     let _ = d.send(Some(String::new()));
                 }
             }
-            Traded::Done { text, exclude, checks, execute, fast } => {
+            Traded::Done { text, exclude, checks, execute, fast, watch } => {
                 tracing::info!(
                     "mention {} executed: waited {} ms for a worker, {} ms in all; reply queued",
                     job.m.id,
@@ -368,6 +573,11 @@ impl App {
                 self.queues().push_reply(&author, r);
                 self.lanes.reply.notify_one();
                 self.lanes.work.notify_one();
+                // a limit left on the book: the watcher follows it from here
+                if let Some(w) = watch {
+                    tracing::info!("limit order {} of {} on {}: followed until it fills", w.resting.order_id, w.author_id, w.market);
+                    self.watch.add(*w);
+                }
             }
         }
     }
@@ -583,10 +793,26 @@ impl App {
         // a linked account that cannot trade on the venue it asked for gets the reason
         let checks = started.elapsed();
         // the venue's own timing lines carry the post's id through this span
-        let text = self.execute(&m.author_id, &text, snowflake_ms(&m.id)).instrument(tracing::info_span!("mention", id = %m.id)).await;
+        let posted_ms = snowflake_ms(&m.id);
+        let done = self.execute(&m.author_id, &text, posted_ms).instrument(tracing::info_span!("mention", id = %m.id)).await;
         let execute = started.elapsed() - checks;
         let exclude: Vec<String> = m.others.iter().filter(|id| **id != self.bot_user_id).cloned().collect();
-        Traded::Done { text, exclude, checks, execute, fast }
+        let now = bot_popdex::ws::now_ms();
+        let watch = done.resting.map(|(resting, market, venue)| {
+            Box::new(Watched {
+                post_id: m.id.clone(),
+                author_id: m.author_id.clone(),
+                exclude: exclude.clone(),
+                market,
+                venue: venue.into(),
+                posted_ms,
+                next_check_ms: now + backup_interval_ms(0.05),
+                checked_ms: now,
+                reached_checked_ms: 0,
+                resting,
+            })
+        });
+        Traded::Done { text: done.text, exclude, checks, execute, fast, watch }
     }
 
     /// Records a strike for a command the bot could not read, once per post (the claim log
@@ -615,43 +841,70 @@ impl App {
 
     /// Parse, resolve and execute on the author's venue for it; always returns the reply text.
     /// Logs how long each stage took.
-    pub async fn execute(&self, author_id: &str, text: &str, posted_ms: Option<i64>) -> String {
+    pub async fn execute(&self, author_id: &str, text: &str, posted_ms: Option<i64>) -> Executed {
         let mut t = Stages::start();
-        let reply = self.execute_timed(author_id, text, posted_ms, &mut t).await;
+        let done = self.execute_timed(author_id, text, posted_ms, &mut t).await;
         tracing::info!("trade: {}", t.line());
-        reply
+        done
     }
 
-    async fn execute_timed(&self, author_id: &str, text: &str, posted_ms: Option<i64>, t: &mut Stages) -> String {
+    async fn execute_timed(&self, author_id: &str, text: &str, posted_ms: Option<i64>, t: &mut Stages) -> Executed {
         let parsed = parse(text, self.accounts.catalog());
         let intent = self.resolver.intent(parsed, text).await;
         t.mark("command read");
         let intent = match intent {
             Ok(i) => i,
-            Err(why) => return not_executed(&why, Some("long btc 10$ 2x")),
+            Err(why) => return not_executed(&why, Some("long btc 10$ 2x")).into(),
         };
         if !intent.from_model.is_empty() {
             tracing::info!("model supplied {:?} for {text:?}", intent.from_model);
         }
         let venue = match self.accounts.pick(author_id, intent.exchange, bot_popdex::ws::now_ms()) {
             Ok(v) => v,
-            Err(why) => return not_executed(&why, None),
+            Err(why) => return not_executed(&why, None).into(),
         };
         let spec = match venue.spec(&intent.market) {
             Ok(s) => s,
-            Err(why) => return not_executed(&why, None),
+            Err(why) => return not_executed(&why, None).into(),
         };
         let label = venue.label();
         let name = intent.market.name();
         match intent.action {
-            Action::Close => {
-                let closed = venue.close(&intent.market).await;
-                t.mark(format!("{label} close"));
-                match closed {
-                    Ok(f) => closed_reply(&f, label, name, posted_ms),
-                    Err(e) => refused(author_id, &e),
+            Action::Cancel => {
+                let cancelled = venue.cancel_all(&intent.market).await;
+                t.mark(format!("{label} cancel"));
+                match cancelled {
+                    Ok(()) => {
+                        // the orders cancelled need no reply of their own
+                        let n = self.watch.drop_market(author_id, name);
+                        tracing::info!("{author_id} cancelled their {name} orders; {n} followed order(s) let go");
+                        cancelled_reply(name, label).into()
+                    }
+                    Err(e) => refused(author_id, &e).into(),
                 }
             }
+            Action::Close => match intent.limit {
+                None => {
+                    let closed = venue.close(&intent.market).await;
+                    t.mark(format!("{label} close"));
+                    match closed {
+                        Ok(f) => closed_reply(&f, label, name, posted_ms).into(),
+                        Err(e) => refused(author_id, &e).into(),
+                    }
+                }
+                Some(price) => {
+                    let placed = venue.close_limit(&intent.market, price).await;
+                    t.mark(format!("{label} limit close"));
+                    match placed {
+                        Ok(Placed::Filled(f)) => closed_reply(&f, label, name, posted_ms).into(),
+                        Ok(Placed::Resting(r)) => {
+                            let text = limit_placed_reply(&r, label, name, None, &[], posted_ms);
+                            Executed { text, resting: Some((r, name.to_string(), label)) }
+                        }
+                        Err(e) => refused(author_id, &e).into(),
+                    }
+                }
+            },
             side_action => {
                 let size = Size::of(intent.usd, intent.pct);
                 let available = if !size.needs_balance(intent.leverage) {
@@ -662,12 +915,12 @@ impl App {
                     t.mark("balance and leverage read");
                     match balance {
                         Ok(a) => a,
-                        Err(e) => return not_executed(&format!("could not read the balance ({e})"), None),
+                        Err(e) => return not_executed(&format!("could not read the balance ({e})"), None).into(),
                     }
                 };
                 let s = match sizing(size, intent.leverage, available, spec.max_leverage, self.fee_room) {
                     Ok(s) => s,
-                    Err(why) => return not_executed(&why, None),
+                    Err(why) => return not_executed(&why, None).into(),
                 };
                 let side: i8 = if side_action == Action::Long { 1 } else { -1 };
                 let mut notes = Vec::new();
@@ -678,6 +931,21 @@ impl App {
                     notes.push(format!("Cut from ${} to fit your ${} balance", with_commas(intent.usd.unwrap_or_default(), 2), with_commas(available, 2)));
                 } else if s.implied {
                     notes.push(format!("Larger than your balance, so {}x", s.leverage));
+                }
+                if let Some(price) = intent.limit {
+                    let placed = venue.open_limit(&intent.market, side, s.usd, s.leverage, price).await;
+                    t.mark(format!("{label} limit open"));
+                    return match placed {
+                        Ok(Placed::Resting(r)) => {
+                            let text = limit_placed_reply(&r, label, name, Some(s.usd), &notes, posted_ms);
+                            Executed { text, resting: Some((r, name.to_string(), label)) }
+                        }
+                        Ok(Placed::Filled(f)) => {
+                            notes.push(format!("Limit {} was through the price: filled at once", price_words(price)));
+                            opened_reply(&f, label, name, s.usd, f.leverage.unwrap_or(s.leverage), &notes, posted_ms).into()
+                        }
+                        Err(e) => refused(author_id, &e).into(),
+                    };
                 }
                 let opened = venue.open(&intent.market, side, s.usd, s.leverage).await;
                 t.mark(format!("{label} open"));
@@ -695,9 +963,9 @@ impl App {
                             }
                             _ => s.leverage,
                         };
-                        opened_reply(&f, label, name, s.usd, leverage, &notes, posted_ms)
+                        opened_reply(&f, label, name, s.usd, leverage, &notes, posted_ms).into()
                     }
-                    Err(e) => refused(author_id, &e),
+                    Err(e) => refused(author_id, &e).into(),
                 }
             }
         }
@@ -767,6 +1035,36 @@ mod tests {
             closed_reply(&loss, "PopDEX", "BTC", Some(10_000))
                 .contains("✅ Closed BTC short\n🎯 Bought 0.01 BTC at 50,500.00\n📉 PnL: -$6.00 · ROE -1.20%\n⚡ Post to fill: 6.00 s")
         );
+    }
+
+    #[test]
+    fn a_limit_s_replies_one_line_each() {
+        assert_eq!((duration_words(2 * 3_600_000 + 13 * 60_000), duration_words(26 * 3_600_000)), ("2 h 13 min".into(), "1 d 2 h".into()));
+        let r = Resting { order_id: 7, qty: 0.0084, price: 59_000.0, placed_at_ms: 14_900, closing: false, leverage: Some(25), entry: None };
+        assert_eq!(
+            limit_placed_reply(&r, "PopDEX", "BTC", Some(500.0), &[], Some(10_000)),
+            "📌 Limit long BTC · 25x\n💵 Size: $500.00\n🎯 Buy 0.0084 BTC at 59,000.00\n⏳ On the book; a reply follows here when it fills\n⚡ Post to order: 4.90 s\n🏦 PopDEX"
+        );
+        let w = Watched {
+            post_id: "1".into(),
+            author_id: "ana".into(),
+            exclude: vec![],
+            market: "BTC".into(),
+            venue: "PopDEX".into(),
+            posted_ms: Some(10_000),
+            resting: r,
+            next_check_ms: 0,
+            checked_ms: 0,
+            reached_checked_ms: 0,
+        };
+        let f = Fill { qty: 0.0084, px: 59_000.0, confirmed: true, filled_at_ms: Some(10_000 + 2 * 3_600_000 + 13 * 60_000), ..Fill::default() };
+        assert_eq!(limit_filled_reply(&w, &f), "✅ Limit filled: Long BTC · 25x\n🎯 Bought 0.0084 BTC at 59,000.00\n⏱ Post to fill: 2 h 13 min\n🏦 PopDEX");
+        let part = Fill { qty: 0.004, px: 59_000.0, ..Fill::default() };
+        assert_eq!(
+            limit_ended_reply(&w, "ReduceOnlyNoPosition", Some(&part)),
+            "⚪ Limit ended: long BTC at 59,000.00\n📝 PopDEX cancelled it (ReduceOnlyNoPosition)\n🎯 Bought 0.004 of 0.0084 BTC at 59,000.00 before that\n🏦 PopDEX"
+        );
+        assert_eq!(cancelled_reply("ETH", "PopDEX"), "🗑 Cancelled your open ETH orders\n🏦 PopDEX");
     }
 
     #[test]

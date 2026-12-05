@@ -56,6 +56,16 @@ readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
      the one bare whole number beside a size written as money or a percent
      (`long btc 500$ 25`, `long eth 50% 10`). Two bare numbers (`long btc 500 25`) are two
      sizes and are refused.
+   - **Limit orders**, the long form only (turbo stays market orders, for speed): `limit` and
+     its price (`long btc 500$ limit 60k`; `close btc limit 62000` takes profit with a
+     reduce-only limit), and `cancel btc` cancels every open order in a market. Never `@60000`:
+     on X that is a mention, so a post with one is refused. A limit through the price fills at
+     once; otherwise the reply says it is on the book, and the limit watcher (`watch.rs`)
+     follows it: it checks the order as soon as the price PINS already polls reaches the limit,
+     and on a backup timer by the distance (10 min past 5%, 90 s past 1%, 20 s nearer), one
+     account per 2 s with reads that give way to trades. The fill (or the end) gets a second
+     reply under the same post. Orders are kept in `limits.json` beside the users store and
+     followed for 7 days; after that they stay on PopDEX unfollowed.
      A code or ticker that is also an everyday word or a single letter (`near`, `pump`, `u`)
      counts only when the post names no stronger market word; `a`, `an` and `at` are English
      words here.

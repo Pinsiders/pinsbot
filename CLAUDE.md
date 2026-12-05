@@ -30,6 +30,11 @@ every market and code.
   leverage is `25x`, a number after `lev`, or the one bare whole number beside a size written
   as money or a percent (`long btc 500$ 25`, the owner's call on 2026-12-05).
   Amounts take `k` and `m`. Full symbols always work next to the codes.
+- **Limit orders: the long form only** (`limit 60k`, `close btc limit 62000`, `cancel btc`);
+  turbo stays market orders, for speed. Never `@` for a price (a mention on X). A resting
+  order is followed by the limit watcher (`watch.rs`), a service beside the two queues: price
+  reached (from prices polled anyway) or a backup timer by distance, one account per tick,
+  background reads only; a second reply when it fills or ends; followed for 7 days.
 - **No amount = the whole available balance** (`lb`, `l10b`, `long btc 10x`; in the long form
   only when every word is a command word, so an opinion is never a trade; a close follows the
   same rule); a trailing `p`
@@ -56,7 +61,8 @@ every market and code.
 - `crates/bot`: the bot and the site's API. Trade path: `filtered.rs` (stream rules) ->
   `pipeline.rs` + `lanes.rs` (one trade queue, then one reply queue, for all posts) ->
   `command.rs` + `codes.rs` (parse) -> `resolve.rs` (intent, sizing) ->
-  `accounts.rs` -> `venues/popdex.rs` (live) or `venues/paper.rs` -> `reply.rs`/`xapi.rs`.
+  `accounts.rs` -> `venues/popdex.rs` (live) or `venues/paper.rs` -> `reply.rs`/`xapi.rs`;
+  resting limit orders -> `watch.rs` (the limit watcher) -> the reply queue.
   Users in `users.rs` (redb), onboarding in `onboarding.rs`, `web.rs`, `siwe.rs`, `xlogin.rs`.
 - `crates/popdex`: PopDEX client (calls, signing, REST, RPC, receipts).
 - `LIMITS.md`: every rate limit, cap and price PINS runs into, with PINS's use of each.

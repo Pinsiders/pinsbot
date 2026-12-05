@@ -31,6 +31,8 @@ pub struct Intent {
     /// uses the whole balance.
     pub pct: Option<f64>,
     pub leverage: Option<u32>,
+    /// A limit order's price; None is a market order.
+    pub limit: Option<f64>,
     /// Which fields the model supplied (for the log).
     pub from_model: Vec<&'static str>,
 }
@@ -125,7 +127,7 @@ impl Resolver {
             return Err("I could not tell the action and market apart; try: long btc 10$".into());
         };
         // the size is never the model's: an open with none written uses the whole balance
-        Ok(Intent { exchange: p.exchange, market, action, usd: p.usd, pct: p.pct, leverage: p.leverage, from_model })
+        Ok(Intent { exchange: p.exchange, market, action, usd: p.usd, pct: p.pct, leverage: p.leverage, limit: p.limit, from_model })
     }
 }
 

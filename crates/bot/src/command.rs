@@ -9,6 +9,9 @@
 //!   Leverage is written with an `x` (`25x`, `x25`), after `lev` or `leverage` (`lev 25`), or
 //!   as the one bare whole number beside a size written as money or a percent
 //!   (`long btc 500$ 25`, `long eth 50% 10`). Otherwise a bare number is an amount.
+//!   A limit order is the long form only: `limit` and its price (`long btc 500$ limit 60k`,
+//!   `close btc limit 62000` takes profit), and `cancel btc` cancels the open orders there.
+//!   Turbo stays market orders, for speed. Never `@60000`: on X that is a mention.
 //!
 //! Amounts take `k` and `m` in both forms (`l10b200k`, `long btc 1.5m`). Persian and Arabic
 //! digits read as digits. PopDEX is the only venue: `pd`, `popdex` and `*` may be written and
@@ -30,6 +33,8 @@ pub enum Action {
     Long,
     Short,
     Close,
+    /// Cancel the open orders in a market (the long form only).
+    Cancel,
 }
 
 impl Action {
@@ -38,6 +43,7 @@ impl Action {
             Self::Long => "long",
             Self::Short => "short",
             Self::Close => "close",
+            Self::Cancel => "cancel",
         }
     }
 }
@@ -73,6 +79,8 @@ pub struct Parsed {
     /// A share of the available balance, in percent (`50p`, or `50%` in the long form).
     pub pct: Option<f64>,
     pub leverage: Option<u32>,
+    /// A limit order's price (`limit 60k`); None is a market order.
+    pub limit: Option<f64>,
     /// Conflicts and unreadable values, in the words a reply can quote.
     pub problems: Vec<String>,
     /// Two different exchanges named: the post is left unanswered.
@@ -104,7 +112,7 @@ impl Parsed {
     /// balance or the whole position, so they run only when the post is nothing but the
     /// command; this is never a trade (and never a strike: it is ordinary talk).
     pub fn opinion(&self) -> bool {
-        self.extra_words && (self.whole_balance() || self.action == Some(Action::Close))
+        self.extra_words && (self.whole_balance() || matches!(self.action, Some(Action::Close | Action::Cancel)))
     }
 
     /// A long or short with no amount: it opens with the whole available balance.
@@ -146,6 +154,34 @@ fn leverage(w: &str) -> Option<u32> {
 /// A bare whole number that can be a leverage: 1 to 3 digits (`25`).
 fn whole_leverage(n: &str) -> Option<u32> {
     (!n.is_empty() && n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten().filter(|l| *l > 0)
+}
+
+/// A limit price: digits with an optional decimal part, thousands commas, `k` or `m`, and a
+/// `$` on either side (`60000`, `60k`, `$61,250.5`, `0.00001234`). Not rounded: a price can
+/// need more places than a cent.
+fn price_value(w: &str) -> Option<f64> {
+    let s = w.trim_start_matches('$').trim_end_matches('$');
+    let (s, mult) = match s.as_bytes().last() {
+        Some(b'k') => (&s[..s.len() - 1], 1_000.0),
+        Some(b'm') => (&s[..s.len() - 1], 1_000_000.0),
+        _ => (s, 1.0),
+    };
+    if s.is_empty() || !s.as_bytes()[0].is_ascii_digit() || !s.bytes().all(|b| b.is_ascii_digit() || b == b',' || b == b'.') {
+        return None;
+    }
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    if frac.contains(['.', ',']) {
+        return None;
+    }
+    if int.contains(',') {
+        let groups: Vec<&str> = int.split(',').collect();
+        if groups[0].is_empty() || groups[0].len() > 3 || groups[1..].iter().any(|g| g.len() != 3) {
+            return None;
+        }
+    }
+    let n: f64 = format!("{}.{}", int.replace(',', ""), if frac.is_empty() { "0" } else { frac }).parse().ok()?;
+    let price = n * mult;
+    (price > 0.0 && price.is_finite()).then_some(price)
 }
 
 /// An amount written as money, not a bare number: `$500`, `500$`, `500usd`, `2k`, `1.5m`.
@@ -310,10 +346,20 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
         }
     }
     let mut p = Parsed::default();
+    // `@60000` reads like a limit price but is a mention on X (and is skipped as one): never
+    // let it pass for a market order. Only after the handles a reply starts with: X writes the
+    // thread's handles there, and a handle may be all digits (`@2024`).
+    for w in norm.split_whitespace().map(trim_punct).skip_while(|w| w.starts_with('@')) {
+        if let Some(n) = w.strip_prefix('@').filter(|n| price_value(n).is_some()) {
+            p.problems.push(format!("a limit price is written as limit {n}, not @{n}"));
+        }
+    }
     // amounts as read, (usd, written as money, word): a bare one may turn out to be the leverage
     let mut amounts: Vec<(f64, bool, &str)> = Vec::new();
     // the word before was `lev` or `leverage`: a bare number now is the leverage
     let mut after_lev = false;
+    // the word before was `limit`: the next word is the price
+    let mut after_limit = false;
     // market words, strong and weak (codes.rs): a weak one counts only without a strong one
     let mut strong: Vec<(Market, &str)> = Vec::new();
     let mut weak: Vec<(Market, &str)> = Vec::new();
@@ -335,10 +381,22 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
         let word = if cashtag { &w[1..] } else { w };
         let lev_word = matches!(word, "lev" | "leverage");
         let lev_follows = std::mem::replace(&mut after_lev, lev_word);
+        let limit_follows = std::mem::replace(&mut after_limit, word == "limit");
+        if limit_follows {
+            match price_value(w) {
+                Some(price) => set(&mut p.limit, price, "price", w, &mut p.problems),
+                None => p.problems.push(format!("a limit needs its price right after it (\"limit {w}\")")),
+            }
+            continue;
+        }
+        if word == "limit" {
+            continue;
+        }
         if let Some(a) = match word {
             "long" => Some(Action::Long),
             "short" => Some(Action::Short),
             "close" => Some(Action::Close),
+            "cancel" => Some(Action::Cancel),
             _ => None,
         } {
             set(&mut p.action, a, "action", word, &mut p.problems);
@@ -374,6 +432,9 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
                 Ok(None) => p.extra_words = true,
             }
         }
+    }
+    if after_limit {
+        p.problems.push("a limit needs its price right after it (\"limit\")".into());
     }
     // A size written as money or a percent, and one bare whole number beside it: that number
     // is the leverage (`long btc 500$ 25`, `long eth 50% 10`). Two bare numbers stay two sizes.
@@ -597,6 +658,38 @@ mod tests {
         assert_eq!(p("long btc 200k").usd, Some(200_000.0));
         assert_eq!(p("long btc 1.5m").usd, Some(1_500_000.0));
         assert_eq!(p("long btc ۵۰").usd, Some(50.0));
+    }
+
+    #[test]
+    fn a_limit_price_follows_limit_in_the_long_form() {
+        let read = |t: &str| {
+            let x = p(t);
+            assert!(x.problems.is_empty(), "{t}: {:?}", x.problems);
+            (x.action, x.usd, x.leverage, x.limit)
+        };
+        assert_eq!(read("long btc 500$ limit 60k"), (Some(Action::Long), Some(500.0), None, Some(60_000.0)));
+        assert_eq!(read("long btc limit 60000 500$ 25x"), (Some(Action::Long), Some(500.0), Some(25), Some(60_000.0)), "any order");
+        assert_eq!(read("long btc 500$ 25 limit 60k"), (Some(Action::Long), Some(500.0), Some(25), Some(60_000.0)), "with a bare leverage");
+        assert_eq!(read("short eth 100$ limit 1,650.5"), (Some(Action::Short), Some(100.0), None, Some(1_650.5)));
+        assert_eq!(read("long kpepe 50$ limit 0.00001234"), (Some(Action::Long), Some(50.0), None, Some(0.000_012_34)), "small prices keep their places");
+        assert_eq!(read("close btc limit 62000"), (Some(Action::Close), None, None, Some(62_000.0)), "a take-profit close");
+        assert_eq!(read("long btc 500$"), (Some(Action::Long), Some(500.0), None, None), "no limit: a market order");
+        let refused = |t: &str| p(t).problems.join("; ");
+        assert!(refused("long btc 500$ limit").contains("limit needs its price"));
+        assert!(refused("long btc 500$ limit soon").contains("limit needs its price"));
+        assert!(refused("long btc 500$ limit 60k limit 61k").contains("two prices"));
+        assert!(refused("long btc 500$ @60000").contains("written as limit 60000, not @60000"), "a mention never passes for a market order");
+        assert!(p("@2024 @pinsbot long btc 500$").problems.is_empty(), "a reply under an account with a handle of digits still trades");
+        // the turbo form stays market orders
+        assert_eq!((p("l25b500").limit, p("l25b500").turbo), (None, true));
+    }
+
+    #[test]
+    fn cancel_takes_a_market_in_the_long_form() {
+        let x = p("cancel btc");
+        assert_eq!((x.action, x.market.clone(), x.complete(), x.is_trade()), (Some(Action::Cancel), m("BTC"), true, true));
+        assert!(p("should I cancel btc").opinion(), "talk about cancelling is not a command");
+        assert!(!p("cancel").complete(), "cancel names its market");
     }
 
     #[test]

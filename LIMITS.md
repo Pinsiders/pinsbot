@@ -46,7 +46,8 @@ the post to PINS (2026-12-04).
   all replies, from every PINS user, share @pinsbot's 100 per 15 minutes: at most 400 an hour,
   and 10,000 a day for the whole app.
 - Only trade posts get a reply (filled or "Not executed"); talk and unreadable turbo tries get
-  none.
+  none. A limit order that rests gets a second reply when it fills or ends, from the same
+  allowance.
 - @pinsbot's X Premium (blue check) does not change API limits: they come from the developer
   plan. Only an Enterprise plan has custom limits.
 - A reply X refuses with 429 is lost today (`pipeline.rs`, `send_reply`). Pending: re-queue it
@@ -87,7 +88,9 @@ Weights of the calls PINS makes:
 | Futures leverage | 1 | each open |
 | Token balance | 1 | an open whose size needs the balance |
 | Position | 5 | each close |
-| Order details | 5 | after each fill (PopDEX keeps it searchable for 30 s only) |
+| Order details | 5 | after each fill, and once after a limit order is placed (PopDEX keeps it searchable for 30 s only) |
+| Open orders | 5 | the limit watcher: one read covers all of one account's orders; a background read |
+| Order history | 20 | the limit watcher: once per order that left the open list, to see how it ended; a background read |
 | `eth_getTransactionReceipt` | 2 (measured) | one or two a transaction |
 | `eth_sendRawTransaction` | 1 by PopDEX's text, 10 by its table | each order and each leverage change |
 | Symbols and futures tiers | 1 each | once an hour |
@@ -104,7 +107,8 @@ before they fail.
 | Write quota per account (place, amend, cancel) | 10,000 base, plus 1 per USD of lifetime volume, up to 500,000; never expires |
 | Cancel quota per account | 10,000 base, same growth; used after the write quota runs out |
 | Quota exhausted | JSON-RPC error -32001 (writes) or -32002 (cancels), `Retry-After: 10` |
-| Price band | 10% from PopDEX's price on every market (`buyLimitPriceRatio` and `sellLimitPriceRatio` 0.1); PINS sends the full 10% |
+| Price band | 10% from PopDEX's price on every market (`buyLimitPriceRatio` and `sellLimitPriceRatio` 0.1); PINS sends the full 10% on market orders, and refuses a buy limit more than 10% above the price or a sell limit more than 10% below it |
+| Cancel all in a market | 1 write quota, whatever the number of orders |
 | Smallest order | $10 notional on PopDEX's markets; PINS's own minimum is $15 (`BOT_MIN_TRADE_USD`) |
 | Leverage | each market's first tier (100x on BTC, ETH and SOL); no cap of PINS's own |
 | Builder fee | futures at most 0.15% (testnet config), PINS charges 0.1%; spot at most 1% |
@@ -125,6 +129,9 @@ before they fail.
 | Pod resources | 768 MiB memory limit; the host has 8 cores and 15 GB |
 | User store | one redb file on the pod's volume |
 | Allowlist | `BOT_ALLOWED_AUTHORS`, read at start (a change restarts the bot) |
+| Limit watcher | looks at the prices every 2 s; checks one account per tick at most (30 a minute: about 150 weight a minute, plus 20 per order that ends); background reads only |
+| Limit watcher's backup timer | 10 min when the price is more than 5% from the limit, 90 s past 1%, 20 s nearer; at once when the price reaches it, then every 10 s while it stays there |
+| A limit order followed | 7 days at most; kept in `limits.json` beside the users store |
 
 ## Measured (2026-12-04, testnet)
 
