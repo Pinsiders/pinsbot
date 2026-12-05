@@ -201,7 +201,7 @@ pub fn mention_in(line: &str, book: &RuleBook) -> Option<MentionRef> {
     let env: Envelope = match serde_json::from_str(line) {
         Ok(e) => e,
         Err(e) => {
-            tracing::debug!("filtered stream line not read ({e}): {}", line.chars().take(200).collect::<String>());
+            tracing::warn!("filtered stream line not read ({e}): {}", line.chars().take(200).collect::<String>());
             return None;
         }
     };
@@ -213,6 +213,11 @@ pub fn mention_in(line: &str, book: &RuleBook) -> Option<MentionRef> {
         let id = r["id"].as_str().map(str::to_string).or_else(|| r["id"].as_u64().map(|n| n.to_string()));
         id.is_some_and(|id| book.is_ours(&id))
     });
+    if !ours && env.data.is_some() {
+        // never silent: a post the bot drops here is a post the search must catch
+        let rules: Vec<String> = env.matching_rules.iter().map(|r| r["id"].to_string()).collect();
+        tracing::warn!("filtered stream delivered a post matched only by rule(s) {} this bot does not hold; left to the search", rules.join(", "));
+    }
     // the stream asks for the full text of long posts, so the text is the whole post
     ours.then(|| env.data.map(|p| p.into_mention(&env.includes, true))).flatten()
 }
@@ -233,18 +238,23 @@ pub const SEARCH_LAG_SECS: i64 = 30;
 const MARGIN_SECS: i64 = 10;
 
 /// Which stretch of time may hold trades the stream did not deliver, for the catch-up search.
+/// Besides the gaps (the start, a drop), the search keeps watching while the stream is up: a
+/// stream can stay connected and still not deliver a post, and that must never lose a trade.
+/// The claim log handles a post the stream and the search both bring exactly once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Coverage {
     /// Posts from this time on (seconds) may have been missed.
     gap_from: Option<i64>,
-    /// The stream has delivered everything since this time.
+    /// The stream has been connected since this time.
     up_since: Option<i64>,
+    /// What the last successful search could see (seconds): the safety net goes on from here.
+    watched_to: Option<i64>,
 }
 
 impl Coverage {
     /// On start nothing has been seen since `from_secs`.
     pub fn starting(from_secs: i64) -> Self {
-        Self { gap_from: Some(from_secs), up_since: None }
+        Self { gap_from: Some(from_secs), up_since: None, watched_to: None }
     }
 
     pub fn link(&mut self, link: Link, now_secs: i64) {
@@ -257,17 +267,22 @@ impl Coverage {
         }
     }
 
-    /// Where a catch-up search at `now_secs` should start, when one is needed and the gap
-    /// is old enough to search.
+    /// Where a catch-up search at `now_secs` should start: the earlier of a gap and what the
+    /// last search saw, once that is old enough for X to have indexed what follows.
     pub fn pending(&self, now_secs: i64) -> Option<i64> {
-        self.gap_from.filter(|from| *from < now_secs - SEARCH_LAG_SECS)
+        let from = match (self.gap_from, self.watched_to) {
+            (Some(gap), Some(seen)) => gap.min(seen),
+            (gap, seen) => gap.or(seen)?,
+        };
+        (from < now_secs - SEARCH_LAG_SECS).then_some(from)
     }
 
     /// A catch-up search that started at `round_secs` succeeded. It saw posts up to about
-    /// `round_secs - SEARCH_LAG_SECS`; if the stream has been up since before that, the gap
-    /// is closed.
+    /// `round_secs - SEARCH_LAG_SECS` (the next one starts there, overlapping what X may not
+    /// have indexed yet); if the stream has been up since before that, the gap is closed.
     pub fn searched(&mut self, round_secs: i64) {
         let seen_to = round_secs - SEARCH_LAG_SECS;
+        self.watched_to = Some(seen_to);
         match (self.gap_from, self.up_since) {
             (_, Some(up)) if up <= seen_to => self.gap_from = None,
             (Some(from), _) => self.gap_from = Some(from.max(seen_to)),
@@ -343,11 +358,15 @@ mod tests {
         c.searched(1_640);
         assert_eq!(c.pending(1_700), Some(1_610), "the stream is up, but not yet since before what the search saw");
         c.searched(1_700);
-        assert_eq!(c.pending(1_800), None, "closed: nothing is searched while the stream is up");
+        // the gap is closed, but a connected stream can still miss a post: the search keeps watching
+        assert_eq!(c.pending(1_699), None, "nothing X has indexed yet");
+        assert_eq!(c.pending(1_731), Some(1_670), "the safety net goes on from what the last search saw");
+        c.searched(1_731);
+        assert_eq!(c.pending(1_762), Some(1_701), "each round overlaps what X may not have indexed");
+        c.searched(1_990);
         c.link(Link::Down { alive_ms: 2_000_000 }, 2_001);
-        assert_eq!(c.pending(2_001), None, "too fresh to search yet");
-        assert_eq!(c.pending(2_030), Some(1_990), "a drop is searched from just before the last byte");
+        assert_eq!(c.pending(2_001), Some(1_960), "a drop: searched from the earlier of what the search saw and the last byte");
         c.link(Link::Down { alive_ms: 2_100_000 }, 2_101);
-        assert_eq!(c.pending(2_200), Some(1_990), "a second drop keeps the earlier start");
+        assert_eq!(c.pending(2_200), Some(1_960), "a second drop keeps the earlier start");
     }
 }

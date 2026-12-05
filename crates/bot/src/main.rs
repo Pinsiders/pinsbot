@@ -203,8 +203,10 @@ fn spawn_filtered(x: Arc<XApi>, app: Arc<App>, bearer: String, book: Arc<RuleBoo
     });
 }
 
-/// The catch-up search while the Filtered Stream may have missed something. X allows 450
-/// recent searches per 15 minutes per app (one every 2 s), and a round runs one per rule.
+/// The catch-up search: over a gap (the start, a drop), and as a safety net while the stream
+/// is up, every round, so a post the stream never delivers is still traded within about a
+/// minute. X allows 450 recent searches per 15 minutes per app (one every 2 s), and a round
+/// runs one per rule.
 fn spawn_catch_up(app: Arc<App>, book: Arc<RuleBook>, coverage: Arc<Mutex<Coverage>>, every: Duration) {
     tokio::spawn(async move {
         loop {
