@@ -88,6 +88,41 @@ pub enum LimitState {
     },
 }
 
+/// Market making waits while trades need the venue's request budget.
+pub const BUDGET_BUSY: &str = "the request budget is busy with trades";
+
+/// One quote of a market making run (`maker.rs`): post-only, so it never takes and can never
+/// match another order of ours.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MakerOrder {
+    /// +1 buy, -1 sell.
+    pub side: i8,
+    /// Base quantity.
+    pub qty: f64,
+    pub price: f64,
+}
+
+/// Where one quote stands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrderState {
+    pub id: u128,
+    /// Base quantity filled so far (unsigned).
+    pub filled: f64,
+    /// Still on the book.
+    pub live: bool,
+    /// What it took in fees (trading and Builder, in USD), once it is done; None while it is
+    /// live or when the venue does not say.
+    pub fee: Option<f64>,
+}
+
+/// What a run's closing order did: what it bought (+) or sold (-), at what price, for what fee.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reduced {
+    pub qty: f64,
+    pub px: f64,
+    pub fee: f64,
+}
+
 /// What sizing an order in one market needs, in the venue's own terms.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spec {
@@ -148,6 +183,38 @@ pub trait Venue: Send + Sync {
     /// How a resting order that left the open list ended (a background read).
     async fn limit_outcome(&self, _m: &Market, _r: &Resting) -> Result<LimitState, String> {
         Err(format!("limit orders are not available on {}", self.label()))
+    }
+
+    /// A market making run's quotes in `m`: cancels `cancel` (order ids), then places `place`
+    /// as post-only orders, back to back. Each placed order's id, or None for one the venue
+    /// refused (a post-only order that would have traded at once). Background work: it gives
+    /// way to trades when the request budget runs hot (`budget_free`).
+    async fn maker_orders(&self, _m: &Market, _cancel: &[u128], _place: &[MakerOrder]) -> Result<Vec<Option<u128>>, String> {
+        Err(format!("market making is not available on {}", self.label()))
+    }
+    /// Where these orders stand, as background reads. An order the venue cannot find yet is
+    /// left out.
+    async fn order_states(&self, _m: &Market, _ids: &[u128]) -> Result<Vec<OrderState>, String> {
+        Err(format!("market making is not available on {}", self.label()))
+    }
+    /// The position held in `m`, signed base quantity (+ long, - short; 0 when flat).
+    async fn position_qty(&self, _m: &Market) -> Result<f64, String> {
+        Err(format!("market making is not available on {}", self.label()))
+    }
+    /// Sets the leverage on `m` where it can; the leverage the account has there afterwards
+    /// (PopDEX keeps a higher one under an open position).
+    async fn set_leverage(&self, _m: &Market, _leverage: u32) -> Result<u32, String> {
+        Err(format!("market making is not available on {}", self.label()))
+    }
+    /// A reduce-only market order for `qty` (signed: + buys, - sells), to close what a run
+    /// holds when it ends.
+    async fn reduce_by(&self, _m: &Market, _qty: f64) -> Result<Reduced, String> {
+        Err(format!("market making is not available on {}", self.label()))
+    }
+    /// Whether background work may use the venue's request budget now: false while trades
+    /// need it.
+    fn budget_free(&self) -> bool {
+        true
     }
 }
 

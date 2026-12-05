@@ -78,11 +78,14 @@ fn side_byte(s: i8) -> Result<u8> {
     }
 }
 
-/// Post-only quotes for one market in one transaction (`batchPlaceOrders`, V1: one symbol).
-pub fn batch_place_post_only(account: Address, m: &MarketRef, quotes: &[NewQuote]) -> Result<Call> {
+/// Post-only quotes for one market in one transaction (`batchPlaceOrders`, V1: one symbol),
+/// each with the Builder fee `fee`. A post-only order never takes: PopDEX cancels one that
+/// would trade at once (`PostOnlyWouldTrade`), so it can never match another order of ours.
+pub fn batch_place_post_only(account: Address, m: &MarketRef, quotes: &[NewQuote], fee: Option<BuilderFee>) -> Result<Call> {
     if quotes.is_empty() {
         return Err(Error::Invalid("no quotes to place".into()));
     }
+    let (builder, builder_fee_rate) = builder_args(fee);
     let items = quotes
         .iter()
         .map(|q| {
@@ -92,12 +95,21 @@ pub fn batch_place_post_only(account: Address, m: &MarketRef, quotes: &[NewQuote
                 price: f64_to_u256(q.px, m.price_decimals)?,
                 qty: f64_to_u256(q.sz, m.qty_decimals)?,
                 slippage: U256::ZERO,
-                builder: Address::ZERO,
-                builderFeeRate: U256::ZERO,
+                builder,
+                builderFeeRate: builder_fee_rate,
             })
         })
         .collect::<Result<Vec<_>>>()?;
     let data = IOrder::batchPlaceOrdersCall { account, category: category::FUTURES, symbolId: m.symbol_id, items }.abi_encode();
+    Ok(Call { to: precompile::ORDER, data: data.into() })
+}
+
+/// Cancel orders in one market by PopDEX's order ids (`batchCancelOrders`).
+pub fn batch_cancel_by_order_id(account: Address, symbol_id: u16, order_ids: &[u128]) -> Result<Call> {
+    if order_ids.is_empty() {
+        return Err(Error::Invalid("no orders to cancel".into()));
+    }
+    let data = IOrder::batchCancelOrdersCall { account, symbolId: symbol_id, orderIds: order_ids.to_vec(), clientOrderIds: vec![] }.abi_encode();
     Ok(Call { to: precompile::ORDER, data: data.into() })
 }
 

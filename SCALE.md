@@ -97,6 +97,28 @@ above while limits are a small share of trades, but both grow with them:
   fills it); only its reply waits. A faster watcher needs PopDEX budget: about 5 weight per
   account check.
 
+## Market making
+
+A run's PopDEX weight (LIMITS.md): about 60 a minute while its quotes sit, up to about 400
+while the price moves fast; call it 150 on a typical mix. The budget left for runs is what
+the trades do not use: background reads give way at 7/12 of the limit.
+
+| PopDEX limit for the IP (`POPDEX_WEIGHT_LIMIT`) | Left for runs, trades quiet | Runs at a typical pace |
+|---|---|---|
+| 1,200 (today) | about 550 | about 3 |
+| 6,000 | about 3,300 | about 22 |
+| 30,000 | about 17,000 | about 115 |
+| 120,000 | about 70,000 | about 460 |
+
+- **Checks at once:** 16 runs are checked at the same time at most (`maker.rs`,
+  `MAX_PARALLEL`); a check takes about 0.3 to 1 s, so one process checks about 1,000 to 3,000
+  runs a minute, about 80 to 250 runs at a 5 s check. More runs need a higher `MAX_PARALLEL`.
+- **Writes:** each move of a run's quotes costs 2 to 4 of the account's PopDEX writes, and
+  each fill earns its value in USD back; a run whose quotes move more than about 100 times a
+  fill of $450 (at 10x on $100) runs its account's quota down over days.
+- **X:** two replies a run (start and end), whatever it trades.
+- **Raising the limit:** set `POPDEX_WEIGHT_LIMIT` to what PopDEX grants; nothing else changes.
+
 ## What each size needs
 
 **10 and 100 users: nothing new.** Every limit stays at or under 10%. X costs about $24 and $240 a month.

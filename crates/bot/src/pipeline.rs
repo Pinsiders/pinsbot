@@ -24,8 +24,9 @@ use tokio::sync::oneshot;
 use tracing::Instrument;
 
 use crate::accounts::Accounts;
-use crate::command::{Action, parse};
+use crate::command::{Action, Parsed, parse};
 use crate::lanes::{Lanes, Queues};
+use crate::maker::{self, End, MAX_PARALLEL, Makers, Run, SIDE_SHARE, Step};
 use crate::markets::Market;
 use crate::mentions::{MentionRef, snowflake_ms};
 use crate::onboarding::Onboarding;
@@ -94,16 +95,19 @@ enum Traded {
     Done { text: String, exclude: Vec<String>, checks: Duration, execute: Duration, fast: bool, watch: Option<Box<Watched>> },
 }
 
-/// What the trade step did: the reply, and a limit order left on the book.
+/// What the trade step did: the reply, a limit order left on the book, and market making
+/// started.
 pub struct Executed {
     pub text: String,
     /// (the order, its market, the venue's label)
     pub resting: Option<(Resting, String, &'static str)>,
+    /// A market making run to hand to its service (`maker.rs`), without its post yet.
+    pub maker: Option<Box<Run>>,
 }
 
 impl From<String> for Executed {
     fn from(text: String) -> Self {
-        Self { text, resting: None }
+        Self { text, resting: None, maker: None }
     }
 }
 
@@ -119,6 +123,18 @@ struct Release<'a> {
     app: &'a App,
     author: String,
     trade: bool,
+}
+
+/// Marks a market making check as over when dropped, even when it panicked.
+struct Checked<'a> {
+    makers: &'a Makers,
+    author: String,
+}
+
+impl Drop for Checked<'_> {
+    fn drop(&mut self) {
+        self.makers.done(&self.author);
+    }
 }
 
 impl Drop for Release<'_> {
@@ -161,15 +177,17 @@ pub struct App {
     pub lanes: Lanes<TradeJob, ReplyJob>,
     /// The limit orders on the book that the watcher follows (`watch.rs`).
     pub watch: Watch,
+    /// The market making runs (`maker.rs`).
+    pub makers: Makers,
 }
 
-fn qty_words(q: f64) -> String {
+pub(crate) fn qty_words(q: f64) -> String {
     let s = format!("{:.6}", q.abs());
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// `v` with `decimals` places and thousands separators: 1,552.10
-fn with_commas(v: f64, decimals: usize) -> String {
+pub(crate) fn with_commas(v: f64, decimals: usize) -> String {
     let fixed = format!("{:.*}", decimals, v.abs());
     let (whole, frac) = fixed.split_once('.').map_or((fixed.as_str(), None), |(w, f)| (w, Some(f)));
     let mut out = String::new();
@@ -187,7 +205,7 @@ fn with_commas(v: f64, decimals: usize) -> String {
 }
 
 /// A price as traders read it: 50,583.00, 61.84, 0.01235 (four significant digits under 1).
-fn price_words(px: f64) -> String {
+pub(crate) fn price_words(px: f64) -> String {
     if px >= 1.0 || px <= 0.0 {
         with_commas(px, 2)
     } else {
@@ -199,7 +217,7 @@ fn price_words(px: f64) -> String {
 
 /// +$3.64, -$1.20, and under a cent up to four places (-$0.003), so a small loss never reads
 /// as nothing
-fn signed_usd(v: f64) -> String {
+pub(crate) fn signed_usd(v: f64) -> String {
     let sign = if v < 0.0 { "-" } else { "+" };
     if v == 0.0 {
         "$0.00".into()
@@ -211,7 +229,7 @@ fn signed_usd(v: f64) -> String {
 }
 
 /// 5.83 s, 1 min 05 s, 2 h 13 min, 1 d 4 h: a limit can take long to fill
-fn duration_words(ms: i64) -> String {
+pub(crate) fn duration_words(ms: i64) -> String {
     let ms = ms.max(0);
     if ms < 60_000 {
         format!("{:.2} s", ms as f64 / 1000.0)
@@ -390,8 +408,143 @@ impl App {
                 tokio::spawn(app.clone().worker());
             }
             tokio::spawn(app.clone().reply_worker());
-            tokio::spawn(app.watcher());
+            tokio::spawn(app.clone().watcher());
+            tokio::spawn(app.maker_service());
         });
+    }
+
+    /// The market making service (`maker.rs`): each tick, the runs due for a check, each in a
+    /// task of its own (at most [`MAX_PARALLEL`] at once). It never takes a trade worker; its
+    /// replies go to the reply queue.
+    async fn maker_service(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(self.makers.settings.tick);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if self.makers.is_empty() {
+                continue;
+            }
+            for author in self.makers.due(bot_popdex::ws::now_ms(), MAX_PARALLEL) {
+                let app = self.clone();
+                tokio::spawn(async move { app.maker_check(author).await });
+            }
+        }
+    }
+
+    /// One check of `author`'s run, in their turn: it goes on, or it ends with a reply under
+    /// the post that started it.
+    async fn maker_check(&self, author: String) {
+        let _done = Checked { makers: &self.makers, author: author.clone() };
+        let turn = self.makers.turn(&author);
+        let _turn = turn.lock().await;
+        // stopped meanwhile
+        let Some(mut run) = self.makers.get(&author) else { return };
+        let now = bot_popdex::ws::now_ms();
+        let venue = match self.accounts.pick(&author, None, now) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("market making of {author} on {} dropped: {e}", run.market);
+                self.makers.remove(&author);
+                return;
+            }
+        };
+        match maker::step(&mut run, venue.as_ref(), now, &self.makers.settings).await {
+            Step::Continue => self.makers.put(run),
+            Step::End(why) => {
+                let text = maker::finish(&mut run, venue.as_ref(), &why, bot_popdex::ws::now_ms()).await;
+                tracing::info!("market making of {author} on {} ended: {why:?}", run.market);
+                self.makers.remove(&author);
+                self.queue_reply_to(&run.post_id, &author, &run.exclude, text);
+            }
+        }
+    }
+
+    /// Stops `author`'s run before a trade of theirs in its market, so their order never meets
+    /// its quotes; the run's reply goes under the post that started it.
+    async fn maker_yield(&self, author: &str, market: &str) {
+        if self.makers.get(author).is_none_or(|r| r.market != market) {
+            return;
+        }
+        let turn = self.makers.turn(author);
+        let _turn = turn.lock().await;
+        let Some(mut run) = self.makers.get(author).filter(|r| r.market == market) else { return };
+        let Ok(venue) = self.accounts.pick(author, None, bot_popdex::ws::now_ms()) else { return };
+        let text = maker::finish(&mut run, venue.as_ref(), &End::Traded, bot_popdex::ws::now_ms()).await;
+        tracing::info!("market making of {author} on {market} stopped for their own trade there");
+        self.makers.remove(author);
+        self.queue_reply_to(&run.post_id, author, &run.exclude, text);
+    }
+
+    /// `make start` and `make stop`.
+    async fn make_command(&self, author_id: &str, p: Parsed, t: &mut Stages) -> Executed {
+        if let Some(problem) = p.problems.first() {
+            return not_executed(&format!("I found {problem}"), Some("make start btc 10x")).into();
+        }
+        let s = &self.makers.settings;
+        // a run kept from before can always be stopped
+        if !s.on && p.action == Some(Action::MakeStart) {
+            return not_executed("market making is not switched on yet", None).into();
+        }
+        let now = bot_popdex::ws::now_ms();
+        let venue = match self.accounts.pick(author_id, p.exchange, now) {
+            Ok(v) => v,
+            Err(why) => return not_executed(&why, None).into(),
+        };
+        if p.action == Some(Action::MakeStop) {
+            let turn = self.makers.turn(author_id);
+            let _turn = turn.lock().await;
+            let Some(mut run) = self.makers.get(author_id) else {
+                return not_executed("market making is not running", Some("make start btc 10x")).into();
+            };
+            if let Some(m) = &p.market
+                && m.name() != run.market
+            {
+                return not_executed(&format!("market making runs on {}, not {}", run.market, m.name()), Some("make stop")).into();
+            }
+            let text = maker::finish(&mut run, venue.as_ref(), &End::User, bot_popdex::ws::now_ms()).await;
+            t.mark("market making stopped");
+            self.makers.remove(author_id);
+            return text.into();
+        }
+        if let Some(run) = self.makers.get(author_id) {
+            return not_executed(&format!("market making already runs on {}; make stop ends it first", run.market), None).into();
+        }
+        let market = p.market.clone().unwrap_or_else(|| Market::new(&s.market));
+        let spec = match venue.spec(&market) {
+            Ok(s) => s,
+            Err(why) => return not_executed(&why, None).into(),
+        };
+        let name = market.name();
+        let asked = p.leverage.unwrap_or(1);
+        if asked > spec.max_leverage {
+            return not_executed(&format!("{name} takes at most {}x", spec.max_leverage), None).into();
+        }
+        let (balance, held) = tokio::join!(venue.available_usd(), venue.position_qty(&market));
+        t.mark("balance and position read");
+        let (balance, held) = match (balance, held) {
+            (Ok(b), Ok(h)) => (b, h),
+            (Err(e), _) | (_, Err(e)) => return not_executed(&format!("could not read your account ({e})"), None).into(),
+        };
+        let leverage = match venue.set_leverage(&market, asked).await {
+            Ok(l) => l,
+            Err(e) => return refused(author_id, &e).into(),
+        };
+        t.mark("leverage set");
+        let quote_usd = (balance * f64::from(leverage) * SIDE_SHARE * 100.0).floor() / 100.0;
+        if quote_usd < spec.min_notional {
+            let need = spec.min_notional / (f64::from(leverage) * SIDE_SHARE);
+            return not_executed(
+                &format!("market making on {name} at {leverage}x needs ${} available for ${} quotes", with_commas(need, 2), with_commas(spec.min_notional, 2)),
+                None,
+            )
+            .into();
+        }
+        let mut notes = Vec::new();
+        if leverage != asked {
+            notes.push(format!("Kept {leverage}x: you hold an open {name} position"));
+        }
+        let run = Run::new(author_id, name, venue.label(), leverage, now, balance, quote_usd, held);
+        Executed { text: maker::started_reply(&run, &notes), resting: None, maker: Some(Box::new(run)) }
     }
 
     /// The limit watcher (`watch.rs`): each tick, the orders the price reached or whose timer
@@ -480,12 +633,18 @@ impl App {
 
     /// Puts a watcher's reply on the reply queue, under the post that placed the order.
     fn queue_reply(&self, w: &Watched, text: String) {
-        let m = MentionRef { id: w.post_id.clone(), author_id: w.author_id.clone(), ..Default::default() };
+        self.queue_reply_to(&w.post_id, &w.author_id, &w.exclude, text);
+    }
+
+    /// Puts a reply of a service (the watcher, market making) on the reply queue, under
+    /// `post_id`.
+    fn queue_reply_to(&self, post_id: &str, author_id: &str, exclude: &[String], text: String) {
+        let m = MentionRef { id: post_id.to_string(), author_id: author_id.to_string(), ..Default::default() };
         let now = Instant::now();
         let r = ReplyJob {
             m,
             text,
-            exclude: w.exclude.clone(),
+            exclude: exclude.to_vec(),
             queued: now,
             executed: now,
             waited: Duration::ZERO,
@@ -494,7 +653,7 @@ impl App {
             fast: true,
             done: None,
         };
-        self.queues().push_reply(&w.author_id, r);
+        self.queues().push_reply(author_id, r);
         self.lanes.reply.notify_one();
         self.lanes.work.notify_one();
     }
@@ -622,6 +781,10 @@ impl App {
     /// off here would be lost).
     pub async fn drain(&self, limit: Duration) {
         let until = Instant::now() + limit;
+        // market making checks under way finish too, and no new one starts
+        while !self.makers.stop_checks() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let mut left = self.queues().in_flight();
         if left != (0, 0) {
             tracing::info!("finishing {} trade(s) and {} reply(ies) before stopping", left.0, left.1);
@@ -812,6 +975,13 @@ impl App {
                 resting,
             })
         });
+        // market making started: its service takes it from here, before the author's next post
+        if let Some(mut run) = done.maker {
+            run.post_id = m.id.clone();
+            run.exclude = exclude.clone();
+            tracing::info!("market making of {} on {} at {}x: {} quotes", m.author_id, run.market, run.leverage, run.quote_usd);
+            self.makers.put(*run);
+        }
         Traded::Done { text: done.text, exclude, checks, execute, fast, watch }
     }
 
@@ -850,6 +1020,10 @@ impl App {
 
     async fn execute_timed(&self, author_id: &str, text: &str, posted_ms: Option<i64>, t: &mut Stages) -> Executed {
         let parsed = parse(text, self.accounts.catalog());
+        if matches!(parsed.action, Some(Action::MakeStart | Action::MakeStop)) {
+            t.mark("command read");
+            return self.make_command(author_id, parsed, t).await;
+        }
         let intent = self.resolver.intent(parsed, text).await;
         t.mark("command read");
         let intent = match intent {
@@ -869,7 +1043,10 @@ impl App {
         };
         let label = venue.label();
         let name = intent.market.name();
+        // market making on this market stops first: the user's order never meets its quotes
+        self.maker_yield(author_id, name).await;
         match intent.action {
+            Action::MakeStart | Action::MakeStop => not_executed("market making is its own command, such as make start btc 10x", None).into(),
             Action::Cancel => {
                 let cancelled = venue.cancel_all(&intent.market).await;
                 t.mark(format!("{label} cancel"));
@@ -899,7 +1076,7 @@ impl App {
                         Ok(Placed::Filled(f)) => closed_reply(&f, label, name, posted_ms).into(),
                         Ok(Placed::Resting(r)) => {
                             let text = limit_placed_reply(&r, label, name, None, &[], posted_ms);
-                            Executed { text, resting: Some((r, name.to_string(), label)) }
+                            Executed { text, resting: Some((r, name.to_string(), label)), maker: None }
                         }
                         Err(e) => refused(author_id, &e).into(),
                     }
@@ -938,7 +1115,7 @@ impl App {
                     return match placed {
                         Ok(Placed::Resting(r)) => {
                             let text = limit_placed_reply(&r, label, name, Some(s.usd), &notes, posted_ms);
-                            Executed { text, resting: Some((r, name.to_string(), label)) }
+                            Executed { text, resting: Some((r, name.to_string(), label)), maker: None }
                         }
                         Ok(Placed::Filled(f)) => {
                             notes.push(format!("Limit {} was through the price: filled at once", price_words(price)));

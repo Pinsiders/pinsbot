@@ -12,6 +12,8 @@
 //!   `onboarding`, `siwe`) and, per venue, approves a trading agent for their own account
 //!   (`onboarding`); each key is sealed (`crypto`) in the user store (`users`).
 //! - Execution: each user's own PopDEX account, through their agent, with PINS's Builder fee
+//! - Services beside the trade path: the limit watcher (`watch`) follows resting limit orders;
+//!   market making (`maker`, `make start btc 10x`) quotes post-only orders with the balance.
 //!
 //! Everything else the earlier codebase did (volume sessions, the strategy engine, the web
 //! app, the store, cards, linking, stats) was removed for this MVP; see README.md.
@@ -24,6 +26,7 @@ pub mod config;
 pub mod crypto;
 pub mod filtered;
 pub mod lanes;
+pub mod maker;
 pub mod markets;
 pub mod mentions;
 pub mod oauth1;

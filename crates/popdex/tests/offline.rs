@@ -31,7 +31,7 @@ fn signer_signs_only_trading_calls_for_its_own_user() {
     let s = signer();
     let btc = MarketRef { symbol_id: 20000, price_decimals: 0, qty_decimals: 4 };
     let q = [NewQuote { client_id: client_order_id("pm-1").unwrap(), side: 1, px: 61000.0, sz: 0.0004 }];
-    assert!(s.sign(&calls::batch_place_post_only(USER, &btc, &q).unwrap(), 1, GAS).is_ok());
+    assert!(s.sign(&calls::batch_place_post_only(USER, &btc, &q, None).unwrap(), 1, GAS).is_ok());
     assert!(s.sign(&calls::cancel_all(USER, 0), 2, GAS).is_ok());
     assert!(s.sign(&calls::update_leverage(USER, 20000, 3), 3, GAS).is_ok());
 
@@ -65,7 +65,7 @@ fn a_cancel_only_signer_signs_cancels_and_nothing_else() {
     assert!(s.sign(&calls::batch_cancel_by_client_id(USER, 20000, &[id]).unwrap(), 2, GAS).is_ok());
     let q = [NewQuote { client_id: id, side: 1, px: 61000.0, sz: 0.0004 }];
     for refused in [
-        calls::batch_place_post_only(USER, &btc, &q).unwrap(),
+        calls::batch_place_post_only(USER, &btc, &q, None).unwrap(),
         calls::reduce_only_market(USER, &btc, id, -1, 0.0004, "0.01", None, bot_popdex::order_params::stp::CANCEL_MAKER).unwrap(),
         calls::update_leverage(USER, 20000, 3),
     ] {

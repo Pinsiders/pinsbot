@@ -36,6 +36,7 @@ fn calldata_matches_viem() {
             NewQuote { client_id: client_order_id("pm-1-1").unwrap(), side: 1, px: 61414.0, sz: 0.0004 },
             NewQuote { client_id: client_order_id("pm-1-2").unwrap(), side: -1, px: 61416.0, sz: 0.0004 },
         ],
+        None,
     )
     .unwrap();
     assert_eq!(place.data, bytes(&c["batch_place"]), "batchPlaceOrders");

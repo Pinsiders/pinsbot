@@ -18,13 +18,15 @@
 //! (`succeeded`, `code`), and that is what decides. The $15 minimum after lot rounding is
 //! checked on the ticker the price book polls (`prices.rs`).
 
+use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, B256};
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
-use bot_popdex::calls::{self, BuilderFee, Call};
+use bot_popdex::calls::{self, BuilderFee, Call, NewQuote};
 use bot_popdex::order_params::stp;
 use bot_popdex::receipts::{OrderEvent, leverage_outcome, order_events};
 use bot_popdex::rest::{RestClient, SharedBudget};
@@ -35,7 +37,7 @@ use bot_popdex::{Error as PdError, Network};
 use serde_json::Value;
 use std::sync::Arc;
 
-use super::{Entry, Fill, LimitState, Placed, Pnl, Resting, Spec, Specs, Venue, check_notional, size};
+use super::{BUDGET_BUSY, Entry, Fill, LimitState, MakerOrder, OrderState, Placed, Pnl, Reduced, Resting, Spec, Specs, Venue, check_notional, size};
 use crate::command::Exchange;
 use crate::markets::{Market, MarketInfo, Markets};
 use crate::prices::PriceBook;
@@ -85,6 +87,10 @@ pub struct PopdexLive {
     stp: u8,
     /// The leverage `prepare` read, for the `open` that follows: (symbol, leverage, when).
     prepared: Mutex<Option<(String, u32, Instant)>>,
+    /// The Builder fee on market making orders (`BOT_MAKER_BUILDER_FEE`).
+    maker_fee: Option<BuilderFee>,
+    /// Numbers market making's client order ids (`mm-<n>`), unique on this account.
+    next_quote: AtomicU64,
 }
 
 /// How long a leverage read ahead by `prepare` stays good for `open`, which follows within
@@ -183,7 +189,44 @@ impl PopdexLive {
             ops: tokio::sync::Mutex::new(()),
             stp: stp_from_env(),
             prepared: Mutex::new(None),
+            maker_fee: fee,
+            next_quote: AtomicU64::new(now_ms() as u64),
         })
+    }
+
+    /// The Builder fee on market making orders (0.002% by default, not the trades' fee).
+    pub fn with_maker_fee(mut self, fee: Option<BuilderFee>) -> Self {
+        self.maker_fee = fee;
+        self
+    }
+
+    /// Waits for the receipt of `hash` as `confirm` does, and gives it whole: None when it did
+    /// not arrive in time; an error when the transaction failed.
+    async fn receipt_of(&self, hash: B256) -> Result<Option<Value>, String> {
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Ok(Some(r)) = self.rpc.receipt(hash).await {
+                if r["status"].as_str() != Some("0x1") {
+                    let why = self.rpc.tx_failure(hash).await.ok().flatten().unwrap_or_else(|| "rejected".into());
+                    return Err(format!("PopDEX rejected the transaction: {why}"));
+                }
+                return Ok(Some(r));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Takes back quotes whose ids are not known (their receipt was late or said nothing):
+    /// cancelled by the client ids we gave them, so none is left on the book unfollowed.
+    async fn withdraw(&self, symbol_id: u16, quotes: &[NewQuote], t: &mut Stages) {
+        let ids: Vec<B256> = quotes.iter().map(|q| q.client_id).collect();
+        let sent = match calls::batch_cancel_by_client_id(self.account, symbol_id, &ids) {
+            Ok(call) => self.submit(call, "withdraw", t).await.map(|_| ()),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = sent {
+            tracing::error!("PopDEX: could not withdraw {} quote(s) of {} whose ids are unknown: {e}", quotes.len(), self.account);
+        }
     }
 
     /// The position held in `symbol` (REST, weight 5).
@@ -416,15 +459,49 @@ fn not_filled(status: &str, reason: &str, side: i8) -> String {
     }
 }
 
+/// The fees an order took, from its details or its history row: the trading fees and the
+/// Builder fee, positive there.
+fn fee_of(o: &Value) -> f64 {
+    o["feeDetail"].as_array().into_iter().flatten().map(|f| num(&f["fee"])).sum::<f64>() + num(&o["builderFee"])
+}
+
+/// What a batch of post-only quotes became, from its receipt: each quote's order id, or None
+/// for one PopDEX did not take. An error when the receipt lists none of them.
+fn batch_ids(receipt: &Value, quotes: &[NewQuote]) -> Result<Vec<Option<u128>>, String> {
+    let mut by_client: HashMap<B256, u128> = HashMap::new();
+    let mut listed = false;
+    for e in order_events(receipt) {
+        match e {
+            OrderEvent::BatchCreated { order_ids, client_ids, ok, succeeded, code, .. } => {
+                listed = true;
+                if !succeeded && ok == 0 {
+                    return Err(format!("PopDEX refused the orders (code {code})"));
+                }
+                by_client.extend(client_ids.into_iter().zip(order_ids).filter(|(_, id)| *id != 0));
+            }
+            OrderEvent::Created { order_id, client_id, succeeded, .. } => {
+                listed = true;
+                if succeeded && order_id != 0 {
+                    by_client.insert(client_id, order_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !listed {
+        return Err("the receipt did not list the orders".into());
+    }
+    Ok(quotes.iter().map(|q| by_client.get(&q.client_id).copied()).collect())
+}
+
 /// A filled order's details from Get Order Details.
 fn filled_from(o: &Value, side: i8) -> Filled {
-    let trading: f64 = o["feeDetail"].as_array().into_iter().flatten().map(|f| num(&f["fee"])).sum();
     let at_ms = match &o["updatedAt"] {
         Value::String(s) => s.parse().ok(),
         Value::Number(n) => n.as_i64(),
         _ => None,
     };
-    Filled { qty: f64::from(side) * num(&o["filledQty"]), px: num(&o["avgDealPrice"]), at_ms, fee: trading + num(&o["builderFee"]), exact: true }
+    Filled { qty: f64::from(side) * num(&o["filledQty"]), px: num(&o["avgDealPrice"]), at_ms, fee: fee_of(o), exact: true }
 }
 
 /// The position in `symbol` from Get Position's list (one row in one-way mode).
@@ -556,6 +633,154 @@ impl Venue for PopdexLive {
         let v = self.rest.order_history_quiet(self.account, &m.symbol).await.map_err(|e| e.to_string())?;
         let found = v.as_array().into_iter().flatten().find(|o| id_of(&o["orderId"]) == Some(r.order_id));
         found.map(|o| state_from(o, r)).ok_or_else(|| "not in PopDEX's order history yet".into())
+    }
+
+    /// The cancel and the quotes go back to back (time-based nonces keep their order), and the
+    /// two receipts are awaited together.
+    async fn maker_orders(&self, market: &Market, cancel: &[u128], place: &[MakerOrder]) -> Result<Vec<Option<u128>>, String> {
+        if cancel.is_empty() && place.is_empty() {
+            return Ok(Vec::new());
+        }
+        let m = self.markets.get(market)?;
+        // quotes give way to trades; a cancel alone never waits for the budget
+        if !place.is_empty() && !self.budget_free() {
+            return Err(BUDGET_BUSY.into());
+        }
+        // on the tick and never through it (a buy rounds down, a sell up), on the lot
+        let quotes = place
+            .iter()
+            .map(|o| {
+                let n = self.next_quote.fetch_add(1, Ordering::Relaxed);
+                let client_id = calls::client_order_id(&format!("mm-{n}")).map_err(|e| e.to_string())?;
+                Ok(NewQuote { client_id, side: o.side, px: on_tick(o.price, m.tick, o.side < 0), sz: size(o.qty * o.price, o.price, m.lot).0 })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut t = Stages::start();
+        let _one_at_a_time = self.ops.lock().await;
+        t.mark("turn");
+        let cancel_tx = match cancel {
+            [] => None,
+            ids => Some(self.submit(calls::batch_cancel_by_order_id(self.account, m.symbol_id, ids).map_err(|e| e.to_string())?, "cancel", &mut t).await?),
+        };
+        let place_tx = match quotes.as_slice() {
+            [] => None,
+            q => Some(
+                self.submit(calls::batch_place_post_only(self.account, &m.market_ref(), q, self.maker_fee).map_err(|e| e.to_string())?, "quotes", &mut t)
+                    .await?,
+            ),
+        };
+        let wait = |hash: Option<B256>| async move {
+            match hash {
+                Some(h) => self.receipt_of(h).await,
+                None => Ok(None),
+            }
+        };
+        let (cancelled, placed) = tokio::join!(wait(cancel_tx), wait(place_tx));
+        t.mark("receipts");
+        if let Err(e) = cancelled {
+            // an order that filled meanwhile cannot be cancelled: its state says what happened
+            tracing::info!("PopDEX market making cancel on {}: {e}", m.symbol);
+        }
+        let ids = match (place_tx, placed) {
+            (None, _) => Vec::new(),
+            (Some(_), Err(e)) => return Err(e),
+            (Some(_), Ok(Some(receipt))) => match batch_ids(&receipt, &quotes) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    self.withdraw(m.symbol_id, &quotes, &mut t).await;
+                    return Err(e);
+                }
+            },
+            (Some(_), Ok(None)) => {
+                self.withdraw(m.symbol_id, &quotes, &mut t).await;
+                return Err("PopDEX did not confirm the orders in time".into());
+            }
+        };
+        tracing::debug!("PopDEX market making {}: {}; {} cancelled, {} placed", m.symbol, t.line(), cancel.len(), ids.iter().flatten().count());
+        Ok(ids)
+    }
+
+    /// The open orders (weight 5), then the history (weight 20) for those that left it; both
+    /// background reads.
+    async fn order_states(&self, market: &Market, ids: &[u128]) -> Result<Vec<OrderState>, String> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let m = self.markets.get(market)?;
+        let open = self.rest.open_orders_quiet(self.account).await.map_err(|e| e.to_string())?;
+        let rows: Vec<&Value> = open.as_array().into_iter().flatten().collect();
+        let mut out = Vec::new();
+        let mut gone = Vec::new();
+        for &id in ids {
+            match rows.iter().find(|o| id_of(&o["orderId"]) == Some(id)) {
+                Some(o) => out.push(OrderState { id, filled: num(&o["filledQty"]), live: true, fee: None }),
+                None => gone.push(id),
+            }
+        }
+        if !gone.is_empty() {
+            let history = self.rest.order_history_quiet(self.account, &m.symbol).await.map_err(|e| e.to_string())?;
+            for id in gone {
+                if let Some(o) = history.as_array().into_iter().flatten().find(|o| id_of(&o["orderId"]) == Some(id)) {
+                    let live = stage_of(o["status"].as_str().unwrap_or_default()) == Stage::Live;
+                    out.push(OrderState { id, filled: num(&o["filledQty"]), live, fee: (!live).then(|| fee_of(o)) });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn position_qty(&self, market: &Market) -> Result<f64, String> {
+        let m = self.markets.get(market)?;
+        Ok(self.position(&m.symbol).await?.qty)
+    }
+
+    fn budget_free(&self) -> bool {
+        self.rest.budget.lock().expect("budget lock").allow(true, Instant::now()).is_ok()
+    }
+
+    async fn set_leverage(&self, market: &Market, leverage: u32) -> Result<u32, String> {
+        let m = self.markets.get(market)?;
+        if leverage > m.max_leverage {
+            return Err(format!("{} takes at most {}x", market.name(), m.max_leverage));
+        }
+        let mut t = Stages::start();
+        let _one_at_a_time = self.ops.lock().await;
+        let current = self.leverage_on(&m).await;
+        if current == leverage {
+            return Ok(leverage);
+        }
+        let lev = u8::try_from(leverage).map_err(|_| "leverage too high".to_string())?;
+        let hash = self.submit(calls::update_leverage(self.account, m.symbol_id, lev), "leverage", &mut t).await?;
+        let (checks, sent) = self.confirm(hash, leverage_change_outcome).await;
+        t.mark(confirmed("leverage", checks, &sent));
+        tracing::info!("PopDEX leverage {} for market making: {}", m.symbol, t.line());
+        match sent {
+            Ok(_) => Ok(leverage),
+            // PopDEX does not lower leverage under an open position: what it kept
+            Err(e) => match self.leverage_on(&m).await {
+                0 => Err(e),
+                kept => Ok(kept),
+            },
+        }
+    }
+
+    async fn reduce_by(&self, market: &Market, qty: f64) -> Result<Reduced, String> {
+        let m = self.markets.get(market)?;
+        let side: i8 = if qty > 0.0 { 1 } else { -1 };
+        let q = size(qty.abs(), 1.0, m.lot).0;
+        if q <= 0.0 {
+            return Err(format!("{} {} is less than one lot", qty.abs(), market.name()));
+        }
+        let px = self.prices.quote(&m.symbol, now_ms()).map(|p| p.touch(side)).unwrap_or(0.0);
+        let mut t = Stages::start();
+        let _one_at_a_time = self.ops.lock().await;
+        t.mark("turn");
+        let call = calls::reduce_only_market(self.account, &m.market_ref(), self.client_id()?, side, q, SLIPPAGE, self.maker_fee, self.stp)
+            .map_err(|e| e.to_string())?;
+        let sent = self.send(call, "close", &mut t).await?;
+        let f = self.fill(&sent, side, (f64::from(side) * q, px), &mut t).await?;
+        tracing::info!("PopDEX market making close {}: {}; {} at {}", m.symbol, t.line(), f.qty, f.px);
+        Ok(Reduced { qty: f.qty, px: f.px, fee: f.fee })
     }
 }
 
@@ -824,6 +1049,41 @@ mod tests {
             LimitState::Filled(f) => assert!((f.pnl.unwrap().usd - -12.645541).abs() < 1e-6, "{:?}", f.pnl),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A receipt carrying one `OrderBatchCreate` event.
+    fn batch_receipt(order_ids: Vec<u128>, client_ids: Vec<B256>, ok: u8, failed: u8, succeeded: bool) -> Value {
+        use alloy_sol_types::SolEvent;
+        let ev = bot_popdex::abi::IOrder::OrderBatchCreate {
+            account: Address::ZERO,
+            symbol: 20000,
+            orderIds: order_ids,
+            clientOids: client_ids,
+            succeededCount: ok,
+            failedCount: failed,
+            succeeded,
+            code: if succeeded { 0 } else { 3010 },
+        };
+        let data = ev.encode_log_data();
+        let topics: Vec<String> = data.topics().iter().map(|t| format!("{t}")).collect();
+        let hex: String = data.data.iter().map(|b| format!("{b:02x}")).collect();
+        json!({"status": "0x1", "logs": [{"address": format!("{}", bot_popdex::config::precompile::ORDER), "topics": topics, "data": format!("0x{hex}")}]})
+    }
+
+    #[test]
+    fn a_batch_of_quotes_reads_each_one_s_id_from_its_receipt() {
+        let cid = |s: &str| calls::client_order_id(s).unwrap();
+        let quotes =
+            [NewQuote { client_id: cid("mm-1"), side: 1, px: 60_000.0, sz: 0.0075 }, NewQuote { client_id: cid("mm-2"), side: -1, px: 60_010.0, sz: 0.0074 }];
+        let both = batch_receipt(vec![11, 12], vec![cid("mm-1"), cid("mm-2")], 2, 0, true);
+        assert_eq!(batch_ids(&both, &quotes), Ok(vec![Some(11), Some(12)]));
+        let one = batch_receipt(vec![0, 12], vec![cid("mm-1"), cid("mm-2")], 1, 1, true);
+        assert_eq!(batch_ids(&one, &quotes), Ok(vec![None, Some(12)]), "one not taken");
+        let none = batch_receipt(vec![0, 0], vec![cid("mm-1"), cid("mm-2")], 0, 2, false);
+        assert_eq!(batch_ids(&none, &quotes), Err("PopDEX refused the orders (code 3010)".into()));
+        assert_eq!(batch_ids(&json!({"status": "0x1", "logs": []}), &quotes), Err("the receipt did not list the orders".into()), "unknown: withdrawn");
+        let row = json!({"feeDetail": [{"fee": "0.12"}, {"fee": "0.03"}], "builderFee": "0.45"});
+        assert!((fee_of(&row) - 0.6).abs() < 1e-9);
     }
 
     #[test]

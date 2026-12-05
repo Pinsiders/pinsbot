@@ -35,5 +35,6 @@ redb = "5.0.0"
 
 [dev-dependencies]
 alloy-signer.workspace = true
+alloy-sol-types.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 futures-util.workspace = true

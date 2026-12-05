@@ -974,6 +974,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-signer",
  "alloy-signer-local",
+ "alloy-sol-types",
  "async-trait",
  "axum",
  "base64 0.22.1",

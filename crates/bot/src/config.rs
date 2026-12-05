@@ -30,6 +30,9 @@ impl std::fmt::Debug for Secret {
 
 /// PopDEX's highest futures Builder fee (0.1%), from its Builder guide.
 pub const MAX_BUILDER_FEE: f64 = 0.001;
+/// The Builder fee on market making orders unless `BOT_MAKER_BUILDER_FEE` sets another:
+/// 0.002% (the owner's call on 2026-12-05; Vesper takes 0.003%).
+pub const DEFAULT_MAKER_FEE: &str = "0.00002";
 
 /// setup code stay in the tree, but no setting can turn them on; flipping this (and the site)
 /// is the only way back.
@@ -129,6 +132,14 @@ pub struct Config {
     /// `BOT_ADMIN_HANDLE`: the X account blocked users are told to message (default
     /// `pinsiderorg`).
     pub admin_handle: String,
+    /// Market making (`maker.rs`, `BOT_MAKER_*`).
+    pub maker: crate::maker::Settings,
+    /// `BOT_MAKER_BUILDER_FEE`: the Builder fee on market making orders ([`DEFAULT_MAKER_FEE`]
+    /// unless set); None charges none.
+    pub maker_fee: Option<Fee>,
+    /// `POPDEX_WEIGHT_LIMIT`: PopDEX's request budget for this server's IP, weight a minute
+    /// (1,200 unless PopDEX raised it). Background reads give way at 7/12 of it.
+    pub popdex_weight_limit: u32,
 }
 
 /// X's limit on `GET /2/users/:id/mentions` is 300 requests per 15 minutes per user: one
@@ -240,6 +251,35 @@ impl Config {
             "poll" => Source::Poll,
             other => return Err(format!("BOT_MENTIONS: {other} (use filtered, activity or poll)")),
         };
+        let maker = crate::maker::Settings {
+            on: switch("BOT_MAKER", false)?,
+            market: get("BOT_MAKER_MARKET").unwrap_or_else(|| "BTC".into()).trim().to_uppercase(),
+            check_ms: parse("BOT_MAKER_CHECK_MS", get("BOT_MAKER_CHECK_MS"), 5_000)?,
+            requote_bps: parse("BOT_MAKER_REQUOTE_BPS", get("BOT_MAKER_REQUOTE_BPS"), 5.0)?,
+            max_loss_pct: parse("BOT_MAKER_MAX_LOSS_PCT", get("BOT_MAKER_MAX_LOSS_PCT"), 0.0)?,
+            ..crate::maker::Settings::default()
+        };
+        if maker.check_ms < 1_000 || !(0.0..f64::INFINITY).contains(&maker.requote_bps) || !(0.0..=100.0).contains(&maker.max_loss_pct) {
+            return Err("BOT_MAKER_CHECK_MS must be at least 1000, BOT_MAKER_REQUOTE_BPS 0 or more, BOT_MAKER_MAX_LOSS_PCT 0 to 100".into());
+        }
+        let maker_set = get("BOT_MAKER_BUILDER_FEE");
+        let raw = maker_set.clone().unwrap_or_else(|| DEFAULT_MAKER_FEE.into()).trim().to_string();
+        let r: f64 = raw.parse().map_err(|_| format!("BOT_MAKER_BUILDER_FEE: cannot read {raw:?}"))?;
+        if !(0.0..=MAX_BUILDER_FEE).contains(&r) {
+            return Err(format!("BOT_MAKER_BUILDER_FEE must be 0 to {MAX_BUILDER_FEE} (PopDEX's futures maximum, 0.1%)"));
+        }
+        let builder = fee.as_ref().map(|f| f.builder).or_else(|| get("BOT_BUILDER_ADDRESS").and_then(|a| a.trim().parse().ok()));
+        let maker_fee = match (builder, r > 0.0) {
+            (_, false) => None,
+            (Some(builder), true) => Some(Fee { builder, rate_fixed: dec_to_u256(&raw).map_err(|e| format!("BOT_MAKER_BUILDER_FEE: {e}"))?, rate: raw }),
+            (None, true) if maker_set.is_some() => return Err("BOT_MAKER_BUILDER_FEE needs BOT_BUILDER_ADDRESS (the Builder account's address)".into()),
+            // no Builder account at all: no fee on market making either
+            (None, true) => None,
+        };
+        let popdex_weight_limit: u32 = parse("POPDEX_WEIGHT_LIMIT", get("POPDEX_WEIGHT_LIMIT"), 1_200)?;
+        if popdex_weight_limit < 120 {
+            return Err("POPDEX_WEIGHT_LIMIT: PopDEX's weight a minute for this IP, at least 120".into());
+        }
         let x_bearer = get("X_BEARER_TOKEN").map(Secret);
         if source != Source::Poll && x_bearer.is_none() {
             return Err("BOT_MENTIONS=filtered and activity need X_BEARER_TOKEN (the app's Bearer token); or set BOT_MENTIONS=poll".into());
@@ -280,6 +320,9 @@ impl Config {
             state_file: PathBuf::from(get("BOT_STATE_FILE").unwrap_or_else(|| "bot-state.log".into())),
             admin_token: get("BOT_ADMIN_TOKEN").map(|t| Secret(t.trim().to_string())).filter(|t| !t.0.is_empty()),
             admin_handle: get("BOT_ADMIN_HANDLE").unwrap_or_else(|| "pinsiderorg".into()).trim().trim_start_matches('@').to_string(),
+            maker,
+            maker_fee,
+            popdex_weight_limit,
         };
         if cfg.poll < Duration::from_millis(MIN_POLL_MS) {
             return Err(format!("BOT_POLL_MS must be at least {MIN_POLL_MS} (X allows 300 mentions reads per 15 minutes per user)"));
@@ -374,10 +417,20 @@ mod tests {
         let mut v = without("BOT_BUILDER_ADDRESS");
         v.push(("BOT_BUILDER_FEE", "0"));
         let c = Config::from_lookup(env(&v)).unwrap();
-        assert!(c.fee.is_none(), "no fee, no Builder address needed");
+        assert!(c.fee.is_none() && c.maker_fee.is_none(), "no fee, no Builder address needed");
         let mut v = BASE.to_vec();
         v.push(("BOT_BUILDER_FEE", "0.002"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("0.1%"), "above PopDEX's maximum");
+        // market making: 0.002% unless set
+        let maker = |extra: &[(&'static str, &'static str)]| {
+            let mut v = BASE.to_vec();
+            v.extend_from_slice(extra);
+            Config::from_lookup(env(&v)).map(|c| c.maker_fee.map(|f| (f.rate, f.rate_fixed)))
+        };
+        assert_eq!(maker(&[]), Ok(Some(("0.00002".into(), alloy_primitives::U256::from(20_000_000_000_000u64)))), "1e18 is 100%");
+        assert_eq!(maker(&[("BOT_MAKER_BUILDER_FEE", "0")]), Ok(None));
+        assert_eq!(maker(&[("BOT_MAKER_BUILDER_FEE", "0.0001")]).unwrap().map(|f| f.0), Some("0.0001".into()));
+        assert!(maker(&[("BOT_MAKER_BUILDER_FEE", "0.01")]).unwrap_err().contains("0.1%"));
         let mut v = BASE.to_vec();
         v.push(("BOT_PUBLIC_URL", "http://pin.example"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("https"));

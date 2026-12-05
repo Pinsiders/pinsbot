@@ -623,6 +623,7 @@ async fn rig_full(mode: ExecMode, venue: Option<Arc<dyn Venue>>, balance: f64, a
         markets: Arc::new(markets),
         prices: prices(),
         fee: Some(BuilderFee { builder: f.builder, rate: f.rate_fixed }),
+        maker_fee: Some(BuilderFee { builder: f.builder, rate: f.rate_fixed }),
         budget: shared_budget(700),
         http: bot_popdex::rest::http_client().unwrap(),
     };
@@ -649,6 +650,7 @@ async fn rig_full(mode: ExecMode, venue: Option<Arc<dyn Venue>>, balance: f64, a
         resume_at_ms: Mutex::new(0),
         lanes: Default::default(),
         watch: bot::watch::Watch::default().with_tick(Duration::from_millis(50)),
+        makers: bot::maker::Makers::new(bot::maker::Settings { on: true, check_ms: 50, tick: Duration::from_millis(20), ..Default::default() }),
     });
     (app, s)
 }
@@ -780,6 +782,106 @@ async fn a_limit_through_the_price_fills_at_once() {
     );
     assert!(app.watch.is_empty(), "nothing to follow");
     let _ = std::fs::remove_file(&claims);
+}
+
+/// A reply without the lines that differ on every run (how long market making ran).
+fn steady(t: &str) -> String {
+    t.lines().filter(|l| !l.starts_with("⏱ Ran ")).collect::<Vec<_>>().join("\n")
+}
+
+/// Waits until `ok` holds for the app (market making works on its own time).
+async fn until(app: &App, what: &str, ok: impl Fn(&App) -> bool) {
+    for _ in 0..200 {
+        if ok(app) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("never: {what}");
+}
+
+#[tokio::test]
+async fn market_making_quotes_both_sides_then_stops_and_closes_what_it_holds() {
+    let claims = temp("makestop");
+    let book = prices();
+    let (app, s) = rig_with(Some(paper_on(&book)), 1_000.0, &[ANA], &claims).await;
+    add(&s, 1, ANA, "@pinbot make start btc 10x", 1);
+    assert_eq!(app.poll_once().await, 1);
+    assert_eq!(
+        replies(&s)[0].1,
+        "🤖 Market making: BTC · 10x\n💵 Quotes: $4,500.00 a side, from your $1,000.00 balance\n🧾 Maker orders only: buys at the bid, sells at the ask\n🛑 make stop ends it\n🏦 PopDEX paper"
+    );
+    // a buy at the bid and a sell at the ask
+    until(&app, "two quotes", |a| a.makers.get(ANA).is_some_and(|r| r.quotes.len() == 2)).await;
+    let quotes = app.makers.get(ANA).unwrap().quotes;
+    assert_eq!((quotes[0].side, quotes[0].price, quotes[1].side, quotes[1].price), (1, 60_000.0, -1, 60_010.0));
+    // someone sells into the bid: it holds 0.075 BTC and quotes only the sell back
+    book.set("BTCUSDT", 59_990.0, 60_000.0, bot_popdex::ws::now_ms());
+    until(&app, "the buy filled", |a| a.makers.get(ANA).is_some_and(|r| (r.inventory - 0.075).abs() < 1e-9 && r.quotes.iter().all(|q| q.side < 0))).await;
+    // the price falls away; the user stops it: the quotes go, and what it holds is sold
+    book.set("BTCUSDT", 59_900.0, 59_910.0, bot_popdex::ws::now_ms());
+    add(&s, 2, ANA, "@pinbot make stop", 0);
+    assert_eq!(app.poll_once().await, 1);
+    let r = replies(&s);
+    assert_eq!(
+        steady(&r[1].1),
+        "⏹ Market making stopped: BTC\n🔄 2 fills · $8,992.50 traded\n🎯 Sold the 0.075 BTC it held at 59,900.00\n📉 PnL: -$7.50 after $0.00 in fees\n🏦 PopDEX paper"
+    );
+    assert!(r[1].1.contains("\n⏱ Ran "), "{}", r[1].1);
+    assert!(app.makers.is_empty());
+    // nothing is left on the book or in the position
+    let venue = app.accounts.pick(ANA, None, bot_popdex::ws::now_ms()).unwrap();
+    assert_eq!(venue.position_qty(&Market::new("BTC")).await.unwrap(), 0.0);
+    assert!(venue.open_order_ids().await.unwrap().is_empty());
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+async fn a_trade_in_its_market_stops_market_making_first() {
+    let claims = temp("maketrade");
+    let book = prices();
+    let (app, s) = rig_with(Some(paper_on(&book)), 1_000.0, &[ANA], &claims).await;
+    let started = add(&s, 1, ANA, "@pinbot make start eth", 1);
+    assert_eq!(app.poll_once().await, 1);
+    assert!(replies(&s)[0].1.starts_with("🤖 Market making: ETH · 1x\n💵 Quotes: $450.00 a side"), "{}", replies(&s)[0].1);
+    until(&app, "two quotes", |a| a.makers.get(ANA).is_some_and(|r| r.quotes.len() == 2)).await;
+    add(&s, 2, ANA, "@pinbot long eth 100$", 0);
+    assert_eq!(app.poll_once().await, 1);
+    let r = replies_reach(&s, 3).await;
+    assert!(app.makers.is_empty(), "stopped before the trade");
+    // the second reply under the post that started it
+    let stop = r.iter().filter(|(post, _)| *post == started).nth(1).map(|(_, t)| t.clone()).expect("a reply under the post that started it");
+    assert!(stop.starts_with("⏹ Market making stopped: ETH\n📝 You traded ETH yourself, so it stopped first\n⏱ Ran "), "{stop}");
+    assert!(stop.contains("\n🔄 0 fills · $0.00 traded\n📈 PnL: $0.00 after $0.00 in fees"), "{stop}");
+    assert!(r.iter().any(|(_, t)| t.starts_with("🟢 Long ETH · 1x\n💵 Size: $100.00")), "the trade went through: {r:?}");
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+async fn market_making_refusals_say_why() {
+    let claims = temp("makerefuse");
+    let poor: Arc<dyn Venue> = Arc::new(Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(popdex_markets()), prices(), 10.0));
+    let (app, s) = rig_with(Some(poor), 10.0, &[ANA], &claims).await;
+    add(&s, 1, ANA, "@pinbot make stop", 4);
+    add(&s, 2, ANA, "@pinbot make start btc", 3);
+    add(&s, 3, ANA, "@pinbot make start btc 500$", 2);
+    add(&s, 4, ANA, "@pinbot make start btc 200x", 1);
+    assert_eq!(app.poll_once().await, 4);
+    let r: Vec<String> = replies(&s).into_iter().map(|(_, t)| t).collect();
+    assert_eq!(r[0], "⛔ Not executed\n📝 Market making is not running\n💡 Try: make start btc 10x");
+    assert_eq!(r[1], "⛔ Not executed\n📝 Market making on BTC at 1x needs $33.33 available for $15.00 quotes");
+    assert!(r[2].starts_with("⛔ Not executed\n📝 I found market making quotes with your balance, so it takes no amount"), "{}", r[2]);
+    assert_eq!(r[3], "⛔ Not executed\n📝 BTC takes at most 100x");
+    assert!(app.makers.is_empty());
+    // one run at a time
+    let claims2 = temp("maketwice");
+    let (app, s) = rig_with(Some(paper_on(&prices())), 1_000.0, &[ANA], &claims2).await;
+    add(&s, 1, ANA, "@pinbot make start btc", 2);
+    add(&s, 2, ANA, "@pinbot make start eth 5x", 1);
+    assert_eq!(app.poll_once().await, 2);
+    assert_eq!(replies(&s)[1].1, "⛔ Not executed\n📝 Market making already runs on BTC; make stop ends it first");
+    let _ = std::fs::remove_file(&claims);
+    let _ = std::fs::remove_file(&claims2);
 }
 
 fn temp(name: &str) -> std::path::PathBuf {

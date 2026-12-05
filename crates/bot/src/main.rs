@@ -344,8 +344,10 @@ async fn main() -> Result<(), String> {
     let master = Arc::new(MasterKey::from_hex(&cfg.master_key.0)?);
     // during a deploy the previous server may still be stopping: take the store over when it lets go
     let users = Arc::new(Users::open_when_free(&cfg.users_file, &cfg.audit_file, Duration::from_secs(60))?);
-    // one PopDEX request budget for this IP, shared by onboarding and every user's venue
-    let budget = shared_budget(700);
+    // one PopDEX request budget for this IP, shared by onboarding and every user's venue;
+    // background reads (the ticker poll, the limit watcher, market making) give way at 7/12 of
+    // it (700 of PopDEX's usual 1,200)
+    let budget = shared_budget(cfg.popdex_weight_limit * 7 / 12);
     // and one HTTP/2 client for all of PopDEX: the ticker poll every 2 s keeps its connection
     // warm for every user's trades
     let popdex_http = bot_popdex::rest::http_client().map_err(|e| e.to_string())?;
@@ -361,13 +363,20 @@ async fn main() -> Result<(), String> {
     };
     let onboarding = Arc::new(onboarding);
     let order_fee = cfg.fee.as_ref().map(|f| BuilderFee { builder: f.builder, rate: f.rate_fixed });
-    let popdex_side = PopdexSide { network: cfg.network, markets, prices, fee: order_fee, budget, http: popdex_http };
+    // market making's own, lower Builder fee (0.002% unless BOT_MAKER_BUILDER_FEE sets another)
+    let maker_fee = cfg.maker_fee.as_ref().map(|f| BuilderFee { builder: f.builder, rate: f.rate_fixed });
+    let popdex_side = PopdexSide { network: cfg.network, markets, prices, fee: order_fee, maker_fee, budget, http: popdex_http };
     // every ready user's venue is warm before the first mention is read
     let ready = accounts.sync(now_ms());
     let model = cfg.model_url.as_deref().map(|u| ModelClient::new(u, cfg.model_min_confidence)).transpose()?;
     let claims = ClaimLog::open(&cfg.state_file).map_err(|e| format!("{}: {e}", cfg.state_file.display()))?;
     // the limit orders followed, kept beside the users store (`watch.rs`)
     let watch = bot::watch::Watch::open(&cfg.users_file.with_file_name("limits.json"))?;
+    // and the market making runs (`maker.rs`)
+    let makers = bot::maker::Makers::open(&cfg.users_file.with_file_name("makers.json"), cfg.maker.clone())?;
+    if !cfg.maker.on && !makers.is_empty() {
+        tracing::warn!("BOT_MAKER is off, but {} market making run(s) are kept: they go on; make start is refused", makers.len());
+    }
     let app = Arc::new(App {
         bot_handle: cfg.bot_handle.clone(),
         bot_user_id: bot_user_id.clone(),
@@ -385,11 +394,15 @@ async fn main() -> Result<(), String> {
         resume_at_ms: Mutex::new(0),
         lanes: Default::default(),
         watch,
+        makers,
     });
     // the workers and the limit watcher, now: orders kept from before a restart are followed
     // before any new post arrives
     if !app.watch.is_empty() {
         tracing::info!("following {} limit order(s) kept from before", app.watch.len());
+    }
+    if !app.makers.is_empty() {
+        tracing::info!("market making for {} user(s) kept from before", app.makers.len());
     }
     app.start_workers();
     let shared = Arc::new(Shared {

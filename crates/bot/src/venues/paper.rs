@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
-use super::{Entry, Fill, LimitState, Placed, Pnl, Resting, Spec, Specs, Venue, check_notional, size};
+use super::{Entry, Fill, LimitState, MakerOrder, OrderState, Placed, Pnl, Reduced, Resting, Spec, Specs, Venue, check_notional, size};
 use crate::command::Exchange;
 use crate::markets::Market;
 use crate::prices::PriceBook;
@@ -38,6 +38,8 @@ struct PaperBook {
     resting: Vec<PaperOrder>,
     finished: HashMap<u128, LimitState>,
     next_id: u128,
+    /// The leverage set on a market for market making (1x where none was).
+    leverage: HashMap<Market, u32>,
 }
 
 pub struct Paper {
@@ -50,7 +52,14 @@ pub struct Paper {
 
 impl Paper {
     pub fn new(label: &'static str, exchange: Exchange, specs: Arc<dyn Specs>, prices: PriceBook, balance_usd: f64) -> Self {
-        let book = PaperBook { available: balance_usd, positions: HashMap::new(), resting: Vec::new(), finished: HashMap::new(), next_id: 1 };
+        let book = PaperBook {
+            available: balance_usd,
+            positions: HashMap::new(),
+            resting: Vec::new(),
+            finished: HashMap::new(),
+            next_id: 1,
+            leverage: HashMap::new(),
+        };
         Self { label, exchange, specs, prices, book: Mutex::new(book) }
     }
 
@@ -148,6 +157,94 @@ impl Venue for Paper {
 
     /// Fills the resting orders the price has reached, then lists the rest.
     async fn open_order_ids(&self) -> Result<Vec<u128>, String> {
+        Ok(self.fill_crossed())
+    }
+
+    async fn limit_outcome(&self, _m: &Market, r: &Resting) -> Result<LimitState, String> {
+        let b = self.book.lock().expect("paper lock");
+        if b.resting.iter().any(|o| o.id == r.order_id) {
+            return Ok(LimitState::Open);
+        }
+        b.finished.get(&r.order_id).cloned().ok_or_else(|| "no such paper order".into())
+    }
+
+    /// A post-only order that would trade at once is refused (None), as PopDEX cancels it.
+    async fn maker_orders(&self, m: &Market, cancel: &[u128], place: &[MakerOrder]) -> Result<Vec<Option<u128>>, String> {
+        let spec = self.specs.spec(m)?;
+        let (bid, ask) = (self.touch(&spec, -1)?, self.touch(&spec, 1)?);
+        let mut b = self.book.lock().expect("paper lock");
+        let (gone, kept): (Vec<PaperOrder>, Vec<PaperOrder>) = std::mem::take(&mut b.resting).into_iter().partition(|o| cancel.contains(&o.id));
+        b.resting = kept;
+        for o in gone {
+            b.finished.insert(o.id, LimitState::Cancelled { reason: "UserRequest".into(), filled: None });
+        }
+        let leverage = b.leverage.get(m).copied().unwrap_or(1);
+        let mut ids = Vec::new();
+        for o in place {
+            if (o.side > 0 && o.price >= ask) || (o.side < 0 && o.price <= bid) {
+                ids.push(None);
+                continue;
+            }
+            let id = b.next_id;
+            b.next_id += 1;
+            b.resting.push(PaperOrder { id, market: m.clone(), side: o.side, usd: o.qty * o.price, leverage, price: o.price, closing: false });
+            ids.push(Some(id));
+        }
+        Ok(ids)
+    }
+
+    /// Fills what the price reached first, as `open_order_ids` does. Paper charges no fees.
+    async fn order_states(&self, _m: &Market, ids: &[u128]) -> Result<Vec<OrderState>, String> {
+        self.fill_crossed();
+        let b = self.book.lock().expect("paper lock");
+        Ok(ids
+            .iter()
+            .filter_map(|&id| {
+                if b.resting.iter().any(|o| o.id == id) {
+                    return Some(OrderState { id, filled: 0.0, live: true, fee: None });
+                }
+                let filled = match b.finished.get(&id)? {
+                    LimitState::Filled(f) => f.qty.abs(),
+                    LimitState::Cancelled { filled, .. } => filled.as_ref().map_or(0.0, |f| f.qty.abs()),
+                    LimitState::Open => return Some(OrderState { id, filled: 0.0, live: true, fee: None }),
+                };
+                Some(OrderState { id, filled, live: false, fee: Some(0.0) })
+            })
+            .collect())
+    }
+
+    async fn position_qty(&self, m: &Market) -> Result<f64, String> {
+        Ok(self.book.lock().expect("paper lock").positions.get(m).map_or(0.0, |p| p.qty))
+    }
+
+    async fn set_leverage(&self, m: &Market, leverage: u32) -> Result<u32, String> {
+        let spec = self.specs.spec(m)?;
+        if leverage > spec.max_leverage {
+            return Err(format!("{} takes at most {}x", m.name(), spec.max_leverage));
+        }
+        self.book.lock().expect("paper lock").leverage.insert(m.clone(), leverage);
+        Ok(leverage)
+    }
+
+    /// At the touch, never past the position (reduce-only).
+    async fn reduce_by(&self, m: &Market, qty: f64) -> Result<Reduced, String> {
+        let spec = self.specs.spec(m)?;
+        let side: i8 = if qty > 0.0 { 1 } else { -1 };
+        let px = self.touch(&spec, side)?;
+        let held = self.book.lock().expect("paper lock").positions.get(m).map_or(0.0, |p| p.qty);
+        if held * f64::from(side) >= 0.0 {
+            return Err(format!("there is no open {} position to reduce", m.name()));
+        }
+        let q = size(qty.abs().min(held.abs()), 1.0, spec.lot).0;
+        // a reduction frees margin, so no minimum applies
+        Ok(Reduced { qty: self.reduce_at(m, side, q, px), px, fee: 0.0 })
+    }
+}
+
+impl Paper {
+    /// Fills the resting orders the price has reached (a buy when the ask is at or under its
+    /// price, a sell when the bid is at or over it), at their own price; the ids still open.
+    fn fill_crossed(&self) -> Vec<u128> {
         let resting = self.book.lock().expect("paper lock").resting.clone();
         let mut open = Vec::new();
         for o in resting {
@@ -169,19 +266,26 @@ impl Venue for Paper {
             };
             b.finished.insert(o.id, state);
         }
-        Ok(open)
+        open
     }
 
-    async fn limit_outcome(&self, _m: &Market, r: &Resting) -> Result<LimitState, String> {
-        let b = self.book.lock().expect("paper lock");
-        if b.resting.iter().any(|o| o.id == r.order_id) {
-            return Ok(LimitState::Open);
+    /// Reduces a position by `q` on `side` at `px`: what it filled, signed.
+    fn reduce_at(&self, m: &Market, side: i8, q: f64, px: f64) -> f64 {
+        let mut b = self.book.lock().expect("paper lock");
+        let pos = b.positions.get(m).copied().unwrap_or_default();
+        let closing = q.min(pos.qty.abs());
+        let made = closing * (px - pos.entry) * pos.qty.signum();
+        let released = if pos.qty.abs() > 0.0 { pos.margin * closing / pos.qty.abs() } else { 0.0 };
+        b.available += released + made;
+        let left = pos.qty + f64::from(side) * closing;
+        if left.abs() < 1e-12 {
+            b.positions.remove(m);
+        } else {
+            b.positions.insert(m.clone(), PaperPos { qty: left, entry: pos.entry, margin: pos.margin - released });
         }
-        b.finished.get(&r.order_id).cloned().ok_or_else(|| "no such paper order".into())
+        f64::from(side) * closing
     }
-}
 
-impl Paper {
     /// An open filled at `px`.
     fn open_at(&self, m: &Market, side: i8, usd: f64, leverage: u32, px: f64) -> Result<Fill, String> {
         let spec = self.specs.spec(m)?;

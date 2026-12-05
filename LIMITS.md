@@ -75,7 +75,7 @@ and a few account reads (about $0.05), $0.87 in all. Credit left: $4.13 free (ex
 
 | Limit | Value |
 |---|---|
-| REST and RPC reads, per IP | 1,200 weight per 60 s, sliding; the server's one IP |
+| REST and RPC reads, per IP | 1,200 weight per 60 s, sliding; the server's one IP (`POPDEX_WEIGHT_LIMIT`; background reads give way at 7/12 of it, 700 today) |
 | Burst | an upstream per-second limit may also apply (PopDEX does not give it) |
 | On 429 | stop, wait `Retry-After` (or back off), then retry |
 | WebSocket, per IP | 10 connections, 30 new a minute, 1,000 subscriptions; **PINS uses none** |
@@ -94,6 +94,13 @@ Weights of the calls PINS makes:
 | `eth_getTransactionReceipt` | 2 (measured) | one or two a transaction |
 | `eth_sendRawTransaction` | 1 by PopDEX's text, 10 by its table | each order and each leverage change |
 | Symbols and futures tiers | 1 each | once an hour |
+| Open orders, order history | 5, 20 | market making: every check of a run (5 s), the history only for quotes that left the open list; background reads |
+| A batch of post-only quotes, a batch cancel | 1 each by text, 10 by the table, plus their receipts | market making: when a quote moves, back to back |
+
+Market making, per run: about 60 weight a minute while its quotes sit (one open orders read
+every 5 s), up to about 400 when the price moves fast (a history read and a cancel and place
+on most checks). Today's budget carries only a handful of runs beside the trades; SCALE.md has
+the arithmetic.
 
 A trade costs about 9 to 13 weight (18 to 30 if a send weighs 10). With the ticker poll's 60 a
 minute, that is about **100 trades a minute per IP** (about 50 at the higher send weight). PINS
@@ -104,14 +111,14 @@ before they fail.
 
 | Limit | Value |
 |---|---|
-| Write quota per account (place, amend, cancel) | 10,000 base, plus 1 per USD of lifetime volume, up to 500,000; never expires |
+| Write quota per account (place, amend, cancel) | 10,000 base, plus 1 per USD of lifetime volume, up to 500,000; never expires. Market making spends about 2 to 4 a move of its quotes, and each fill adds its value in USD |
 | Cancel quota per account | 10,000 base, same growth; used after the write quota runs out |
 | Quota exhausted | JSON-RPC error -32001 (writes) or -32002 (cancels), `Retry-After: 10` |
 | Price band | 10% from PopDEX's price on every market (`buyLimitPriceRatio` and `sellLimitPriceRatio` 0.1); PINS sends the full 10% on market orders, and refuses a buy limit more than 10% above the price or a sell limit more than 10% below it |
 | Cancel all in a market | 1 write quota, whatever the number of orders |
 | Smallest order | $10 notional on PopDEX's markets; PINS's own minimum is $15 (`BOT_MIN_TRADE_USD`) |
 | Leverage | each market's first tier (100x on BTC, ETH and SOL); no cap of PINS's own |
-| Builder fee | futures at most 0.15% (testnet config), PINS charges 0.1%; spot at most 1% |
+| Builder fee | futures at most 0.15% (testnet config), PINS charges 0.1% on trades and 0.002% on market making (`BOT_MAKER_BUILDER_FEE`); spot at most 1% |
 | Builder account | at least $1,000 of equity to collect fees; fees are withdrawn at $1 or more, by the Builder's own key (not on the server) |
 | Call time from the server | about 0.3 s a call on a warm connection (PopDEX's servers are far from Frankfurt) |
 
@@ -132,6 +139,7 @@ before they fail.
 | Limit watcher | looks at the prices every 2 s; checks one account per tick at most (30 a minute: about 150 weight a minute, plus 20 per order that ends); background reads only |
 | Limit watcher's backup timer | 10 min when the price is more than 5% from the limit, 90 s past 1%, 20 s nearer; at once when the price reaches it, then every 10 s while it stays there |
 | A limit order followed | 7 days at most; kept in `limits.json` beside the users store |
+| Market making | off until `BOT_MAKER=on`; one run per user; checks every 5 s (`BOT_MAKER_CHECK_MS`), 16 runs at once at most; a quote moves when 5 basis points behind (`BOT_MAKER_REQUOTE_BPS`); each side 45% of the balance times the leverage; ends after 5 refusals in a row; kept in `makers.json` |
 
 ## Measured (2026-12-04, testnet)
 

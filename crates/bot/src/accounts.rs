@@ -29,6 +29,8 @@ pub struct PopdexSide {
     pub markets: Arc<Markets>,
     pub prices: PriceBook,
     pub fee: Option<BuilderFee>,
+    /// The Builder fee on market making orders (`BOT_MAKER_BUILDER_FEE`, 0.002% by default).
+    pub maker_fee: Option<BuilderFee>,
     /// PopDEX's request budget for this IP, shared by every venue.
     pub budget: SharedBudget,
     /// One HTTP client for all of PopDEX, so every venue trades on a warm connection.
@@ -157,7 +159,8 @@ impl Accounts {
             (ExecMode::Live, _) => {
                 let p = &self.popdex;
                 let key = Onboarding::open_agent(&self.master, u)?;
-                Ok(Arc::new(PopdexLive::new(p.network, wallet, key, p.markets.clone(), p.prices.clone(), p.fee, p.budget.clone(), p.http.clone())?))
+                let venue = PopdexLive::new(p.network, wallet, key, p.markets.clone(), p.prices.clone(), p.fee, p.budget.clone(), p.http.clone())?;
+                Ok(Arc::new(venue.with_maker_fee(p.maker_fee)))
             }
         }
     }

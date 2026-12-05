@@ -12,6 +12,10 @@
 //!   A limit order is the long form only: `limit` and its price (`long btc 500$ limit 60k`,
 //!   `close btc limit 62000` takes profit), and `cancel btc` cancels the open orders there.
 //!   Turbo stays market orders, for speed. Never `@60000`: on X that is a mention.
+//! - **Market making** (`maker.rs`), the long form only: `make start`, `make start btc 10x`
+//!   (any order; no market is the default one, no leverage is 1x) and `make stop` (or
+//!   `make stop btc`). It takes no amount: it quotes with the balance. Like an open with no
+//!   amount, it runs only from a post that is nothing but the command.
 //!
 //! Amounts take `k` and `m` in both forms (`l10b200k`, `long btc 1.5m`). Persian and Arabic
 //! digits read as digits. PopDEX is the only venue: `pd`, `popdex` and `*` may be written and
@@ -35,6 +39,10 @@ pub enum Action {
     Close,
     /// Cancel the open orders in a market (the long form only).
     Cancel,
+    /// Start market making (`make start`): in `market`, or the default one; at `leverage`.
+    MakeStart,
+    /// Stop market making (`make stop`), in `market` when one is named.
+    MakeStop,
 }
 
 impl Action {
@@ -44,6 +52,8 @@ impl Action {
             Self::Short => "short",
             Self::Close => "close",
             Self::Cancel => "cancel",
+            Self::MakeStart => "make start",
+            Self::MakeStop => "make stop",
         }
     }
 }
@@ -101,6 +111,8 @@ impl Parsed {
         self.problems.is_empty()
             && !self.opinion()
             && match self.action {
+                // the market may be left to the default
+                Some(Action::MakeStart | Action::MakeStop) => true,
                 // an open with no size uses the whole available balance
                 Some(_) => self.market.is_some(),
                 None => false,
@@ -112,7 +124,7 @@ impl Parsed {
     /// balance or the whole position, so they run only when the post is nothing but the
     /// command; this is never a trade (and never a strike: it is ordinary talk).
     pub fn opinion(&self) -> bool {
-        self.extra_words && (self.whole_balance() || matches!(self.action, Some(Action::Close | Action::Cancel)))
+        self.extra_words && (self.whole_balance() || matches!(self.action, Some(Action::Close | Action::Cancel | Action::MakeStart | Action::MakeStop)))
     }
 
     /// A long or short with no amount: it opens with the whole available balance.
@@ -360,6 +372,8 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
     let mut after_lev = false;
     // the word before was `limit`: the next word is the price
     let mut after_limit = false;
+    // `make` with `start` or `stop`: market making
+    let (mut make_word, mut start_word, mut stop_word) = (false, false, false);
     // market words, strong and weak (codes.rs): a weak one counts only without a strong one
     let mut strong: Vec<(Market, &str)> = Vec::new();
     let mut weak: Vec<(Market, &str)> = Vec::new();
@@ -390,6 +404,15 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
             continue;
         }
         if word == "limit" {
+            continue;
+        }
+        match word {
+            "make" => make_word = true,
+            "start" => start_word = true,
+            "stop" => stop_word = true,
+            _ => {}
+        }
+        if matches!(word, "make" | "start" | "stop") {
             continue;
         }
         if let Some(a) = match word {
@@ -463,6 +486,27 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
         [] => {}
         [(m, _)] => p.market = Some(m.clone()),
         [_, (_, second), ..] => p.problems.push(format!("two markets (\"{second}\")")),
+    }
+    if make_word && (start_word || stop_word) {
+        if start_word && stop_word {
+            p.problems.push("make start or make stop, not both".into());
+        }
+        match p.action {
+            None => {
+                p.action = Some(if stop_word { Action::MakeStop } else { Action::MakeStart });
+                if p.usd.is_some() || p.pct.is_some() || p.limit.is_some() {
+                    p.problems.push("market making quotes with your balance, so it takes no amount; write the leverage as 10x".into());
+                }
+                if p.action == Some(Action::MakeStop) && p.leverage.is_some() {
+                    p.problems.push("make stop takes a market at most".into());
+                }
+            }
+            // beside another command they are only words, as they always were
+            Some(_) => p.extra_words = true,
+        }
+    } else {
+        // `make`, `start` and `stop` are commands only together
+        p.extra_words |= make_word || start_word || stop_word;
     }
     p
 }
@@ -690,6 +734,40 @@ mod tests {
         assert_eq!((x.action, x.market.clone(), x.complete(), x.is_trade()), (Some(Action::Cancel), m("BTC"), true, true));
         assert!(p("should I cancel btc").opinion(), "talk about cancelling is not a command");
         assert!(!p("cancel").complete(), "cancel names its market");
+    }
+
+    #[test]
+    fn make_start_and_make_stop_in_any_order() {
+        let read = |t: &str| {
+            let x = p(t);
+            assert!(x.problems.is_empty() && x.complete() && x.is_trade() && !x.opinion(), "{t}: {x:?}");
+            (x.action, x.market.clone(), x.leverage)
+        };
+        assert_eq!(read("@pinsbot make start"), (Some(Action::MakeStart), None, None), "the default market, 1x");
+        assert_eq!(read("make start 10x btc"), (Some(Action::MakeStart), m("BTC"), Some(10)));
+        assert_eq!(read("make start btc 10x"), (Some(Action::MakeStart), m("BTC"), Some(10)));
+        assert_eq!(read("make start btc"), (Some(Action::MakeStart), m("BTC"), None));
+        assert_eq!(read("Make Start ETH lev 5 pd"), (Some(Action::MakeStart), m("ETH"), Some(5)));
+        assert_eq!(read("@pinsbot make stop"), (Some(Action::MakeStop), None, None));
+        assert_eq!(read("make stop btc"), (Some(Action::MakeStop), m("BTC"), None));
+        // talk, never a command and never a strike
+        for t in ["@pinsbot make sure you stop", "make it stop lol", "gonna make start btc tonight", "start btc", "stop", "make btc 10x"] {
+            let x = p(t);
+            assert!(!x.is_trade() && x.mistake.is_none(), "{t}: {x:?}");
+        }
+        // what it cannot take, with the reason
+        let refused = |t: &str| p(t).problems.join("; ");
+        assert!(refused("make start btc 500$").contains("takes no amount; write the leverage as 10x"));
+        assert!(refused("make start btc 10").contains("takes no amount"), "a bare number is not a leverage here");
+        assert!(refused("make start stop").contains("not both"));
+        assert!(!p("long btc make start").is_trade(), "beside another command, make and start are words: talk");
+        assert_eq!(p("long btc 50$ make it stop").usd, Some(50.0), "a trade with them in it trades as before");
+        assert!(p("long btc 50$ make it stop").complete());
+        assert!(refused("make stop btc 10x").contains("make stop takes a market at most"));
+        // no short form: these are plain words
+        for t in ["v10k", "vb10k", "v0", "mb"] {
+            assert!(!p(t).is_trade() && p(t).mistake.is_none(), "{t}");
+        }
     }
 
     #[test]

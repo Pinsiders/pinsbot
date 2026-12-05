@@ -35,6 +35,13 @@ every market and code.
   order is followed by the limit watcher (`watch.rs`), a service beside the two queues: price
   reached (from prices polled anyway) or a backup timer by distance, one account per tick,
   background reads only; a second reply when it fills or ends; followed for 7 days.
+- **Market making, never "volume".** `make start [market] [leverage]` and `make stop` (the
+  owner's call on 2026-12-05): no turbo form, no target amount, no "volume" wording anywhere
+  (it reads like wash trading). It quotes post-only orders on the user's own account with
+  the balance (each side 45% of balance times leverage), BTC and 1x by default, one run per
+  user, until `make stop`, a trade of the user's own in that market (it stops first), or 5
+  refusals; it ends by closing what it holds. Builder fee 0.002% (`BOT_MAKER_BUILDER_FEE`),
+  not the trades' 0.1%. `maker.rs`, a service beside the queues; off until `BOT_MAKER=on`.
 - **No amount = the whole available balance** (`lb`, `l10b`, `long btc 10x`; in the long form
   only when every word is a command word, so an opinion is never a trade; a close follows the
   same rule); a trailing `p`
@@ -62,7 +69,8 @@ every market and code.
   `pipeline.rs` + `lanes.rs` (one trade queue, then one reply queue, for all posts) ->
   `command.rs` + `codes.rs` (parse) -> `resolve.rs` (intent, sizing) ->
   `accounts.rs` -> `venues/popdex.rs` (live) or `venues/paper.rs` -> `reply.rs`/`xapi.rs`;
-  resting limit orders -> `watch.rs` (the limit watcher) -> the reply queue.
+  resting limit orders -> `watch.rs` (the limit watcher) -> the reply queue; market making ->
+  `maker.rs` (its own service) -> the reply queue.
   Users in `users.rs` (redb), onboarding in `onboarding.rs`, `web.rs`, `siwe.rs`, `xlogin.rs`.
 - `crates/popdex`: PopDEX client (calls, signing, REST, RPC, receipts).
 - `LIMITS.md`: every rate limit, cap and price PINS runs into, with PINS's use of each.

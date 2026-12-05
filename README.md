@@ -66,6 +66,20 @@ readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
      account per 2 s with reads that give way to trades. The fill (or the end) gets a second
      reply under the same post. Orders are kept in `limits.json` beside the users store and
      followed for 7 days; after that they stay on PopDEX unfollowed.
+   - **Market making**, the long form only: `make start` (BTC at 1x), `make start btc 10x`
+     (or `make start 10x btc`, `make start btc`), and `make stop` (or `make stop btc`). It
+     takes no amount: each quote is 45% of the available balance times the leverage, so both
+     sides fit. Its Builder fee is 0.002% of each fill (`BOT_MAKER_BUILDER_FEE`), not the
+     trades' 0.1%. A service of its own (`maker.rs`), beside the queues and the limit watcher,
+     quotes post-only orders on the user's own account: flat, a buy at the bid and a sell at
+     the ask; holding something, only the side back to flat. A quote moves only when the price
+     leaves it behind by more than 5 basis points, and the run looks at its quotes every 5 s
+     with reads that give way to trades. One run per user, until `make stop`, a trade of the
+     user's own in that market (the run stops first, so their order never meets its quotes),
+     or 5 refusals in a row. When it ends, its quotes are cancelled, what it holds is closed
+     with a reduce-only market order, and the reply gives how long it ran, its fills, and its
+     PnL after fees. Runs are kept in `makers.json` beside the users store. Off until
+     `BOT_MAKER=on`; `make stop` always works.
      A code or ticker that is also an everyday word or a single letter (`near`, `pump`, `u`)
      counts only when the post names no stronger market word; `a`, `an` and `at` are English
      words here.
@@ -245,6 +259,13 @@ export BOT_ALLOW_SEND=testnet      # must equal POPDEX_NETWORK
 | `BOT_STATE_FILE` | `bot-state.log` | ids of handled mentions; a restart never re-executes them |
 | `BOT_ADMIN_TOKEN` | unset (off) | turns on `POST /admin/unblock` on the server's own port |
 | `BOT_ADMIN_HANDLE` | `pinsiderorg` | the X account blocked users are told to message |
+| `BOT_MAKER` | `off` | `on` lets users start market making (`make start`); `make stop` always works |
+| `BOT_MAKER_MARKET` | `BTC` | the market `make start` uses when the post names none |
+| `BOT_MAKER_BUILDER_FEE` | `0.00002` (0.002%) | the Builder fee on market making orders, 0 to 0.001; `0` charges none |
+| `BOT_MAKER_CHECK_MS` | `5000` | how often a run reads its quotes (at least 1000) |
+| `BOT_MAKER_REQUOTE_BPS` | `5` | how far behind the price a quote may fall before it moves, in basis points |
+| `BOT_MAKER_MAX_LOSS_PCT` | `0` (never) | a run ends when its loss passes this share of the balance it started with |
+| `POPDEX_WEIGHT_LIMIT` | `1200` | PopDEX's request weight a minute for this server's IP; background reads give way at 7/12 of it. Set it when PopDEX raises the limit |
 | `BOT_BIND` | `127.0.0.1:8080` | the API and the health endpoint (keep it on localhost) |
 | `BOT_API_URL` (the site) | `http://127.0.0.1:8080` | where the site proxies `/api` |
 
