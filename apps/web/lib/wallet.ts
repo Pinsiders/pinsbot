@@ -1,6 +1,7 @@
 // The user's own wallet, through the injected EIP-1193 provider. It signs the sign-in
-// PopDEX's RPC. PINS's server never signs or sends for the user's wallet.
+// message and each setup action; this page sends them itself, to PopDEX's RPC. PINS's server never signs or sends for the user's wallet.
 
+import { api, type Call, type Me } from './api';
 
 export interface Eip1193 {
   request(args: { method: string; params?: unknown[] }): Promise<unknown>;
@@ -93,7 +94,7 @@ export async function sendSetupCall(eth: Eip1193, rpcUrl: string, wallet: string
   throw new Error('PopDEX has not confirmed it yet. Check again in a minute.');
 }
 
-/** Asks PINS to read the venue until `done` holds (a venue's API can lag a moment).
+/** Asks PINS to read PopDEX until `done` holds (its API can lag a moment). */
 export async function confirmUntil(done: (m: Me) => boolean, path = '/confirm'): Promise<{ me: Me; ok: boolean }> {
   let me = await api<Me>(path, {});
   for (let i = 0; i < 9 && !done(me); i += 1) {
@@ -101,28 +102,4 @@ export async function confirmUntil(done: (m: Me) => boolean, path = '/confirm'):
     me = await api<Me>(path, {});
   }
   return { me, ok: done(me) };
-}
-
-  return api<T>(path, { chain_id: await chainId(eth) });
-}
-
-/**
- * API itself.
- */
-  onPhase('Confirm it in your wallet');
-  const sig = (await eth.request({ method: 'eth_signTypedData_v4', params: [wallet, JSON.stringify(step.typed_data)] })) as string;
-  const hex = sig.startsWith('0x') ? sig.slice(2) : sig;
-  if (hex.length !== 130) throw new Error('The wallet returned an unexpected signature.');
-  let v = Number.parseInt(hex.slice(128, 130), 16);
-  if (v < 27) v += 27;
-  const signature = { r: `0x${hex.slice(0, 64)}`, s: `0x${hex.slice(64, 128)}`, v };
-  const res = await fetch(step.exchange_url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ action: step.action, nonce: step.nonce, signature, vaultAddress: null }),
-  });
-  const body = (await res.json().catch(() => null)) as { status?: string; response?: unknown } | null;
-  if (!res.ok || body?.status !== 'ok') {
-    const why = typeof body?.response === 'string' ? body.response : `request failed (${res.status})`;
-  }
 }

@@ -1,4 +1,5 @@
 //! Markets: a canonical ticker per market, and PopDEX's catalog of every market it lists,
+//! loaded from its API.
 //!
 //! - A [`Market`] is a canonical uppercase ticker, PopDEX's base token ("BTC", "TECH100",
 //!   "KPEPE"). The catalog is keyed by it.
@@ -34,8 +35,6 @@ impl Market {
     pub fn name(&self) -> &str {
         &self.0
     }
-
-    pub const KNOWN: [&str; 4] = ["BTC", "ETH", "US500", "US100"];
 }
 
 impl fmt::Display for Market {

@@ -20,7 +20,7 @@ every market and code.
 
 ## Product decisions (do not undo without the owner)
 
-  never shows it. `pd`, `popdex`, `*` are accepted no-ops; `p` is PEPE.
+- **PopDEX only.** `pd`, `popdex`, `*` are accepted no-ops; `p` is PEPE.
 - **No caps of PINS's own** (no max size, no max leverage). Only `BOT_MIN_TRADE_USD` ($15,
   the break-even with X's cost) and `BOT_MAX_AGE_SECS` stay. Leverage left out: 1x when the
   size fits the balance; above it the largest whole multiple of the balance, capped by the

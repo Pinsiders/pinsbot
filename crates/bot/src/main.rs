@@ -13,11 +13,12 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use bot::accounts::{Accounts, PopdexSide};
 use bot::activity;
 use bot::config::{Config, ExecMode, ReplyMode, Source};
 use bot::crypto::{MasterKey, random_bytes};
 use bot::filtered::{self, Coverage, RuleBook};
-use bot::markets::{Market, Markets};
+use bot::markets::Markets;
 use bot::mentions::MentionRef;
 use bot::onboarding::Onboarding;
 use bot::pipeline::{App, Health};
@@ -80,6 +81,7 @@ async fn admin_unblock(State(s): State<Arc<Shared>>, headers: HeaderMap, Json(b)
 async fn health(State(s): State<Arc<Shared>>) -> Json<Value> {
     let h: Health = s.app.health.lock().expect("health lock").clone();
     Json(json!({
+        "ok": h.last_error.is_none(), "exec": s.exec, "reply": s.reply, "network": s.network,
         "stream_connected": h.stream_connected, "last_poll_ms": h.last_poll_ms, "last_error": h.last_error,
         "handled": h.handled, "last_handle_ms": h.last_handle_ms,
         "users": s.app.accounts.users.len(), "ready_users": s.app.accounts.ready(),
@@ -264,32 +266,9 @@ const CATALOG_EVERY: Duration = Duration::from_secs(3_600);
 /// The wait before trying again after a failed read.
 const CATALOG_RETRY: Duration = Duration::from_secs(10);
 
+/// Loads every futures market PopDEX lists (symbols and every page of leverage tiers),
 /// retrying every 10 s until it works, then again every hour; a failed refresh keeps the last
-/// good list. After the first load, the price feed follows the markets a post can name.
-    tokio::spawn(async move {
-        let mut following = false;
-        loop {
-            let wait = match client.meta().await {
-                Ok(universe) if markets.load(&universe) > 0 => {
-                    if !following {
-                        following = true;
-                    }
-                    CATALOG_EVERY
-                }
-                Ok(_) => {
-                    CATALOG_RETRY
-                }
-                Err(e) => {
-                    CATALOG_RETRY
-                }
-            };
-            tokio::time::sleep(wait).await;
-        }
-    });
-}
-
-/// The same for PopDEX: every futures market it lists (symbols and every page of leverage
-/// tiers), and its tickers, polled into the price book once the list is known.
+/// good list. Its tickers are polled into the price book once the list is known.
 fn spawn_popdex_markets(rest: RestClient, network: bot_popdex::Network, markets: Arc<Markets>, prices: PriceBook) {
     tokio::spawn(async move {
         let mut polling = false;
@@ -312,21 +291,6 @@ fn spawn_popdex_markets(rest: RestClient, network: bot_popdex::Network, markets:
             };
             tokio::time::sleep(wait).await;
         }
-    });
-}
-
-/// USDC of perps account value in it).
-    let who = builder.unwrap_or(alloy_primitives::Address::ZERO);
-    tokio::spawn(async move {
-        if let (Some(b), Some(state)) = (builder, client.warm(who, 2).await) {
-            if state.account_value < 100.0 {
-                tracing::warn!(
-                    state.account_value
-                );
-            } else {
-            }
-        }
-        client.keep_warm(who, 2, Duration::from_secs(20)).await.ok();
     });
 }
 
@@ -353,19 +317,13 @@ async fn main() -> Result<(), String> {
     let popdex_http = bot_popdex::rest::http_client().map_err(|e| e.to_string())?;
     let rest = RestClient::with_http(cfg.network.rest_url(), budget.clone(), popdex_http.clone());
     spawn_popdex_markets(rest.clone(), cfg.network, markets.clone(), prices.clone());
-    let mut onboarding =
-        Onboarding::new(users.clone(), master.clone(), rest, cfg.network, cfg.fee.clone(), &cfg.bot_handle, cfg.agent_days, cfg.linkers.clone());
-        Some(h) => {
-            if cfg.exec_mode == ExecMode::Live && !gate.is_unlocked() {
-            }
-        }
-        None => None,
-    };
+    let onboarding = Onboarding::new(users.clone(), master.clone(), rest, cfg.network, cfg.fee.clone(), &cfg.bot_handle, cfg.agent_days, cfg.linkers.clone());
     let onboarding = Arc::new(onboarding);
     let order_fee = cfg.fee.as_ref().map(|f| BuilderFee { builder: f.builder, rate: f.rate_fixed });
     // market making's own, lower Builder fee (0.002% unless BOT_MAKER_BUILDER_FEE sets another)
     let maker_fee = cfg.maker_fee.as_ref().map(|f| BuilderFee { builder: f.builder, rate: f.rate_fixed });
     let popdex_side = PopdexSide { network: cfg.network, markets, prices, fee: order_fee, maker_fee, budget, http: popdex_http };
+    let accounts = Arc::new(Accounts::new(cfg.exec_mode, master, users.clone(), onboarding.terms(), cfg.paper_balance_usd, popdex_side));
     // every ready user's venue is warm before the first mention is read
     let ready = accounts.sync(now_ms());
     let model = cfg.model_url.as_deref().map(|u| ModelClient::new(u, cfg.model_min_confidence)).transpose()?;
@@ -479,10 +437,6 @@ async fn main() -> Result<(), String> {
         "admin": cfg.admin_handle,
         // what is live: this server's version, the app release it shipped in, its commit
         "version": bot::release::Release::current().json(),
-            "network": h.network.name(),
-            "api": h.network.api_url(),
-            "fee": h.fee.map(|f| json!({"rate": f.rate(), "builder": format!("{:#x}", f.address)})),
-        })),
     });
     let x_login =
         Arc::new(XLogin::new(&cfg.x_base, xlogin::AUTHORIZE_URL, &cfg.x_client_id, &cfg.x_client_secret.0, &format!("{}/api/x/callback", cfg.public_url))?);

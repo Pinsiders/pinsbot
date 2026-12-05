@@ -1,5 +1,6 @@
-//! Where a trade is executed: PopDEX, on the user's own account through their own agent
-//! name, are refused with a reply.
+//! Where a trade is executed: PopDEX, on the user's own account through their own agent. A
+//! venue knows its own markets: it sizes, checks and sends orders for a [`Market`] in its own
+//! terms.
 
 pub mod paper;
 pub mod popdex;
@@ -16,6 +17,7 @@ pub struct Fill {
     pub qty: f64,
     /// The fill price where the venue reports it, else the touch when the order was sent.
     pub px: f64,
+    /// Transaction hash, for live orders.
     pub tx: Option<String>,
     /// False when a live order was sent but its confirmation did not arrive in time.
     pub confirmed: bool,
@@ -145,6 +147,7 @@ pub trait Specs: Send + Sync {
 
 #[async_trait]
 pub trait Venue: Send + Sync {
+    /// "PopDEX", or "PopDEX paper".
     fn label(&self) -> &'static str;
     fn exchange(&self) -> Exchange;
     /// The market's spec here, or why it cannot be traded here.
@@ -220,11 +223,6 @@ pub trait Venue: Send + Sync {
     /// need it.
     fn budget_free(&self) -> bool {
         true
-    }
-}
-
-    match e {
-        Exchange::PopDex => true,
     }
 }
 

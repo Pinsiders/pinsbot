@@ -19,12 +19,10 @@
 //!
 //! Amounts take `k` and `m` in both forms (`l10b200k`, `long btc 1.5m`). Persian and Arabic
 //! digits read as digits. PopDEX is the only venue: `pd`, `popdex` and `*` may be written and
-//! change nothing (`p` is PEPE); naming another exchange gets the reason it is not active.
+//! change nothing (`p` is PEPE).
 //!
 //! Strict about values: two different values of one kind (two markets, two sizes) are a
-//! problem the parser reports, never a guess. A post that names two exchanges is not treated
-//! as a trade at all: it gets no reply (a reply costs money). Only the author's own text is
-//! read; @handles and links are skipped. Letters outside ASCII after NFKC (look-alike
+//! problem the parser reports, never a guess. Only the author's own text is read; @handles and links are skipped. Letters outside ASCII after NFKC (look-alike
 //! characters) make a post unreadable rather than half-read.
 
 use unicode_normalization::UnicodeNormalization;
@@ -58,6 +56,7 @@ impl Action {
     }
 }
 
+/// The venue: PopDEX, the only one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exchange {
     PopDex,
@@ -71,10 +70,7 @@ impl Exchange {
     }
 
     fn from_word(w: &str) -> Option<Self> {
-        Some(match w {
-            "pd" | "popdex" | "*" => Self::PopDex,
-            _ => return None,
-        })
+        matches!(w, "pd" | "popdex" | "*").then_some(Self::PopDex)
     }
 }
 
@@ -93,8 +89,6 @@ pub struct Parsed {
     pub limit: Option<f64>,
     /// Conflicts and unreadable values, in the words a reply can quote.
     pub problems: Vec<String>,
-    /// Two different exchanges named: the post is left unanswered.
-    pub exchange_conflict: bool,
     /// Read as a turbo token.
     pub turbo: bool,
     /// The whole post was a turbo token the bot could not read (`lzzz50`, `l0b50`, `cb50`):
@@ -134,11 +128,9 @@ impl Parsed {
 
     /// A trade, or a try at one: a complete command, or at least two of action, market and
     /// size (one may be missing, misspelled or in conflict). Only these get a reply; every
-    /// other mention is left unanswered and is never read again or sent to the model. A post
-    /// naming two exchanges is never one: it is left unanswered, like chatter.
+    /// other mention is left unanswered and is never read again or sent to the model.
     pub fn is_trade(&self) -> bool {
-        !self.exchange_conflict
-            && !self.opinion()
+        !self.opinion()
             && (self.complete()
                 || [self.action.is_some(), self.market.is_some(), self.usd.is_some() || self.pct.is_some()].into_iter().filter(|b| *b).count() >= 2)
     }
@@ -380,8 +372,7 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
     for &w in &words {
         if w == "*" {
             // the one symbol the template reads: PopDEX
-            p.exchange_conflict |= p.exchange.is_some_and(|e| e != Exchange::PopDex);
-            set(&mut p.exchange, Exchange::PopDex, "exchange", w, &mut p.problems);
+            p.exchange = Some(Exchange::PopDex);
             continue;
         }
         if !w.chars().any(|c| c.is_alphanumeric()) || w.starts_with('#') {
@@ -424,8 +415,7 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
         } {
             set(&mut p.action, a, "action", word, &mut p.problems);
         } else if let Some(e) = Exchange::from_word(word) {
-            p.exchange_conflict |= p.exchange.is_some_and(|old| old != e);
-            set(&mut p.exchange, e, "exchange", word, &mut p.problems);
+            p.exchange = Some(e);
         } else if matches!(word, "usd" | "usdt") {
             // `500 usd`: the number before is money
             if let Some(last) = amounts.last_mut() {
@@ -811,9 +801,7 @@ mod tests {
             assert!(x.complete(), "{t}");
         }
         assert_eq!(p("short eth 50").exchange, None);
-            assert!(p(t).exchange_conflict && !p(t).is_trade(), "two exchanges: no reply at all: {t}");
-        }
-        assert!(!p("long btc 10 pd popdex *").exchange_conflict, "PopDEX named three ways is one exchange");
+        assert_eq!(p("long btc 10 pd popdex *").exchange, Some(Exchange::PopDex), "PopDEX named three ways is one exchange");
         assert!(p("long btc").whole_balance() && p("short eth pd").whole_balance(), "an open with no size uses the whole balance");
         assert!(!p("close btc").whole_balance() && !p("long btc 20$").whole_balance() && !p("btc").whole_balance());
     }

@@ -1,6 +1,7 @@
 // The PINS site. It talks to the Rust server only through /api, proxied below, so the
 // session cookie, the same-origin check and the wallet sign-in all live on this site's own
 // address (BOT_PUBLIC_URL on the server). The wallet's setup actions go straight from the
+// browser to PopDEX's RPC.
 
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

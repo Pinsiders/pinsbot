@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+# PINS: the PopDEX client and the bot server (mention -> trade -> reply, and the site's
 # API). The earlier strategy core, engine, store, API server and X crate were removed (see
 # README.md).
 members = ["crates/popdex", "crates/bot"]

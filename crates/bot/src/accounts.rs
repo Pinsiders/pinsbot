@@ -1,4 +1,5 @@
 //! Every ready user's venue, kept warm for speed: PopDEX, on the user's own account through
+//! their own agent.
 //!
 //! A venue is built as soon as a user becomes ready on it (at start, and the moment their
 //! setup is confirmed): the agent key is opened from its seal once. A mention then costs one
@@ -19,9 +20,9 @@ use crate::markets::{Market, Markets};
 use crate::onboarding::Onboarding;
 use crate::prices::PriceBook;
 use crate::users::{Terms, User, Users};
+use crate::venues::Venue;
 use crate::venues::paper::Paper;
 use crate::venues::popdex::PopdexLive;
-use crate::venues::{Venue, is_active};
 
 /// What PopDEX venues are built from.
 pub struct PopdexSide {
@@ -35,10 +36,6 @@ pub struct PopdexSide {
     pub budget: SharedBudget,
     /// One HTTP client for all of PopDEX, so every venue trades on a warm connection.
     pub http: reqwest::Client,
-}
-
-    pub prices: PriceBook,
-    pub fee: Option<Builder>,
 }
 
 #[derive(Clone)]
@@ -57,18 +54,17 @@ impl UserSlots {
     fn get(&self, e: Exchange) -> Option<&Slot> {
         match e {
             Exchange::PopDex => self.popdex.as_ref(),
-            _ => None,
         }
     }
 
     fn put(&mut self, e: Exchange, s: Slot) {
         match e {
             Exchange::PopDex => self.popdex = Some(s),
-            _ => {}
         }
     }
 
     fn any(&self) -> bool {
+        self.popdex.is_some()
     }
 }
 
@@ -83,19 +79,13 @@ pub struct Accounts {
     slots: RwLock<HashMap<String, UserSlots>>,
 }
 
-fn agent_of(u: &User, e: Exchange) -> String {
-    a.map(|a| a.address.clone()).unwrap_or_default()
+fn agent_of(u: &User) -> String {
+    u.agent.as_ref().map(|a| a.address.clone()).unwrap_or_default()
 }
 
 impl Accounts {
-    pub fn new(
-        mode: ExecMode,
-        master: Arc<MasterKey>,
-        users: Arc<Users>,
-        terms: Terms,
-        paper_balance_usd: f64,
-        popdex: PopdexSide,
-    ) -> Self {
+    pub fn new(mode: ExecMode, master: Arc<MasterKey>, users: Arc<Users>, terms: Terms, paper_balance_usd: f64, popdex: PopdexSide) -> Self {
+        Self { mode, master, users, terms, paper_balance_usd, popdex, slots: RwLock::default() }
     }
 
     pub fn terms(&self) -> &Terms {
@@ -112,11 +102,10 @@ impl Accounts {
         self.slots.read().expect("slots lock").get(x_user_id).is_some_and(UserSlots::any)
     }
 
-    /// The venue for a trade by this X account on the exchange the post `named`, or the
+    /// The venue for a trade by this X account (PopDEX, named or not). `Err` is the reason,
+    /// for the reply.
     pub fn pick(&self, x_user_id: &str, named: Option<Exchange>, now_ms: i64) -> Result<Arc<dyn Venue>, String> {
         let e = named.unwrap_or(self.terms.default_venue());
-            return Err(format!("{} is not active on PINS; PINS trades on PopDEX only", e.name()));
-        }
         let venue = self.slots.read().expect("slots lock").get(x_user_id).and_then(|s| s.get(e)).map(|s| s.venue.clone());
         if let Some(v) = venue {
             return Ok(v);
@@ -150,13 +139,9 @@ impl Accounts {
 
     fn build(&self, u: &User, e: Exchange) -> Result<Arc<dyn Venue>, String> {
         let wallet: Address = u.wallet.parse().map_err(|_| "bad wallet".to_string())?;
-        match (self.mode, e) {
-            }
-            (ExecMode::Paper, _) => {
-                Ok(Arc::new(Paper::new("PopDEX paper", e, self.popdex.markets.clone(), self.popdex.prices.clone(), self.paper_balance_usd)))
-            }
-            }
-            (ExecMode::Live, _) => {
+        match self.mode {
+            ExecMode::Paper => Ok(Arc::new(Paper::new("PopDEX paper", e, self.popdex.markets.clone(), self.popdex.prices.clone(), self.paper_balance_usd))),
+            ExecMode::Live => {
                 let p = &self.popdex;
                 let key = Onboarding::open_agent(&self.master, u)?;
                 let venue = PopdexLive::new(p.network, wallet, key, p.markets.clone(), p.prices.clone(), p.fee, p.budget.clone(), p.http.clone())?;
@@ -169,6 +154,7 @@ impl Accounts {
     /// to trade on (or whose agent changed), drops the rest. Returns how many users are ready.
     pub fn sync(&self, now_ms: i64) -> usize {
         let users = self.users.all();
+        let venues: &[Exchange] = &[Exchange::PopDex];
         // venues that stay are copied over first, so lookups never miss while this runs
         let old = self.slots.read().expect("slots lock").clone();
         let mut next: HashMap<String, UserSlots> = HashMap::new();
@@ -178,7 +164,7 @@ impl Accounts {
                 if !u.ready_on(e, now_ms, &self.terms) {
                     continue;
                 }
-                let agent = agent_of(u, e);
+                let agent = agent_of(u);
                 let kept = old.get(&x).and_then(|s| s.get(e)).filter(|s| s.wallet == u.wallet && s.agent == agent).cloned();
                 let slot = match kept {
                     Some(s) => s,

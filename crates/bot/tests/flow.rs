@@ -1,6 +1,8 @@
 //! The MVP flow end to end against a stand-in for the X API (which re-checks every OAuth
-//! sidecar, with paper execution on fixed prices unless a test says live. Every trader is a
-//! user who finished onboarding: X linked, their own agents sealed and active, the Builder
+//! signature and Bearer token, and streams events in chunks), PopDEX's REST and the model
+//! sidecar, with paper execution on fixed prices. Every trader is a user who finished
+//! onboarding: X linked, their own PopDEX agent sealed and active, the Builder fee
+//! authorized.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
@@ -9,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, Bytes};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use axum::body::Body;
@@ -57,10 +59,6 @@ fn fee() -> Fee {
     Fee { builder: BUILDER.parse().unwrap(), rate: "0.001".into(), rate_fixed: dec_to_u256("0.001").unwrap() }
 }
 
-    let a = |name: &str, sz: u32, lev: u32| AssetMeta { name: name.into(), sz_decimals: sz, max_leverage: lev, delisted: false, only_isolated: false };
-    vec![a("SOL", 2, 10), a("APT", 2, 3), a("ATOM", 2, 10), a("BTC", 5, 40), a("ETH", 4, 25)]
-}
-
 /// PopDEX's catalog for the four markets a post can name (specs as PopDEX lists them).
 fn popdex_markets() -> Markets {
     let m = |t: &str, symbol: &str, id: u16, tick: f64, lot: f64, lev: u32| MarketInfo {
@@ -84,16 +82,6 @@ fn popdex_markets() -> Markets {
     markets
 }
 
-    Arc::new(m)
-}
-
-    let now = bot_popdex::ws::now_ms();
-    prices.set("BTC", 60_000.0, 60_010.0, now);
-    prices.set("ETH", 3_000.0, 3_001.0, now);
-    prices
-}
-
-/// The wallet a test X account trades.
 fn wallet_of(x_user_id: &str) -> String {
     format!("0x{x_user_id:0>40}")
 }
@@ -143,8 +131,6 @@ struct Mock {
     /// "Connect X": the PKCE challenge and redirect the next token exchange must match
     oauth: Option<(String, String)>,
     revoked: Vec<String>,
-    /// positions per user (coin -> signed size), leverage updates (user, asset, leverage), and
-    /// every order as sent
 }
 
 type S = Arc<Mutex<Mock>>;
@@ -418,119 +404,6 @@ async fn decide(State(s): State<S>, Json(body): Json<Value>) -> Response {
     Json(Value::Object(out)).into_response()
 }
 
-
-    Json(json!({"status": "ok", "response": response})).into_response()
-}
-
-    Json(json!({"status": "err", "response": msg})).into_response()
-}
-
-    let m = s.lock().unwrap();
-    let user = b["user"].as_str().unwrap_or("").to_lowercase();
-    match b["type"].as_str() {
-        Some("meta") => {
-            let universe: Vec<Value> =
-            Json(json!({"universe": universe})).into_response()
-        }
-        Some("clearinghouseState") => {
-            let positions: Vec<Value> = m
-                .get(&user)
-                .into_iter()
-                .flatten()
-                .filter(|(_, q)| q.abs() > 0.0)
-                .map(|(coin, q)| {
-                    let asset = if coin == "BTC" { 3 } else { 4 };
-                    json!({"type": "oneWay", "position": {"coin": coin, "szi": float_to_wire(*q).unwrap(), "leverage": {"type": "cross", "value": lev}}})
-                })
-                .collect();
-            Json(json!({"marginSummary": {"accountValue": "1000.0"}, "withdrawable": "1000.0", "assetPositions": positions})).into_response()
-        }
-        Some("extraAgents") => {
-            Json(json!(list)).into_response()
-        }
-        _ => (StatusCode::UNPROCESSABLE_ENTITY, "Failed to deserialize the JSON body").into_response(),
-    }
-}
-
-fn u256(v: &Value) -> U256 {
-    U256::from_str_radix(v.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
-}
-
-    let chain = u64::from_str_radix(a["signatureChainId"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
-    let nonce = a["nonce"].as_u64().unwrap();
-    match a["type"].as_str().unwrap() {
-        "approveAgent" => {
-        }
-        "approveBuilderFee" => {
-        }
-        other => panic!("not a user-signed action: {other}"),
-    }
-}
-
-    let a = &b["action"];
-    let nonce = b["nonce"].as_u64().unwrap();
-    let sig = Sig { r: u256(&b["signature"]["r"]), s: u256(&b["signature"]["s"]), v: b["signature"]["v"].as_u64().unwrap() as u8 };
-    let mut m = s.lock().unwrap();
-    match a["type"].as_str().unwrap() {
-        kind @ ("approveAgent" | "approveBuilderFee") => {
-            }
-            assert_eq!(ua.nonce(), nonce, "the request's nonce is the action's");
-            let signer = format!("{:#x}", sig.recover(ua.signing_hash()).unwrap());
-            if kind == "approveAgent" {
-                let full = a["agentName"].as_str().unwrap();
-                let (name, until) = full.split_once(" valid_until ").map_or((full, i64::MAX), |(n, v)| (n, v.parse().unwrap()));
-                // an approval under a name another agent has replaces it
-                list.retain(|x| x.0 != name);
-                list.push((name.to_string(), a["agentAddress"].as_str().unwrap().to_lowercase(), until));
-            } else {
-                let pct: f64 = a["maxFeeRate"].as_str().unwrap().trim_end_matches('%').parse().unwrap();
-            }
-        }
-        kind @ ("order" | "updateLeverage") => {
-            let wire = if kind == "updateLeverage" {
-            } else {
-                let o = &a["orders"][0];
-                assert_eq!(o["t"]["limit"]["tif"], "Ioc");
-                let ioc = Ioc {
-                    asset: o["a"].as_u64().unwrap() as u32,
-                    is_buy: o["b"].as_bool().unwrap(),
-                    px: o["p"].as_str().unwrap().into(),
-                    sz: o["s"].as_str().unwrap().into(),
-                    reduce_only: o["r"].as_bool().unwrap(),
-                };
-                let builder = a.get("builder").map(|b| Builder { address: b["b"].as_str().unwrap().parse().unwrap(), tenths_bp: b["f"].as_u64().unwrap() });
-            };
-            let agent = format!("{:#x}", sig.recover(agent_digest(action_hash(&wire, None, nonce, None), false)).unwrap());
-            };
-            if kind == "updateLeverage" {
-            }
-            let o = &a["orders"][0];
-            let f = a["builder"]["f"].as_u64().unwrap_or(0);
-                return status(json!({"error": "Builder fee has not been approved."}));
-            }
-            let (coin, bid, ask) = match o["a"].as_u64().unwrap() {
-                3 => ("BTC", 60_000.0, 60_010.0),
-                4 => ("ETH", 3_000.0, 3_001.0),
-                other => panic!("asset {other}"),
-            };
-            let buy = o["b"].as_bool().unwrap();
-            let px: f64 = o["p"].as_str().unwrap().parse().unwrap();
-            let mut sz: f64 = o["s"].as_str().unwrap().parse().unwrap();
-            if (buy && px < ask) || (!buy && px > bid) {
-                return status(json!({"error": format!("Order could not immediately match against any resting orders. asset={}", o["a"])}));
-            }
-            if o["r"].as_bool().unwrap() {
-                if held == 0.0 || (held > 0.0) == buy {
-                    return status(json!({"error": "Reduce only order would increase position."}));
-                }
-                sz = sz.min(held.abs());
-            }
-            let signed = if buy { sz } else { -sz };
-            let fill = if buy { ask } else { bid };
-        }
-    }
-}
-
 async fn rig(balance: f64, claims: &Path) -> (Arc<App>, S) {
     rig_with(None, balance, &[ANA], claims).await
 }
@@ -577,11 +450,12 @@ fn active_agent(master: &MasterKey, wallet: &str, role: &str) -> Agent {
     Agent { address, sealed: Some(sealed), status: AgentStatus::Active, created_ms: now, expires_at_ms: now + 30 * 86_400_000, replaces: None }
 }
 
-/// Writes a user who finished onboarding on both venues: X linked, an active agent with a
-/// real sealed key on each, and both fees authorized at our rate.
+/// Writes a user who finished onboarding: X linked, an active PopDEX agent with a real sealed
+/// key, and the fee authorized at our rate.
 fn make_ready(users: &Users, master: &MasterKey, x_user_id: &str, handle: &str) {
     let now = bot_popdex::ws::now_ms();
     let wallet = wallet_of(x_user_id);
+    let pd = active_agent(master, &wallet, "trading");
     users
         .update(&wallet, now, |all, w| {
             let u = all.get_mut(w).unwrap();
@@ -605,7 +479,7 @@ async fn rig_with(venue: Option<Arc<dyn Venue>>, balance: f64, authors: &[&str],
     rig_full(ExecMode::Paper, venue, balance, authors, claims).await
 }
 
-/// is open); nobody here is ready on PopDEX in live mode.
+/// Like `rig_with`, in `mode`.
 async fn rig_full(mode: ExecMode, venue: Option<Arc<dyn Venue>>, balance: f64, authors: &[&str], claims: &Path) -> (Arc<App>, S) {
     let (base, s) = serve().await;
     let markets = popdex_markets();
@@ -627,7 +501,7 @@ async fn rig_full(mode: ExecMode, venue: Option<Arc<dyn Venue>>, balance: f64, a
         budget: shared_budget(700),
         http: bot_popdex::rest::http_client().unwrap(),
     };
-    let accounts = Arc::new(Accounts::new(mode, master, users, onboarding.terms(), balance, popdex, None));
+    let accounts = Arc::new(Accounts::new(mode, master, users, onboarding.terms(), balance, popdex));
     assert_eq!(accounts.sync(bot_popdex::ws::now_ms()), authors.len(), "every onboarded user is warm");
     if let Some(v) = venue {
         for a in authors {
@@ -980,17 +854,16 @@ async fn mention_to_reply_for_the_spec_examples() {
     let first = add(&s, 1, ANA, "@pinbot open long 10x btc 20$", 5);
     add(&s, 2, ANA, "@pinbot short eth 50 PD", 4);
     add(&s, 4, STRANGER, "@pinbot long btc 20$", 2);
-    add(&s, 5, ANA, "@pinbot long eth 20$ vl", 2);
     let last = add(&s, 6, ANA, "@pinbot close eth *", 1);
-    assert_eq!(app.poll_once().await, 5, "the stranger's post is not handled");
+    assert_eq!(app.poll_once().await, 3, "the stranger's post is not handled");
 
     let r = replies(&s);
-    assert_eq!(r.len(), 5);
+    assert_eq!(r.len(), 3);
     assert_eq!(r[0].0, first);
     assert_eq!(card(&r[0].1), "🟢 Long BTC · 10x\n💵 Size: $20.00\n🎯 Bought 0.0003 BTC at 60,010.00\n🏦 PopDEX paper", "PopDEX, the only venue");
     assert!(r[0].1.contains("\n⚡ Post to fill: "), "every trade reply says how long after the post it filled: {}", r[0].1);
     assert_eq!(card(&r[1].1), "🔴 Short ETH · 1x\n💵 Size: $50.00\n🎯 Sold 0.016 ETH at 3,000.00\n🏦 PopDEX paper");
-    assert_eq!(card(&r[4].1), "✅ Closed ETH short\n🎯 Bought 0.016 ETH at 3,001.00\n📉 PnL: -$0.02 · ROE -0.03%\n🏦 PopDEX paper", "* is PopDEX");
+    assert_eq!(card(&r[2].1), "✅ Closed ETH short\n🎯 Bought 0.016 ETH at 3,001.00\n📉 PnL: -$0.02 · ROE -0.03%\n🏦 PopDEX paper", "* is PopDEX");
 
     // the first read starts at a time, the next from the newest id seen
     assert_eq!(app.poll_once().await, 0);
@@ -1085,8 +958,9 @@ async fn a_post_is_read_by_id_only_when_it_may_have_been_cut_short() {
     );
     assert_eq!(reads(&s), 1);
 
-    // the full text names two exchanges: claimed, never executed, never answered
+    // the full text is talk, not a command: claimed, never executed, never answered
     let id = add(&s, 5, ANA, "@pinbot short eth", 1);
+    s.lock().unwrap().post_override = Some((id.clone(), "@pinbot short eth tonight maybe".into()));
     let before = replies(&s).len();
     assert_eq!(app.dispatch(pushed(&id, ANA, "@pinbot short eth")).await.unwrap(), Some(String::new()));
     assert_eq!(replies(&s).len(), before, "no reply");
@@ -1340,6 +1214,7 @@ async fn with_no_trade_waiting_the_workers_help_with_replies() {
 async fn authors_run_in_parallel_and_each_in_order() {
     let claims = temp("parallel");
     let venue: Arc<dyn Venue> =
+        Arc::new(Slow(Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(popdex_markets()), prices(), 1_000.0), Duration::from_millis(300)));
     let (app, s) = rig_with(Some(venue), 1_000.0, &[ANA, "222"], &claims).await;
     add(&s, 1, ANA, "long btc 20$", 4);
     add(&s, 2, "222", "long eth 30$", 3);
@@ -1450,7 +1325,6 @@ async fn chatter_gets_no_reply_no_second_read_no_model_and_no_claim() {
         "@pinbot gonna long btc tonight",
         "@pinbot should I short eth?",
         "@pinbot should I close btc?",
-        "@pinbot short eth 30 * bk",
     ] {
         assert_eq!(app.dispatch(pushed(&id, ANA, text)).await.unwrap(), None, "{text}");
     }
@@ -1782,6 +1656,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     s.lock().unwrap().pd_builders.insert(wallet.clone(), vec![json!({"builderWalletId": BUILDER, "spotMaxFeeRate": "0", "futuresMaxFeeRate": "0.001"})]);
     let (_, me) = web.post("/confirm", json!({})).await;
     assert_eq!((me["popdex"]["fee"]["authorized"].as_bool(), me["popdex"]["ready"].as_bool(), me["ready"].as_bool()), (Some(true), Some(true), Some(true)));
+    assert_eq!(me["default_venue"].as_str(), Some("PopDEX"));
 
     // 5. her venue is warm and her trade runs on her own account
     assert_eq!(app.accounts.sync(bot_popdex::ws::now_ms()), 2, "Ana and Carol");
@@ -1835,55 +1710,11 @@ async fn processing_time_per_mention() {
     }
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     eprintln!(
+        "per mention (claim, parse, resolve, paper fill, signed reply to a local X): p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms",
         times[25], times[47], times[49]
     );
     assert!(times[25] < 50.0);
     assert_eq!(replies(&s).len(), 50);
-    let _ = std::fs::remove_file(&claims);
-}
-
-/// The site on a local port, a browser-like client, and a wallet signed in with X connected
-/// (the stand-in X says it is @carol, 555).
-async fn site_with_carol(app: &Arc<App>, s: &S) -> (Http, reqwest::Client, PrivateKeySigner) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let site_url = format!("http://{}", listener.local_addr().unwrap());
-    let base = s.lock().unwrap().base.clone();
-    let x_login = Arc::new(bot::xlogin::XLogin::new(&base, bot::xlogin::AUTHORIZE_URL, "cid", "csecret", &format!("{site_url}/api/x/callback")).unwrap());
-    let site = Arc::new(Site::new(app.onboarding.clone(), x_login, &[9u8; 32], &site_url, json!({"bot": "pinbot"})));
-    tokio::spawn(async move { axum::serve(listener, web::router(site).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
-    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-    let mut web = Http { base: site_url.clone(), cookie: None, http: http.clone() };
-    let user = PrivateKeySigner::random();
-    let (_, n) = web.get(&format!("/auth/nonce?address={:#x}", user.address())).await;
-    let message = format!(
-        "{} wants you to sign in with your Ethereum account:\n{}\n\nSign in to PINS.\n\nURI: {site_url}\nVersion: 1\nChain ID: 1\nNonce: {}\nIssued At: {}",
-        n["domain"].as_str().unwrap(),
-        n["address"].as_str().unwrap(),
-        n["nonce"].as_str().unwrap(),
-        format_time(now_secs())
-    );
-    let signature = format!("0x{}", hex::encode(user.sign_message_sync(message.as_bytes()).unwrap().as_bytes()));
-    let (status, _, cookie) = web.post_with("/auth/sign-in", json!({"message": message, "signature": signature}), true, &site_url).await;
-    assert_eq!(status, 200);
-    web.cookie = Some(cookie.unwrap().split(';').next().unwrap().to_string());
-    let (_, start, flow) = web.post_with("/x/connect", json!({}), true, &site_url).await;
-    let q = query_of(start["url"].as_str().unwrap());
-    s.lock().unwrap().oauth = Some((q["code_challenge"].clone(), q["redirect_uri"].clone()));
-    let flow = flow.unwrap().split(';').next().unwrap().to_string();
-    let back = format!("{site_url}/api/x/callback?state={}&code=good-code", q["state"]);
-    assert_eq!(x_return(&http, &back, Some(&flow)).await, (303, "/?x=linked".into()));
-    (web, http, user)
-}
-
-#[tokio::test]
-    let (app, s) = rig_full(ExecMode::Paper, None, 1_000.0, &[ANA], &claims).await;
-    let (web, _, _) = site_with_carol(&app, &s).await;
-        let (st, body) = web.post(path, json!({"chain_id": 1})).await;
-        assert!(st >= 400 && body.to_string().contains("not active"), "{path}: {st} {body}");
-    }
-    assert!(st >= 400, "confirm refused too: {st}");
-    let r = app.dispatch(pushed(&snowflake(2, 0), ANA, "@pinbot long btc 20$")).await.unwrap().unwrap();
-    assert!(r.contains("🎯 Bought 0.0003 BTC at 60,010.00") && r.ends_with("🏦 PopDEX paper"), "{r}");
     let _ = std::fs::remove_file(&claims);
 }
 

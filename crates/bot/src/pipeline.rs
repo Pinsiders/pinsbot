@@ -901,8 +901,8 @@ impl App {
             }
             return Traded::Skipped;
         }
-        // Anything that is not a trade (or a try at one), and any post naming two exchanges,
-        // get no reply, no second read and no model call. They are not claimed either, so a
+        // Anything that is not a trade (or a try at one) gets no reply, no second read and no
+        // model call. They are not claimed either, so a
         // full-text copy from another source can still be handled.
         if !parsed.is_trade() {
             tracing::info!("mention {} is not a trade; no reply", m.id);
@@ -946,11 +946,10 @@ impl App {
                 }
             }
         };
-        // the full text names two exchanges, or is not a command after all: nothing is
-        // executed and nothing is answered
+        // the full text is not a command after all: nothing is executed and nothing is answered
         if !fast {
             let full = parse(&text, self.accounts.catalog());
-            if full.exchange_conflict || full.mistake.is_some() || !full.is_trade() {
+            if full.mistake.is_some() || !full.is_trade() {
                 tracing::info!("mention {} is not a command in full; no reply", m.id);
                 return Traded::Silent;
             }

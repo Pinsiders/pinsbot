@@ -1,4 +1,4 @@
-//! The latest touch per market, one book per venue, kept in memory so a trade reads no price.
+//! The latest touch per market, kept in memory so a trade reads no price.
 //!
 //! - PopDEX: every market's ticker in one REST request (`GET /api/v1/market/tickers`, weight 2)
 //!   every 2 s, about 5% of PopDEX's 1,200 weight a minute per IP. No WebSocket: PopDEX allows
@@ -93,20 +93,6 @@ impl PriceBook {
             }
         }
         n
-    }
-
-    /// into this book.
-        let names: Vec<&str> = coins.iter().map(String::as_str).collect();
-        let mut rx = spawn_bbo(ws_url, &names);
-        let b = self.clone();
-        tokio::spawn(async move {
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    FeedEvent::Bbo(q) => b.set(&q.coin, q.bid, q.ask, q.recv_ms),
-                    FeedEvent::Alive { recv_ms } => b.heard_all(recv_ms),
-                }
-            }
-        });
     }
 
     pub fn set(&self, key: &str, bid: f64, ask: f64, at_ms: i64) {

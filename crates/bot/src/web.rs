@@ -1,4 +1,4 @@
-//! The JSON API the site (`apps/web`, Next.js) uses for onboarding (`onboarding.rs` for PopDEX
+//! The JSON API the site (`apps/web`, Next.js) uses for onboarding (`onboarding.rs`). The site
 //! proxies `/api` here, so to the browser it is one origin: `BOT_PUBLIC_URL`. Served by the
 //! same Axum server as `/health`.
 //!
@@ -283,23 +283,6 @@ async fn confirm(State(site): S, _: SameSite, Wallet(w): Wallet) -> Result<Json<
 async fn leave_prepare(State(site): S, _: SameSite, Wallet(w): Wallet) -> Result<Json<Value>, Fail> {
     site.limit(&w, "prepare", 60, 3_600_000)?;
     Ok(Json(site.ob.prepare_leave(&w, now_ms()).await?))
-}
-
-#[derive(Deserialize)]
-struct Chain {
-    chain_id: u64,
-}
-
-    site.limit(&w, "prepare", 60, 3_600_000)?;
-}
-
-    site.limit(&w, "prepare", 60, 3_600_000)?;
-}
-
-    site.limit(&w, "confirm", 120, 3_600_000)?;
-}
-
-    site.limit(&w, "prepare", 60, 3_600_000)?;
 }
 
 #[derive(Deserialize)]

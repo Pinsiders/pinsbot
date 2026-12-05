@@ -9,9 +9,10 @@
 //! - Command: deterministic parser (`command`) for turbo tokens (`l10b50`) and the long form,
 //!   with the market codes in `codes` (docs/market-codes.md); smart resolution (`resolve`).
 //! - Users: each links an X account ("Connect X", `xlogin`) and a wallet on the site (`web`,
-//!   `onboarding`, `siwe`) and, per venue, approves a trading agent for their own account
+//!   `onboarding`, `siwe`) and approves a trading agent for their own PopDEX account
 //!   (`onboarding`); each key is sealed (`crypto`) in the user store (`users`).
 //! - Execution: each user's own PopDEX account, through their agent, with PINS's Builder fee
+//!   (`accounts`, `venues::popdex` over REST and RPC, `venues::paper`).
 //! - Services beside the trade path: the limit watcher (`watch`) follows resting limit orders;
 //!   market making (`maker`, `make start btc 10x`) quotes post-only orders with the balance.
 //!

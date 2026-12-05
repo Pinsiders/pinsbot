@@ -1,5 +1,6 @@
 //! Linked users: an X account, the wallet it trades, and the PopDEX trading agent this server
 //! holds for that wallet (its key sealed, see `crypto.rs`) and the Builder fee cap the wallet
+//! granted.
 //!
 //! - Everyone is in memory, indexed by wallet and by X id; every change is saved first in an
 //!   embedded database (redb, `BOT_USERS_FILE`, owner-only permissions), one row per user,
@@ -55,7 +56,7 @@ pub struct XLink {
     pub at_ms: i64,
 }
 
-/// What each venue asks of a user before trading, on this server.
+/// What PopDEX asks of a user before trading, on this server.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Terms {
     /// PopDEX's Builder fee rate (a fraction, 0.001 = 0.1%), when one is charged.
@@ -63,22 +64,15 @@ pub struct Terms {
 }
 
 impl Terms {
+    /// The venue every post trades on.
     pub fn default_venue(&self) -> Exchange {
+        Exchange::PopDex
     }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-    pub agent: Option<Agent>,
-    /// A new agent handed out for approval (a first one, or a renewal). The current one keeps
-    #[serde(default)]
-    pub next: Option<Agent>,
-    /// The Builder fee the wallet approved for PINS, in tenths of a basis point.
-    pub fee_cap: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
-    /// Lowercase 0x address of the main wallet (the same account on both venues).
+    /// Lowercase 0x address of the main wallet.
     pub wallet: String,
     pub created_ms: i64,
     pub updated_ms: i64,
@@ -88,7 +82,6 @@ pub struct User {
     pub agent: Option<Agent>,
     /// The futures Builder fee cap PopDEX shows for us on this wallet, as a decimal.
     pub builder_cap: Option<String>,
-    #[serde(default)]
     /// Commands the bot could not read (malformed turbo tokens), newest last.
     #[serde(default)]
     pub strikes: Vec<Strike>,
@@ -165,16 +158,6 @@ impl User {
                 }
                 None
             }
-                }
-                if let Some(why) = agent_blocked(
-                    now_ms,
-                ) {
-                    return Some(why);
-                }
-                {
-                }
-                None
-            }
         }
     }
 
@@ -182,12 +165,9 @@ impl User {
         self.blocked_on(e, now_ms, t).is_none()
     }
 
-    /// Why this user cannot trade anywhere, or None when at least one venue is ready. The
-    /// reason is the one for the venue they started setting up, else the default venue.
+    /// Why this user cannot trade, or None when they can.
     pub fn blocked(&self, now_ms: i64, t: &Terms) -> Option<&'static str> {
-            return None;
-        }
-        self.blocked_on(e, now_ms, t)
+        self.blocked_on(Exchange::PopDex, now_ms, t)
     }
 }
 
@@ -434,25 +414,21 @@ mod tests {
     }
 
     fn terms(popdex_fee: Option<f64>) -> Terms {
+        Terms { popdex_fee }
     }
 
     #[test]
-    fn each_venue_is_ready_on_its_own() {
+    fn a_user_is_ready_with_x_an_agent_and_the_fee() {
         let now = 1_000_000;
         let mut u = User::new("0xabc", now);
         let t = terms(Some(0.001));
         assert_eq!(u.blocked(now, &t), Some("no X account is linked"));
         u.x = Some(XLink { user_id: "1".into(), handle: "a".into(), at_ms: now });
-            address: "0xhl".into(),
-            sealed: Some(Sealed { kek_id: "k".into(), wrapped_dek: vec![1], ciphertext: vec![2] }),
-            status: AgentStatus::Active,
-            created_ms: now,
-            expires_at_ms: now + 86_400_000,
-            replaces: None,
-        });
-        assert!(u.blocked(now, &t).is_some(), "a cap below 0.1% is not enough");
-        assert_eq!(u.blocked(now, &t), None);
-        let old = r#"{"wallet":"0x1","created_ms":1,"updated_ms":1,"x":null,"agent":null,"builder_cap":null}"#;
+        assert!(u.blocked(now, &t).unwrap().contains("PopDEX access is not approved"));
+        assert_eq!(t.default_venue(), Exchange::PopDex);
+        // a users file with fields this version no longer has still reads
+        let old = r#"{"wallet":"0x1","created_ms":1,"updated_ms":1,"x":null,"agent":null,"builder_cap":null,"retired":{"agent":null,"fee_cap":100}}"#;
+        assert_eq!(serde_json::from_str::<User>(old).unwrap().wallet, "0x1");
     }
 
     #[test]
@@ -480,7 +456,7 @@ mod tests {
         assert_eq!(again.tradeable(now, &terms(Some(0.001))), ["111"]);
         assert_eq!(again.by_x("111").unwrap().wallet, "0xabc");
         assert!(u.blocked(now, &terms(Some(0.002))).unwrap().contains("fee on PopDEX"), "a cap below our rate blocks trading");
-        assert!(u.blocked(now + 86_400_000, &terms(None)).unwrap().contains("PopDEX access has expired"), "set up on PopDEX only: its reason");
+        assert!(u.blocked(now + 86_400_000, &terms(None)).unwrap().contains("PopDEX access has expired"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

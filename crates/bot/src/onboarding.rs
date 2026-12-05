@@ -1,4 +1,6 @@
-//! Onboarding: sign in with the wallet, link the X account, approve the trading agent,
+//! Onboarding: sign in with the wallet, link the X account, approve the PopDEX trading
+//! agent, authorize the Builder fee, and leave. HTTP-free so it is tested directly; `web.rs`
+//! serves it.
 //!
 //! - **The user's wallet signs every setup call, and the page sends it.** This server never
 //!   signs or sends for the user's wallet. For each call it hands out the exact `(to, data)`.
@@ -159,9 +161,6 @@ impl Onboarding {
         }
     }
 
-        self
-    }
-
     pub fn network(&self) -> Network {
         self.network
     }
@@ -174,9 +173,7 @@ impl Onboarding {
     }
 
     pub fn terms(&self) -> Terms {
-        Terms {
-            popdex_fee: self.fee.as_ref().map(Fee::rate_f64),
-        }
+        Terms { popdex_fee: self.fee.as_ref().map(Fee::rate_f64) }
     }
 
     // -- sign in ------------------------------------------------------------------------
@@ -206,7 +203,7 @@ impl Onboarding {
 
     // -- status -------------------------------------------------------------------------
 
-    /// The wallet's setup, per venue. `ready` is true when at least one venue can trade.
+    /// The wallet's setup. `ready` is true when it can trade.
     pub fn status(&self, wallet: &str, now_ms: i64) -> Value {
         let u = self.users.get(wallet);
         let t = self.terms();
@@ -220,12 +217,6 @@ impl Onboarding {
             "fee": self.fee.as_ref().map(|f| json!({"rate": f.rate, "builder": format!("{:#x}", f.builder), "authorized": u.as_ref().is_some_and(|u| u.builder_cap.as_deref().and_then(|c| c.parse::<f64>().ok()).is_some_and(|c| c + 1e-12 >= f.rate_f64()))})),
             "ready": popdex_blocked.is_none(),
             "blocked": popdex_blocked,
-        });
-            json!({
-                "network": h.network.name(),
-                "ready": b.is_none(),
-                "blocked": b,
-            })
         });
         json!({
             "wallet": lower(wallet),

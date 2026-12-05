@@ -5,6 +5,7 @@ After that, a trade they post on X, as a reply under any post or on its own, run
 own PopDEX account**, through a trading agent they approved for that account only, with
 PINS's Builder fee on each fill. The bot is `@pinsbot`.
 
+PopDEX is the only venue.
 
 Everything on X goes through the official X API v2 and nothing else: no third-party
 readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
@@ -33,8 +34,8 @@ readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
      bills every mention from anyone, or the mentions poll alone (`poll`).
 2. **Trade or not:** only a trade gets a reply.
    - A trade is a complete command, or a try at one: at least two of action, market and size.
-   - Anything else gets no reply, no second read and no model call; so does a post that names
-     two exchanges (a reply would cost $0.010 for nothing).
+   - Anything else gets no reply, no second read and no model call (a reply would cost $0.010
+     for nothing).
    - **Two strikes:** a post that is a single turbo try with a digit the bot cannot read
      (`lzzz50`, `lk50`, `l0b50`, `cb50`, a percent over 100) gets no reply and counts as a
      strike, once per post. The second blocks the account: the bot ignores the user and drops
@@ -101,7 +102,7 @@ readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
      rule, since it acts on the whole position ("should I close btc?" closes nothing).
      A number ending in `p` is a share of it (`l10b50p` is half at 10x; the long form also
      takes `50%`).
-     `vl`, `bk`) gets the reason it is not active; naming two gets no reply.
+   - `pd`, `popdex` and `*` may be written and change nothing.
 5. **Resolve:**
    - **No caps of PINS's own.** Any size, any leverage up to the market's own maximum.
    - **Leverage left out:** 1x when the size fits the available balance; above it, the
@@ -476,13 +477,15 @@ pnpm --dir apps/web typecheck
 ```
 
 `crates/bot/tests/flow.rs` runs the whole flow against stand-ins for the X API, PopDEX's REST
-on the site and in posts, the leverage rule and refusals, the minimum after lot rounding,
+and the model. Covered, among others: turbo and long-form trades end to end, the leverage
+rule and refusals, the minimum after lot rounding,
 replies that never mention anyone, quote and edited posts skipped, onboarding on the site end
 to end, each user trading only their own account, the Filtered Stream rules (no keywords,
 stable groups, catch-up queries within 512 characters), every page of PopDEX's leverage
 tiers, and the Activity API stream.
 
 `crates/popdex` checks calldata against viem (`tools/xcheck`) and decodes a refused order from
+a receipt.
 
 ## Behaviour worth knowing
 

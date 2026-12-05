@@ -275,6 +275,8 @@ mod tests {
         assert_eq!(r.intent(parse("long btc"), "").await.unwrap().usd, None, "no size: the whole balance");
         assert!(r.intent(parse("long btc 500000"), "").await.is_ok(), "no size cap");
         assert!(r.intent(parse("long btc eth 5"), "").await.unwrap_err().contains("two markets"));
+        let i = r.intent(parse("close eth"), "").await.unwrap();
+        assert_eq!((i.action, i.market, i.exchange, i.usd), (Action::Close, Market::new("ETH"), None, None));
         let i = r.intent(parse("long btc 10$ 3x"), "").await.unwrap();
         assert_eq!((i.exchange, i.leverage, i.usd), (None, Some(3), Some(10.0)));
         assert_eq!(r.intent(parse("long btc 10$ pd"), "").await.unwrap().exchange, Some(Exchange::PopDex));

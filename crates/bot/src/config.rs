@@ -1,10 +1,13 @@
 //! Configuration, from environment variables only. Secrets are read here and never logged.
 //!
 //! Safe by default: execution is `paper` and replies are `log` until the operator sets
+//! otherwise. Live execution also needs PopDEX's send gate (`BOT_ALLOW_SEND=<network>`) and
+//! public replies need
 //! `BOT_X_ALLOW_POST=<bot handle>`. The locks are there on purpose: they are the owner's
 //! standing rule that nothing trades or posts publicly without an explicit go.
 //!
-//! sealed with `BOT_MASTER_KEY`.
+//! Each user trades their own PopDEX account through their own agent, set up on the site
+//! (`onboarding.rs`); the agent keys are sealed with `BOT_MASTER_KEY`.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -33,13 +36,6 @@ pub const MAX_BUILDER_FEE: f64 = 0.001;
 /// The Builder fee on market making orders unless `BOT_MAKER_BUILDER_FEE` sets another:
 /// 0.002% (the owner's call on 2026-12-05; Vesper takes 0.003%).
 pub const DEFAULT_MAKER_FEE: &str = "0.00002";
-
-/// setup code stay in the tree, but no setting can turn them on; flipping this (and the site)
-/// is the only way back.
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-    /// PINS's Builder fee on every fill; None when no fee is charged.
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecMode {
@@ -150,20 +146,6 @@ fn parse<T: std::str::FromStr>(name: &str, v: Option<String>, default: T) -> Res
     match v {
         None => Ok(default),
         Some(s) => s.trim().parse().map_err(|_| format!("{name}: cannot read {s:?}")),
-    }
-}
-
-        "off" => Ok(None),
-        name => {
-            }
-            let fee = if tenths_bp > 0 {
-                    .or_else(|| get("BOT_BUILDER_ADDRESS"))
-                    .trim()
-                    .parse()
-            } else {
-                None
-            };
-        }
     }
 }
 
@@ -387,7 +369,6 @@ mod tests {
         assert_eq!(c.poll, Duration::from_secs(30), "with a stream, the poll is a backstop");
         assert_eq!((c.admin_token.is_none(), c.admin_handle.as_str()), (true, "pinsiderorg"), "no admin endpoint unless a token is set");
         let mut v = BASE.to_vec();
-        let mut v = BASE.to_vec();
         v.push(("BOT_MENTIONS", "activity"));
         assert_eq!(Config::from_lookup(env(&v)).unwrap().source, Source::Activity);
         let mut v = BASE.to_vec();
@@ -444,14 +425,6 @@ mod tests {
         let mut v = BASE.to_vec();
         v.push(("BOT_MIN_TRADE_USD", "-1"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("BOT_MIN_TRADE_USD"));
-    }
-
-    #[test]
-        let with = |extra: &[(&'static str, &'static str)]| {
-            let mut v = BASE.to_vec();
-            v.extend_from_slice(extra);
-        };
-        assert_eq!(format!("{:#x}", own.fee.unwrap().address), "0x00000000000000000000000000000000000000ab");
     }
 
     #[test]

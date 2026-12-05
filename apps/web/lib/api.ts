@@ -14,15 +14,6 @@ export interface Step {
   rate?: string;
 }
 
-  action: Record<string, unknown>;
-  nonce: number;
-  typed_data: unknown;
-  exchange_url: string;
-  agent?: string;
-  expires_at_ms?: number;
-  rate?: string;
-}
-
 export interface Fee {
   rate: string;
   builder: string;
@@ -36,6 +27,7 @@ export interface SiteConfig {
   rpc: string;
   fee: Fee | null;
   /** always PopDEX on PINS */
+  default_venue: 'PopDEX';
   /** the market codes the parser reads (the server's own table) */
   codes: Codes;
   /** commands the bot cannot read before an account is blocked */
@@ -80,8 +72,9 @@ export interface VenueStatus {
 export interface Me {
   wallet: string;
   x: XAccount | null;
+  default_venue: 'PopDEX';
   popdex: VenueStatus;
-  /** true when at least one venue can trade */
+  /** true when it can trade */
   ready: boolean;
   blocked: string | null;
   /** commands the bot could not read, oldest first */
