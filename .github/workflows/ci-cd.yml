@@ -238,7 +238,8 @@ jobs:
       - name: Build the bundle
         run: |
           mkdir -p bundle/k3s bundle/images
-          cp deploy/k3s/pins.yaml bundle/k3s/
+          # the manifest, and the deploy script itself (the server updates its copy from it)
+          cp deploy/k3s/pins.yaml deploy/k3s/pins-deploy bundle/k3s/
           jq '{sha, app, web: (.web // null), server: (.server // null), infra}' plan.json > bundle/release.json
           cat bundle/release.json
           tar -C bundle -cf bundle.tar .

@@ -3,23 +3,30 @@
 # command GitHub Actions' key can run (authorized_keys: command="/usr/local/bin/pins-deploy",
 # restrict), chosen by the command the client asks for:
 #
-#   ssh root@server deploy < bundle.tar   a release: release.json, the k3s manifest, and the
-#                                         images of the parts that changed (zstd tarballs)
+#   ssh root@server deploy < bundle.tar   a release: release.json, the k3s manifest, this
+#                                         script, and the images of the parts that changed
 #   ssh root@server status                what is live, as JSON
 #
-# A deploy imports the images into k3s, applies the manifest with the new image for each part
+# A deploy first brings this script up to date from the bundle (and carries on as the new
+# one), imports the images into k3s, applies the manifest with the new image for each part
 # shipped and the live image for the rest, waits for the rollouts, and checks the site and the
-# API through Traefik the way visitors reach them. If anything fails, every part this deploy
-# changed is rolled back to what was live, and the command fails (so CI tags nothing).
-# One deploy at a time.
+# API through Traefik the way visitors reach them, by status code. If anything fails, the last
+# release that went live is applied again in full (routing included, and whatever the failed
+# release added is removed), and the command fails, so CI tags nothing. One deploy at a time.
 
 set -euo pipefail
 
 NS=pinsider
 HOST=pinsider.bot
 STATE=/var/lib/pins
+SELF=/usr/local/bin/pins-deploy
 REPO=docker.io/library
 KEEP=5
+# What `apply --prune` may delete when it is no longer in the manifest: never the volume.
+PRUNE=(--prune -l app.kubernetes.io/name=pins
+  --prune-allowlist=core/v1/Service --prune-allowlist=apps/v1/Deployment
+  --prune-allowlist=networking.k8s.io/v1/Ingress --prune-allowlist=policy/v1/PodDisruptionBudget
+  --prune-allowlist=traefik.io/v1alpha1/Middleware --prune-allowlist=traefik.io/v1alpha1/ServersTransport)
 
 log() { printf '[pins-deploy] %s\n' "$*"; }
 die() { log "error: $*"; exit 1; }
@@ -34,27 +41,33 @@ status() {
     '{web: $web, server: $server, release: $release}'
 }
 
-# The site and the API through Traefik on this host, as visitors reach them past Cloudflare.
+# GET https://$HOST$1 through Traefik on this host into $2; prints the status code.
+fetch() {
+  curl -sk --max-time 5 --resolve "$HOST:443:127.0.0.1" -o "$2" -w '%{http_code}' "https://$HOST$1" 2>/dev/null || echo 000
+}
+
+# The site and the API as visitors reach them past Cloudflare: both must answer 200, the site
+# with the web version shipped and the API with the server version shipped.
 smoke() {
-  local web_version="$1" server_version="$2" html cfg got_server i
+  local web_version="$1" server_version="$2" site api got i
   for i in $(seq 1 45); do
-    html=$(curl -fsk --max-time 5 --resolve "$HOST:443:127.0.0.1" "https://$HOST/" || true)
-    cfg=$(curl -fsk --max-time 5 --resolve "$HOST:443:127.0.0.1" "https://$HOST/api/config" || true)
-    got_server=$(jq -r '.version.server // empty' <<<"$cfg" 2>/dev/null || true)
-    if [ -n "$html" ] && [ -n "$got_server" ] \
-      && { [ -z "$web_version" ] || grep -q "data-web-version=\"$web_version\"" <<<"$html"; } \
-      && { [ -z "$server_version" ] || [ "$got_server" = "$server_version" ]; }; then
-      log "live: site ok${web_version:+ (web $web_version)}, API ok (server $got_server)"
+    site=$(fetch / "$work/site.html")
+    api=$(fetch /api/config "$work/config.json")
+    got=$( [ "$api" = 200 ] && jq -r '.version.server // empty' "$work/config.json" 2>/dev/null || true)
+    if [ "$site" = 200 ] && [ -n "$got" ] \
+      && { [ -z "$web_version" ] || grep -q "data-web-version=\"$web_version\"" "$work/site.html"; } \
+      && { [ -z "$server_version" ] || [ "$got" = "$server_version" ]; }; then
+      log "live: site ok${web_version:+ (web $web_version)}, API ok (server $got)"
       return 0
     fi
     sleep 2
   done
-  log "the live check failed: site $([ -n "$html" ] && echo answered || echo 'did not answer'), API reports server '${got_server:-nothing}'"
+  log "the live check failed on $HOST: site answered $site, API answered $api with server '${got:-nothing}'"
   return 1
 }
 
 # Older PINS images in containerd, beyond the last $KEEP releases and what is live.
-prune() {
+prune_images() {
   local keep part img
   keep=$( { tail -n "$KEEP" "$STATE/history.log" 2>/dev/null | jq -r '.web_image, .server_image'; image_of pins-web; image_of pins-server; } | sort -u)
   for part in web server; do
@@ -64,15 +77,26 @@ prune() {
   done
 }
 
-deploy() {
+# A release from stdin: take the lock, unpack it, bring this script up to date, then run it.
+receive() {
   mkdir -p "$STATE"
   exec 9>/run/pins-deploy.lock
   flock -w 900 9 || die "another deploy is still running"
-
-  # global, so the exit trap still sees it after the function returns
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
   tar -x -C "$work" -f - || die "could not read the bundle"
+  if [ -f "$work/k3s/pins-deploy" ] && ! cmp -s "$work/k3s/pins-deploy" "$SELF"; then
+    bash -n "$work/k3s/pins-deploy" || die "the bundled pins-deploy does not parse; kept the installed one"
+    install -m 755 "$work/k3s/pins-deploy" "$SELF"
+    log "updated $SELF from the bundle"
+    trap - EXIT
+    # the lock on fd 9 stays held across the exec
+    exec "$SELF" continue "$work"
+  fi
+  release
+}
+
+release() {
   local rel="$work/release.json"
   [ -f "$rel" ] && [ -f "$work/k3s/pins.yaml" ] || die "the bundle has no release.json or k3s/pins.yaml"
 
@@ -111,7 +135,7 @@ deploy() {
   PINS_WEB_IMAGE=$web_image PINS_SERVER_IMAGE=$server_image \
     envsubst '${PINS_WEB_IMAGE} ${PINS_SERVER_IMAGE}' <"$work/k3s/pins.yaml" >"$work/rendered.yaml"
   log "applying the manifest"
-  k apply -f "$work/rendered.yaml"
+  k apply "${PRUNE[@]}" -f "$work/rendered.yaml"
 
   # Only what this deploy changed rolls; the other part keeps running untouched.
   local changed=() d ok=1
@@ -128,15 +152,21 @@ deploy() {
       log "logs of $d:"
       k logs "deploy/$d" --tail=40 --all-containers 2>&1 | sed 's/^/    /' || true
     done
+    if [ -f "$STATE/applied.yaml" ]; then
+      log "applying the last release that went live again"
+      k apply "${PRUNE[@]}" -f "$STATE/applied.yaml" || log "the rollback needs a look"
+    else
+      for d in "${changed[@]}"; do
+        [ "$(generation_of "$d")" -gt 1 ] && { log "rolling $d back"; k rollout undo "deploy/$d" || log "the rollback of $d needs a look"; }
+      done
+    fi
     for d in "${changed[@]}"; do
-      if [ "$(generation_of "$d")" -gt 1 ]; then
-        log "rolling $d back"
-        k rollout undo "deploy/$d" && k rollout status "deploy/$d" --timeout=300s || log "the rollback of $d needs a look"
-      fi
+      k rollout status "deploy/$d" --timeout=300s || log "the rollback of $d needs a look"
     done
     die "release $app did not go live; what was live before is back"
   fi
 
+  cp "$work/rendered.yaml" "$STATE/applied.yaml"
   jq -n --arg app "$app" --arg sha "$sha" --arg web "${web_version:-}" --arg server "${server_version:-}" \
     --arg web_image "$web_image" --arg server_image "$server_image" --arg at "$(date -u +%FT%TZ)" \
     --argjson prev "$(cat "$STATE/release.json" 2>/dev/null || echo '{}')" \
@@ -145,12 +175,27 @@ deploy() {
     >"$STATE/release.json.new"
   mv "$STATE/release.json.new" "$STATE/release.json"
   jq -c . "$STATE/release.json" >>"$STATE/history.log"
-  prune
+  prune_images
   log "release $app is live"
 }
 
-case "${SSH_ORIGINAL_COMMAND:-${1:-}}" in
-  deploy) deploy ;;
-  status) status ;;
-  *) die "unknown command; use: deploy (bundle on stdin) or status" ;;
-esac
+if [ $# -eq 0 ] && [ -n "${SSH_ORIGINAL_COMMAND:-}" ]; then
+  # through SSH: only the two commands, nothing else, no arguments
+  case "$SSH_ORIGINAL_COMMAND" in
+    deploy) receive ;;
+    status) status ;;
+    *) die "unknown command; use: deploy (bundle on stdin) or status" ;;
+  esac
+else
+  case "${1:-}" in
+    deploy) receive ;;
+    status) status ;;
+    # after updating itself: the bundle already unpacked, the lock already held
+    continue)
+      work=${2:?}
+      trap 'rm -rf "$work"' EXIT
+      release
+      ;;
+    *) die "unknown command; use: deploy (bundle on stdin) or status" ;;
+  esac
+fi
