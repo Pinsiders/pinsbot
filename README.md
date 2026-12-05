@@ -52,6 +52,10 @@ readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
      token has one reading (`sx500` is short XRP; short SpaceX is `ssx500`). A token inside a
      sentence is not read. `docs/market-codes.md` lists every form on BTC and NVDA.
    - **Long form**, words in any order and any case: `long btc 50$ 10x`, `close tsla`.
+     Leverage is `25x` (or `x25`), a number after `lev`/`leverage` (`long btc 500 lev 25`), or
+     the one bare whole number beside a size written as money or a percent
+     (`long btc 500$ 25`, `long eth 50% 10`). Two bare numbers (`long btc 500 25`) are two
+     sizes and are refused.
      A code or ticker that is also an everyday word or a single letter (`near`, `pump`, `u`)
      counts only when the post names no stronger market word; `a`, `an` and `at` are English
      words here.
@@ -82,7 +86,7 @@ readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
    - `paper`: fills at the touch from the polled tickers, a paper balance per user.
    - `live`: a market order **sized in USD** (`marketUnit` = quote: PopDEX turns the dollars
      into a quantity at its own price), signed by the user's own agent, with the Builder fee,
-     capped 1% past PopDEX's price. Leverage is read (weight 1) and set only when it changes;
+     capped 10% past PopDEX's price (PopDEX's own band; the owner wants no tighter one). Leverage is read (weight 1) and set only when it changes;
      PopDEX does not lower leverage under an open position, so an add keeps the position's
      leverage and the reply says so. `close` reads the position (weight 5) and sends a
      reduce-only order for exactly that size, with the fee.

@@ -6,6 +6,9 @@
 //!   CTC, a TTC, a long name or a full symbol (`codes.rs`).
 //! - **Long form**, words in any order and any case: `long btc 50$ 10x`, `10x short eth 25`,
 //!   `close tsla`. Codes and symbols both work; `a`, `an` and `at` are English words here.
+//!   Leverage is written with an `x` (`25x`, `x25`), after `lev` or `leverage` (`lev 25`), or
+//!   as the one bare whole number beside a size written as money or a percent
+//!   (`long btc 500$ 25`, `long eth 50% 10`). Otherwise a bare number is an amount.
 //!
 //! Amounts take `k` and `m` in both forms (`l10b200k`, `long btc 1.5m`). Persian and Arabic
 //! digits read as digits. PopDEX is the only venue: `pd`, `popdex` and `*` may be written and
@@ -137,7 +140,17 @@ fn set<T: PartialEq>(slot: &mut Option<T>, v: T, kind: &str, word: &str, problem
 /// `10x` or `x10`.
 fn leverage(w: &str) -> Option<u32> {
     let n = w.strip_suffix('x').or_else(|| w.strip_prefix('x'))?;
-    (!n.is_empty() && n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()
+    whole_leverage(n)
+}
+
+/// A bare whole number that can be a leverage: 1 to 3 digits (`25`).
+fn whole_leverage(n: &str) -> Option<u32> {
+    (!n.is_empty() && n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten().filter(|l| *l > 0)
+}
+
+/// An amount written as money, not a bare number: `$500`, `500$`, `500usd`, `2k`, `1.5m`.
+fn marked_money(w: &str) -> bool {
+    w.contains('$') || w.ends_with("usd") || w.ends_with("usdt") || w.ends_with('k') || w.ends_with('m')
 }
 
 /// `10`, `10$`, `$10`, `10usd`, `1.5k`, `50,000`, `12.5`. `Err` for a number that cannot be
@@ -297,6 +310,10 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
         }
     }
     let mut p = Parsed::default();
+    // amounts as read, (usd, written as money, word): a bare one may turn out to be the leverage
+    let mut amounts: Vec<(f64, bool, &str)> = Vec::new();
+    // the word before was `lev` or `leverage`: a bare number now is the leverage
+    let mut after_lev = false;
     // market words, strong and weak (codes.rs): a weak one counts only without a strong one
     let mut strong: Vec<(Market, &str)> = Vec::new();
     let mut weak: Vec<(Market, &str)> = Vec::new();
@@ -316,6 +333,8 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
         }
         let cashtag = w.starts_with('$') && w[1..].starts_with(|c: char| c.is_ascii_alphabetic());
         let word = if cashtag { &w[1..] } else { w };
+        let lev_word = matches!(word, "lev" | "leverage");
+        let lev_follows = std::mem::replace(&mut after_lev, lev_word);
         if let Some(a) = match word {
             "long" => Some(Action::Long),
             "short" => Some(Action::Short),
@@ -326,7 +345,14 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
         } else if let Some(e) = Exchange::from_word(word) {
             p.exchange_conflict |= p.exchange.is_some_and(|old| old != e);
             set(&mut p.exchange, e, "exchange", word, &mut p.problems);
+        } else if matches!(word, "usd" | "usdt") {
+            // `500 usd`: the number before is money
+            if let Some(last) = amounts.last_mut() {
+                last.1 = true;
+            }
         } else if FILLER.contains(&word) {
+        } else if let Some(l) = lev_follows.then(|| whole_leverage(word)).flatten() {
+            set(&mut p.leverage, l, "leverage", word, &mut p.problems);
         } else if let Some((m, is_strong)) = codes::word_market(word, cashtag, cat) {
             let list = if is_strong { &mut strong } else { &mut weak };
             if !list.iter().any(|(old, _)| *old == m) {
@@ -341,13 +367,28 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
             set(&mut p.pct, pct, "size", w, &mut p.problems);
         } else {
             match amount(w) {
-                Ok(Some(usd)) => set(&mut p.usd, usd, "size", w, &mut p.problems),
+                Ok(Some(usd)) => amounts.push((usd, marked_money(w), w)),
                 Err(()) => p.problems.push(format!("an unreadable amount (\"{w}\")")),
                 // other words are skipped: the resolver decides whether what is left is enough,
                 // but an open with no amount among them is not a command (`opinion`)
                 Ok(None) => p.extra_words = true,
             }
         }
+    }
+    // A size written as money or a percent, and one bare whole number beside it: that number
+    // is the leverage (`long btc 500$ 25`, `long eth 50% 10`). Two bare numbers stay two sizes.
+    let marked_size = p.pct.is_some() || amounts.iter().any(|a| a.1);
+    let bare: Vec<usize> = amounts.iter().enumerate().filter(|(_, a)| !a.1).map(|(i, _)| i).collect();
+    if p.leverage.is_none()
+        && marked_size
+        && let [only] = bare.as_slice()
+        && let Some(l) = whole_leverage(amounts[*only].2)
+    {
+        amounts.remove(*only);
+        p.leverage = Some(l);
+    }
+    for (usd, _, w) in amounts {
+        set(&mut p.usd, usd, "size", w, &mut p.problems);
     }
     if p.usd.is_some() && p.pct.is_some() {
         p.problems.push("two sizes (an amount and a percent)".into());
@@ -556,6 +597,32 @@ mod tests {
         assert_eq!(p("long btc 200k").usd, Some(200_000.0));
         assert_eq!(p("long btc 1.5m").usd, Some(1_500_000.0));
         assert_eq!(p("long btc ۵۰").usd, Some(50.0));
+    }
+
+    #[test]
+    fn a_bare_number_beside_a_marked_size_is_the_leverage() {
+        let read = |t: &str| {
+            let x = p(t);
+            assert!(x.problems.is_empty(), "{t}: {:?}", x.problems);
+            (x.usd, x.pct, x.leverage)
+        };
+        // a size written as money, and one bare whole number: the leverage, in any order
+        for t in ["long btc 500$ 25", "long btc $500 25", "long btc 25 500$", "25 long btc 500usd", "long btc 500 usd 25"] {
+            assert_eq!(read(t), (Some(500.0), None, Some(25)), "{t}");
+        }
+        assert_eq!(read("long btc 2k 10"), (Some(2_000.0), None, Some(10)));
+        assert_eq!(read("long eth 50% 10"), (None, Some(50.0), Some(10)), "a percent is a marked size too");
+        // a number after lev or leverage is the leverage
+        assert_eq!(read("long btc 500 lev 25"), (Some(500.0), None, Some(25)));
+        assert_eq!(read("long btc leverage 5 100$"), (Some(100.0), None, Some(5)));
+        assert_eq!(read("long btc lev 25"), (None, None, Some(25)), "no amount: the whole balance, at 25x");
+        assert_eq!(read("long btc 50$ 10x"), (Some(50.0), None, Some(10)), "the x form is unchanged");
+        assert_eq!(read("long btc 50"), (Some(50.0), None, None), "a bare number alone is an amount");
+        // still two sizes: nothing tells which is which, or the leverage is already written
+        for t in ["long btc 10 20", "long btc 500$ 25 10x", "long btc 500$ 2.5", "long btc 500$ 1000$", "long btc 500$ 2,000"] {
+            assert!(p(t).problems.iter().any(|e| e.contains("two sizes")), "{t}: {:?}", p(t).problems);
+        }
+        assert!(p("long btc 500$ 25 30").problems.iter().any(|e| e.contains("two sizes")), "two bare numbers beside the size");
     }
 
     #[test]

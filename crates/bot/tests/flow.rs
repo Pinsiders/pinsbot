@@ -752,6 +752,20 @@ async fn implied_leverage_and_refusals() {
 }
 
 #[tokio::test]
+async fn a_bare_number_beside_an_amount_is_the_leverage() {
+    let claims = temp("barelev");
+    let (app, s) = rig(1_000.0, &claims).await;
+    // as @daosfdao wrote it on testnet, 2026-12-04
+    add(&s, 1, ANA, "@pinbot long btc 500$ 25", 2);
+    add(&s, 2, ANA, "@pinbot long eth 100 lev 5", 1);
+    assert_eq!(app.poll_once().await, 2);
+    let r = replies(&s);
+    assert_eq!(card(&r[0].1), "🟢 Long BTC · 25x\n💵 Size: $500.00\n🎯 Bought 0.0083 BTC at 60,010.00\n🏦 PopDEX paper");
+    assert!(r[1].1.starts_with("🟢 Long ETH · 5x\n💵 Size: $100.00"), "{}", r[1].1);
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
 async fn the_model_only_fills_a_missing_action_or_market_when_sure() {
     let claims = temp("model");
     let (app, s) = rig(1_000.0, &claims).await;

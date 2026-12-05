@@ -43,8 +43,10 @@ use crate::stages::Stages;
 
 /// PopDEX's gas settings for agent transactions (gas price 0, as its docs use).
 const GAS: GasParams = GasParams { gas_price: 0, gas_limit: 50_000_000 };
-/// A market order may fill up to 1% from the price PopDEX sees.
-const SLIPPAGE: &str = "0.01";
+/// A market order may fill up to 10% from the price PopDEX sees: the owner wants no tighter
+/// protection than that (2026-12-05), and 10% is PopDEX's own band on every market
+/// (`buyLimitPriceRatio` and `sellLimitPriceRatio` 0.1, testnet and mainnet).
+const SLIPPAGE: &str = "0.1";
 
 /// The self-trade byte on market orders (`BOT_POPDEX_STP`): `cancel_maker` (the default)
 /// cancels the account's own resting order instead of trading with it; `none` leaves the
@@ -255,7 +257,7 @@ impl PopdexLive {
             }
             if matches!(status, "Cancelled" | "Rejected" | "Expired") || status.ends_with("Canceled") {
                 t.mark(format!("fill read ({} tries)", attempt + 1));
-                return Err(format!("the order did not fill ({status}): the price moved more than 1%"));
+                return Err(not_filled(status, o["cancelReason"].as_str().unwrap_or_default(), side));
             }
         }
         t.mark("fill not read (6 tries)");
@@ -289,6 +291,20 @@ impl PopdexLive {
 
     fn client_id(&self) -> Result<B256, String> {
         calls::client_order_id(&format!("bot-{}", now_ms())).map_err(|e| e.to_string())
+    }
+}
+
+/// Why an order did not fill, for the reply: PopDEX's own reason (`cancelReason`), in words.
+/// Nothing filled, so no fee was taken.
+fn not_filled(status: &str, reason: &str, side: i8) -> String {
+    let band = SLIPPAGE.parse::<f64>().map_or_else(|_| SLIPPAGE.to_string(), |s| format!("{}%", s * 100.0));
+    match reason {
+        "InsufficientLiquidity" => {
+            let (who, done) = if side > 0 { ("sellers", "bought") } else { ("buyers", "sold") };
+            format!("PopDEX had no {who} within {band} of the price, so nothing was {done} and no fee was charged")
+        }
+        "" => format!("PopDEX cancelled the order ({status}); nothing was filled and no fee was charged"),
+        r => format!("PopDEX cancelled the order ({r}); nothing was filled and no fee was charged"),
     }
 }
 
@@ -532,6 +548,17 @@ mod tests {
         let short = Held { qty: -0.01, avg_open: 50_000.0, open_fee: -0.5, leverage: 1.0, margin: 500.0 };
         let bought = Filled { qty: 0.01, px: 50_500.0, at_ms: None, fee: 0.5, exact: true };
         assert!((short.pnl(&bought).usd - -6.0).abs() < 1e-9, "a short loses when the price rises, and both fees count");
+    }
+
+    #[test]
+    fn a_cancelled_order_says_popdex_s_reason() {
+        assert_eq!(
+            not_filled("Cancelled", "InsufficientLiquidity", 1),
+            "PopDEX had no sellers within 10% of the price, so nothing was bought and no fee was charged"
+        );
+        assert!(not_filled("Cancelled", "InsufficientLiquidity", -1).contains("no buyers within 10% of the price, so nothing was sold"));
+        assert_eq!(not_filled("Cancelled", "SelfTrade", 1), "PopDEX cancelled the order (SelfTrade); nothing was filled and no fee was charged");
+        assert!(not_filled("Expired", "", 1).starts_with("PopDEX cancelled the order (Expired)"));
     }
 
     #[test]

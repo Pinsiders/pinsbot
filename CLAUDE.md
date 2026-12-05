@@ -26,7 +26,9 @@ every market and code.
   size fits the balance; above it the largest whole multiple of the balance, capped by the
   market's maximum, size cut to fit (`resolve::sizing`).
 - **Two command forms.** Turbo: one token, fixed order, `<l|s><leverage><code><amount>` and
-  `c<code>`, read strictly by position (`sx500` is short XRP). Long form: any word order.
+  `c<code>`, read strictly by position (`sx500` is short XRP). Long form: any word order;
+  leverage is `25x`, a number after `lev`, or the one bare whole number beside a size written
+  as money or a percent (`long btc 500$ 25`, the owner's call on 2026-12-05).
   Amounts take `k` and `m`. Full symbols always work next to the codes.
 - **No amount = the whole available balance** (`lb`, `l10b`, `long btc 10x`; in the long form
   only when every word is a command word, so an opinion is never a trade; a close follows the
