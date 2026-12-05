@@ -295,6 +295,26 @@ impl Coverage {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_stream_line_with_empty_objects_is_read() {
+        // as the Filtered Stream sends a short post on 2026-12-04: fields that do not apply are
+        // empty objects, which used to make every delivered post unreadable
+        let line = r#"{"data":{"article":{},"author_id":"111","created_at":"2026-12-04T16:17:14.000Z","edit_history_tweet_ids":["2128886353337467066"],
+            "entities":{"cashtags":[{"start":0,"end":4,"tag":"BTC"}],"mentions":[{"start":0,"end":12,"username":"BigAccount_","id":"555"},{"start":13,"end":21,"username":"pinsbot","id":"999"}]},
+            "id":"2128886353337467066","in_reply_to_user_id":"555","note_tweet":{},"referenced_tweets":[{"type":"replied_to","id":"2128871999451590734"}],
+            "text":"@BigAccount_ @pinsbot l7b500"},"includes":{"users":[{"id":"111","name":"Ana","username":"ana"}]},
+            "matching_rules":[{"id":"2128876604277538816","tag":"bot trades"}]}"#;
+        let book = RuleBook::new("pinsbot");
+        book.set(vec![], HashSet::from(["2128876604277538816".to_string()]));
+        let m = mention_in(line, &book).expect("read, and ours");
+        assert_eq!((m.text.as_str(), m.author_handle.as_str(), m.full_text), ("@BigAccount_ @pinsbot l7b500", "ana", true));
+        assert_eq!(
+            mention_in(&line.replace("\"note_tweet\":{}", "\"note_tweet\":{\"text\":\"@pinsbot l2e40 (long note)\"}"), &book).unwrap().text,
+            "@pinsbot l2e40 (long note)",
+            "a real note is the whole post"
+        );
+    }
+
     fn ids(range: std::ops::Range<u64>) -> Vec<String> {
         range.map(|i| (1_900_000_000_000_000_000_u64 + i).to_string()).collect()
     }

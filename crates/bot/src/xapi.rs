@@ -115,6 +115,9 @@ struct Mention {
 
 #[derive(Debug, Deserialize)]
 struct Note {
+    /// The Filtered Stream sends fields that do not apply as empty objects (`"note_tweet":
+    /// {}`, `"article": {}`), so a note may come without text: then it is no note at all.
+    #[serde(default)]
     text: String,
 }
 
@@ -135,6 +138,7 @@ impl Post {
     /// `asked_for_notes`: the request asked for `note_tweet`, so the text is the whole post
     /// whether or not one came back.
     pub(crate) fn into_mention(self, includes: &Includes, asked_for_notes: bool) -> MentionRef {
+        let note = self.note_tweet.map(|n| n.text).filter(|t| !t.trim().is_empty());
         let author_id = self.author_id.unwrap_or_default();
         let author_handle = includes.users.iter().find(|u| u.id.as_deref() == Some(author_id.as_str())).map(|u| u.username.clone()).unwrap_or_default();
         let mut others: Vec<String> = self.entities.mentions.iter().filter_map(|m| m.id.clone()).chain(self.in_reply_to_user_id.clone()).collect();
@@ -146,9 +150,9 @@ impl Post {
             quote: self.referenced_tweets.iter().any(|r| r.kind == "quoted"),
             edited: self.edit_history_tweet_ids.first().is_some_and(|first| *first != self.id),
             others,
-            full_text: asked_for_notes || self.note_tweet.is_some(),
+            full_text: asked_for_notes || note.is_some(),
             created_secs: snowflake_secs(&self.id).or_else(|| self.created_at.as_deref().and_then(parse_time)),
-            text: self.note_tweet.map_or(self.text, |n| n.text),
+            text: note.unwrap_or(self.text),
             author_id,
             author_handle,
             id: self.id,
@@ -432,7 +436,29 @@ fn looks_like_link(word: &str) -> bool {
 /// reply with a link is billed as a post with a URL ($0.20 instead of $0.01).
 pub fn reply_text(text: &str) -> String {
     let no_at: String = text.chars().filter(|c| !matches!(c, '@' | '\u{FF20}')).collect();
-    no_at.split(' ').map(|w| if looks_like_link(w) { "(link removed)" } else { w }).collect::<Vec<_>>().join(" ")
+    let words = no_at.split(' ').map(|w| if looks_like_link(w) { "(link removed)".to_string() } else { no_long_hex(w) });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// A reply is public: an address, order id or hash (`0x` and 16 or more hex digits) never
+/// goes out in one, whatever wrote the text. Those stay in the bot's log.
+fn no_long_hex(word: &str) -> String {
+    let b = word.as_bytes();
+    let mut out = String::with_capacity(word.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'0' && b.get(i + 1).is_some_and(|c| *c == b'x' || *c == b'X') {
+            let digits = b[i + 2..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+            if digits >= 16 {
+                out.push_str("(id removed)");
+                i += 2 + digits;
+                continue;
+            }
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
 }
 
 /// The body of a reply to `to_post`: the text through [`reply_text`], and `exclude` (the
@@ -457,6 +483,11 @@ mod tests {
         assert!(!t.contains('@') && !t.contains('\u{FF20}'), "{t}");
         assert!(!t.contains("popdex.xyz") && !t.contains("pinsider.org") && !t.contains("http"), "{t}");
         assert!(t.contains("$300.00 at 5x: bought 0.0049 at ~60,010.") && t.contains("e.g. U.S."), "numbers and abbreviations stay: {t}");
+        let leak = reply_text(
+            "Not executed: account=0xd20296aE61E638Fb352f67144690313cB28c7E6b tx 0x517d546bc06ec0ef4435f81d714e11e44154bf50f5c7ed207afc5daf47b76116, fee 0x10.",
+        );
+        assert!(!leak.contains("d20296") && !leak.contains("517d546"), "no address or hash in a public reply: {leak}");
+        assert!(leak.contains("account=(id removed)") && leak.ends_with("fee 0x10."), "short hex stays: {leak}");
         let b = reply_body("190", "@ana long btc", &["7".into(), "8".into()]);
         assert_eq!(b, json!({"text": "ana long btc", "reply": {"in_reply_to_tweet_id": "190", "exclude_reply_user_ids": ["7", "8"]}}));
         assert_eq!(reply_body("190", "ok", &[]), json!({"text": "ok", "reply": {"in_reply_to_tweet_id": "190"}}), "no empty exclude list");

@@ -362,7 +362,7 @@ impl App {
         match intent.action {
             Action::Close => match venue.close(&intent.market).await {
                 Ok(f) => filled(&f, label, &format!("Closed {name}")),
-                Err(e) => format!("Not executed: {e}."),
+                Err(e) => refused(author_id, &e),
             },
             side_action => {
                 let size = Size::of(intent.usd, intent.pct);
@@ -397,15 +397,29 @@ impl App {
                         };
                         filled(&f, label, &format!("{} {name} ${:.2} at {lev}{note}", if side > 0 { "Long" } else { "Short" }, s.usd))
                     }
-                    Err(e) => format!("Not executed: {e}."),
+                    Err(e) => refused(author_id, &e),
                 }
             }
         }
     }
 }
 
+/// A venue's refusal, for a public reply: its code and message only. The raw event PopDEX
+/// appends after " | " (the account, order and client ids) goes to the log, never to X.
+fn refused(author_id: &str, e: &str) -> String {
+    tracing::warn!("trade for {author_id} not executed: {e}");
+    let public = e.split(" | ").next().unwrap_or(e).trim();
+    format!("Not executed: {public}.")
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_refusal_shows_the_code_and_never_the_account() {
+        let raw = "PopDEX rejected the transaction: [10402] Operation not supported | OrderCreate account=0xd20296aE61E638Fb352f67144690313cB28c7E6b symbol=20000 order=1242040915061637127 client_oid=bot-1796401198338 qty=0 price=0";
+        assert_eq!(refused("1795229570859229185", raw), "Not executed: PopDEX rejected the transaction: [10402] Operation not supported.");
+    }
     use super::*;
 
     #[test]

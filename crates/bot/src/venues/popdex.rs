@@ -237,7 +237,14 @@ impl Venue for PopdexLive {
                 Err(e) => return Err(e),
             }
         }
-        let call = calls::market_order_usd(self.account, &m.market_ref(), self.client_id()?, side, usd, SLIPPAGE, self.fee).map_err(|e| e.to_string())?;
+        // A quantity-sized market order at the polled price, floored to the lot: PopDEX's
+        // matching engine refused a USD-sized one on futures (testnet, 2026-12-04: "[10402]
+        // Operation not supported", with qty=0), though the precompile accepted it.
+        if px <= 0.0 {
+            return Err(format!("no price for {} yet; try again in a moment", market.name()));
+        }
+        let qty = size(usd, px, m.lot).0;
+        let call = calls::market_order(self.account, &m.market_ref(), self.client_id()?, side, qty, SLIPPAGE, self.fee).map_err(|e| e.to_string())?;
         let sent = self.send(call).await?;
         let estimate = if px > 0.0 { f64::from(side) * size(usd, px, m.lot).0 } else { 0.0 };
         let (qty, px) = match sent.order_id {
