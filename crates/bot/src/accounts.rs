@@ -31,6 +31,8 @@ pub struct PopdexSide {
     pub fee: Option<BuilderFee>,
     /// PopDEX's request budget for this IP, shared by every venue.
     pub budget: SharedBudget,
+    /// One HTTP client for all of PopDEX, so every venue trades on a warm connection.
+    pub http: reqwest::Client,
 }
 
     pub prices: PriceBook,
@@ -155,7 +157,7 @@ impl Accounts {
             (ExecMode::Live, _) => {
                 let p = &self.popdex;
                 let key = Onboarding::open_agent(&self.master, u)?;
-                Ok(Arc::new(PopdexLive::new(p.network, wallet, key, p.markets.clone(), p.prices.clone(), p.fee, p.budget.clone())?))
+                Ok(Arc::new(PopdexLive::new(p.network, wallet, key, p.markets.clone(), p.prices.clone(), p.fee, p.budget.clone(), p.http.clone())?))
             }
         }
     }

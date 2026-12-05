@@ -52,6 +52,9 @@ pub trait Venue: Send + Sync {
     fn spec(&self, m: &Market) -> Result<Spec, String>;
     /// USD available to open a position with.
     async fn available_usd(&self) -> Result<f64, String>;
+    /// Reads ahead what `open` on `m` will need, at the same time as the caller reads the
+    /// balance, so the two reads cost one wait. Nothing where there is nothing to read.
+    async fn prepare(&self, _m: &Market) {}
     /// A market order of `usd` notional on `side` (+1 long, -1 short) at `leverage`.
     async fn open(&self, m: &Market, side: i8, usd: f64, leverage: u32) -> Result<Fill, String>;
     /// Closes the whole position in `m` with a reduce-only market order.

@@ -389,8 +389,9 @@ impl App {
                 let available = if !size.needs_balance(intent.leverage) {
                     f64::INFINITY
                 } else {
-                    let balance = venue.available_usd().await;
-                    t.mark("balance read");
+                    // the venue reads its leverage on the market meanwhile, for the open below
+                    let (balance, ()) = tokio::join!(venue.available_usd(), venue.prepare(&intent.market));
+                    t.mark("balance and leverage read");
                     match balance {
                         Ok(a) => a,
                         Err(e) => return format!("Not executed: could not read the balance ({e})."),
@@ -416,7 +417,9 @@ impl App {
                 match opened {
                     Ok(f) => {
                         let lev = match f.leverage {
-                            Some(kept) if kept != s.leverage => format!("{kept}x (kept: an open position)"),
+                            Some(kept) if kept > s.leverage => format!("{kept}x (kept: an open position)"),
+                            // the change was refused after the order had gone: it went at this
+                            Some(kept) if kept != s.leverage => format!("{kept}x (PopDEX did not raise it)"),
                             _ => format!("{}x", s.leverage),
                         };
                         filled(&f, label, &format!("{} {name} ${:.2} at {lev}{note}", if side > 0 { "Long" } else { "Short" }, s.usd))

@@ -346,8 +346,11 @@ async fn main() -> Result<(), String> {
     let users = Arc::new(Users::open_when_free(&cfg.users_file, &cfg.audit_file, Duration::from_secs(60))?);
     // one PopDEX request budget for this IP, shared by onboarding and every user's venue
     let budget = shared_budget(700);
-    let rest = RestClient::new(cfg.network, budget.clone()).map_err(|e| e.to_string())?;
-    spawn_popdex_markets(RestClient::new(cfg.network, budget.clone()).map_err(|e| e.to_string())?, cfg.network, markets.clone(), prices.clone());
+    // and one HTTP/2 client for all of PopDEX: the ticker poll every 2 s keeps its connection
+    // warm for every user's trades
+    let popdex_http = bot_popdex::rest::http_client().map_err(|e| e.to_string())?;
+    let rest = RestClient::with_http(cfg.network.rest_url(), budget.clone(), popdex_http.clone());
+    spawn_popdex_markets(rest.clone(), cfg.network, markets.clone(), prices.clone());
     let mut onboarding =
         Onboarding::new(users.clone(), master.clone(), rest, cfg.network, cfg.fee.clone(), &cfg.bot_handle, cfg.agent_days, cfg.linkers.clone());
         Some(h) => {
@@ -358,7 +361,7 @@ async fn main() -> Result<(), String> {
     };
     let onboarding = Arc::new(onboarding);
     let order_fee = cfg.fee.as_ref().map(|f| BuilderFee { builder: f.builder, rate: f.rate_fixed });
-    let popdex_side = PopdexSide { network: cfg.network, markets, prices, fee: order_fee, budget };
+    let popdex_side = PopdexSide { network: cfg.network, markets, prices, fee: order_fee, budget, http: popdex_http };
     // every ready user's venue is warm before the first mention is read
     let ready = accounts.sync(now_ms());
     let model = cfg.model_url.as_deref().map(|u| ModelClient::new(u, cfg.model_min_confidence)).transpose()?;

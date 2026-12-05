@@ -615,6 +615,7 @@ async fn rig_full(mode: ExecMode, venue: Option<Arc<dyn Venue>>, balance: f64, a
         prices: prices(),
         fee: Some(BuilderFee { builder: f.builder, rate: f.rate_fixed }),
         budget: shared_budget(700),
+        http: bot_popdex::rest::http_client().unwrap(),
     };
     let accounts = Arc::new(Accounts::new(mode, master, users, onboarding.terms(), balance, popdex, None));
     assert_eq!(accounts.sync(bot_popdex::ws::now_ms()), authors.len(), "every onboarded user is warm");
@@ -846,6 +847,69 @@ impl Venue for Slow {
         tokio::time::sleep(self.1).await;
         self.0.close(m).await
     }
+}
+
+/// Paper execution whose balance read and read-ahead (`prepare`) each take `delay`, and which
+/// records what `open` found read ahead.
+struct ReadAhead {
+    paper: Paper,
+    delay: Duration,
+    prepared: std::sync::Mutex<Option<String>>,
+    log: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl Venue for ReadAhead {
+    fn label(&self) -> &'static str {
+        self.paper.label()
+    }
+    fn exchange(&self) -> Exchange {
+        self.paper.exchange()
+    }
+    fn spec(&self, m: &Market) -> Result<Spec, String> {
+        self.paper.spec(m)
+    }
+    async fn available_usd(&self) -> Result<f64, String> {
+        tokio::time::sleep(self.delay).await;
+        self.paper.available_usd().await
+    }
+    async fn prepare(&self, m: &Market) {
+        tokio::time::sleep(self.delay).await;
+        *self.prepared.lock().unwrap() = Some(m.name().to_string());
+    }
+    async fn open(&self, m: &Market, side: i8, usd: f64, leverage: u32) -> Result<Fill, String> {
+        let ahead = self.prepared.lock().unwrap().take();
+        self.log.lock().unwrap().push(format!("open {} (read ahead: {})", m.name(), ahead.as_deref().unwrap_or("nothing")));
+        self.paper.open(m, side, usd, leverage).await
+    }
+    async fn close(&self, m: &Market) -> Result<Fill, String> {
+        self.paper.close(m).await
+    }
+}
+
+#[tokio::test]
+async fn the_balance_and_the_venues_read_ahead_cost_one_wait() {
+    let claims = temp("readahead");
+    let venue = Arc::new(ReadAhead {
+        paper: Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(popdex_markets()), prices(), 1_000.0),
+        delay: Duration::from_millis(300),
+        prepared: Default::default(),
+        log: Default::default(),
+    });
+    let (app, s) = rig_with(Some(venue.clone()), 1_000.0, &[ANA], &claims).await;
+    // no leverage written: the size needs the balance, and the venue reads ahead meanwhile
+    add(&s, 1, ANA, "long eth 20$", 2);
+    let t = std::time::Instant::now();
+    assert_eq!(app.poll_once().await, 1);
+    let took = t.elapsed();
+    assert!(took < Duration::from_millis(550), "two reads of 300 ms in {took:?}: at the same time");
+    // the leverage written and the amount too: no balance, so nothing is read ahead
+    add(&s, 2, ANA, "long btc 20$ 2x", 1);
+    assert_eq!(app.poll_once().await, 1);
+    assert_eq!(*venue.log.lock().unwrap(), ["open ETH (read ahead: ETH)", "open BTC (read ahead: nothing)"]);
+    let r = replies(&s);
+    assert!(r.iter().any(|(_, t)| t.starts_with("Long ETH")) && r.iter().any(|(_, t)| t.starts_with("Long BTC")), "{r:?}");
+    let _ = std::fs::remove_file(&claims);
 }
 
 #[tokio::test]

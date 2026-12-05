@@ -1,6 +1,6 @@
 //! JSON-RPC (`/api/v1/web3/rpc`): calls, receipts, gas, and the locked send path.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use alloy_primitives::{Address, B256, Bytes};
 use alloy_sol_types::SolCall;
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::abi::{IMegaPop, IReferral, MegaPopEpochInfo, PoolTokenAmountView};
 use crate::config::{Network, precompile};
 use crate::error::{Error, Result};
-use crate::rest::{SharedBudget, header_u32};
+use crate::rest::{SharedBudget, header_u32, http_client};
 
 /// Sending is locked unless `BOT_ALLOW_SEND` equals the network's name ("testnet"
 /// or "mainnet"). The owner's rule: nothing is sent without an explicit go.
@@ -56,10 +56,14 @@ pub struct RpcClient {
 
 impl RpcClient {
     pub fn new(network: Network, budget: SharedBudget, gate: SendGate) -> Result<Self> {
+        Self::with_http(network, budget, gate, http_client()?)
+    }
+
+    /// On a shared client (`rest::http_client`), so its connection stays warm.
+    pub fn with_http(network: Network, budget: SharedBudget, gate: SendGate, http: reqwest::Client) -> Result<Self> {
         if gate.network() != network {
             return Err(Error::Invalid("send gate is for a different network".into()));
         }
-        let http = reqwest::Client::builder().user_agent("bot/0.1").timeout(Duration::from_secs(15)).build()?;
         Ok(Self { http, url: network.rpc_url().to_string(), budget, gate })
     }
 

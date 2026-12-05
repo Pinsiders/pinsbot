@@ -3,20 +3,23 @@
 //!
 //! Each trade reads only what it needs, inside PopDEX's 1,200 weight a minute per IP (shared
 //! by REST and RPC):
-//! - **open**: the account's leverage on the market (weight 1); `updateLeverage` only when it
-//!   changes; the order sized by quantity at the polled price; the receipt; the order's
-//!   details (weight 5) for the real fill price and size.
+//! - **open**: the account's leverage on the market (weight 1), read at the same time as the
+//!   balance when the size needs that (`prepare`); `updateLeverage` only when it changes, sent
+//!   right before the order without waiting for its receipt; the order sized by quantity at
+//!   the polled price; the receipts, together; the order's details (weight 5) for the real
+//!   fill price and size.
 //! - **close**: the position (weight 5), a reduce-only order for exactly that size, the details.
 //! - **balance** (weight 1): only when the post wrote no leverage (`available_usd`).
 //!
-//! Each open and close logs how long every one of these steps took (`stages.rs`).
+//! Each open and close logs how long every one of these steps took (`stages.rs`). Every call
+//! goes over one HTTP/2 client shared by all users and the ticker poll, so it stays warm.
 //!
 //! A mined transaction can still be a refused order: the Order precompile's event says
 //! (`succeeded`, `code`), and that is what decides. The $15 minimum after lot rounding is
 //! checked on the ticker the price book polls (`prices.rs`).
 
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, B256};
 use alloy_signer_local::PrivateKeySigner;
@@ -74,7 +77,13 @@ pub struct PopdexLive {
     ops: tokio::sync::Mutex<()>,
     /// The self-trade byte on market orders (`BOT_POPDEX_STP`).
     stp: u8,
+    /// The leverage `prepare` read, for the `open` that follows: (symbol, leverage, when).
+    prepared: Mutex<Option<(String, u32, Instant)>>,
 }
+
+/// How long a leverage read ahead by `prepare` stays good for `open`. A user's posts run one
+/// after another, so nothing of theirs changes it in between.
+const PREPARED_FOR: Duration = Duration::from_secs(10);
 
 /// What the receipt said about an order.
 struct Sent {
@@ -89,7 +98,9 @@ impl PopdexLive {
     /// One user's account, traded by their own agent `key` (approved for that account only).
     /// Sending also needs `BOT_ALLOW_SEND=<network>`; without it every order is refused
     /// by the PopDEX client's send gate.
-    /// `budget` is PopDEX's request budget for this IP, shared by every user's venue.
+    /// `budget` is PopDEX's request budget for this IP and `http` its HTTP client, both shared
+    /// by every user's venue.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         network: Network,
         account: Address,
@@ -98,9 +109,10 @@ impl PopdexLive {
         prices: PriceBook,
         fee: Option<BuilderFee>,
         budget: SharedBudget,
+        http: reqwest::Client,
     ) -> Result<Self, String> {
-        let rest = RestClient::new(network, budget.clone()).map_err(|e| e.to_string())?;
-        let rpc = RpcClient::new(network, budget, SendGate::from_env(network)).map_err(|e| e.to_string())?;
+        let rest = RestClient::with_http(network.rest_url(), budget.clone(), http.clone());
+        let rpc = RpcClient::with_http(network, budget, SendGate::from_env(network), http).map_err(|e| e.to_string())?;
         Ok(Self {
             account,
             fee,
@@ -112,6 +124,7 @@ impl PopdexLive {
             nonce: Mutex::default(),
             ops: tokio::sync::Mutex::new(()),
             stp: stp_from_env(),
+            prepared: Mutex::new(None),
         })
     }
 
@@ -127,33 +140,42 @@ impl PopdexLive {
             .sum())
     }
 
-    /// Signs, sends, and waits briefly for the receipt. A refused order in a mined
-    /// transaction is an error, with PopDEX's code. `what` names the stages in `t`.
-    async fn send(&self, call: Call, what: &str, t: &mut Stages) -> Result<Sent, String> {
+    /// Signs and sends; the transaction's hash once PopDEX took it. `what` names the stage.
+    async fn submit(&self, call: Call, what: &str, t: &mut Stages) -> Result<B256, String> {
         let nonce = self.nonce.lock().expect("nonce lock").next(now_ms() as u64).map_err(|e| e.to_string())?;
         let tx = self.signer.sign(&call, nonce, GAS).map_err(|e| e.to_string())?;
         let accepted = self.rpc.send_raw(&tx.raw).await;
         t.mark(format!("{what} sent"));
         match accepted {
-            Ok(_) => {}
-            Err(PdError::SendLocked) => return Err(SEND_LOCKED.into()),
-            Err(e) => return Err(e.to_string()),
+            Ok(_) => Ok(tx.hash),
+            Err(PdError::SendLocked) => Err(SEND_LOCKED.into()),
+            Err(e) => Err(e.to_string()),
         }
-        let hash = tx.hash;
+    }
+
+    /// Waits briefly for the receipt of `hash`: how many checks it took, and what it said. A
+    /// refused order in a mined transaction is an error, with PopDEX's code.
+    async fn confirm(&self, hash: B256) -> (u32, Result<Sent, String>) {
         // check often: the reply waits on this receipt
         for checks in 1..=100 {
             tokio::time::sleep(Duration::from_millis(50)).await;
             if let Ok(Some(r)) = self.rpc.receipt(hash).await {
-                t.mark(format!("{what} confirmed ({checks} checks)"));
                 if r["status"].as_str() != Some("0x1") {
                     let why = self.rpc.tx_failure(hash).await.ok().flatten().unwrap_or_else(|| "rejected".into());
-                    return Err(format!("PopDEX rejected the transaction: {why}"));
+                    return (checks, Err(format!("PopDEX rejected the transaction: {why}")));
                 }
-                return order_outcome(&r).map(|order_id| Sent { hash: format!("{hash}"), confirmed: true, order_id });
+                return (checks, order_outcome(&r).map(|order_id| Sent { hash: format!("{hash}"), confirmed: true, order_id }));
             }
         }
-        t.mark(format!("{what} not confirmed in time"));
-        Ok(Sent { hash: format!("{hash}"), confirmed: false, order_id: None })
+        (100, Ok(Sent { hash: format!("{hash}"), confirmed: false, order_id: None }))
+    }
+
+    /// Submits and confirms one transaction.
+    async fn send(&self, call: Call, what: &str, t: &mut Stages) -> Result<Sent, String> {
+        let hash = self.submit(call, what, t).await?;
+        let (checks, sent) = self.confirm(hash).await;
+        t.mark(confirmed(what, checks, &sent));
+        sent
     }
 
     /// The leverage the account has on `m` (REST, weight 1), or PopDEX's default for it.
@@ -165,6 +187,14 @@ impl PopdexLive {
                 tracing::warn!("could not read the leverage on {} ({e}); setting it", m.symbol);
                 0
             }
+        }
+    }
+
+    /// The leverage `prepare` read on `symbol`, if it is recent; used once.
+    fn take_prepared(&self, symbol: &str) -> Option<u32> {
+        match self.prepared.lock().expect("prepared lock").take() {
+            Some((s, l, at)) if s == symbol && at.elapsed() < PREPARED_FOR => Some(l),
+            _ => None,
         }
     }
 
@@ -209,6 +239,14 @@ impl PopdexLive {
     }
 }
 
+/// The stage name for a confirmation.
+fn confirmed(what: &str, checks: u32, sent: &Result<Sent, String>) -> String {
+    match sent {
+        Ok(s) if !s.confirmed => format!("{what} not confirmed in time"),
+        _ => format!("{what} confirmed ({checks} checks)"),
+    }
+}
+
 /// The order a receipt carries: its id, or why PopDEX refused it.
 fn order_outcome(receipt: &Value) -> Result<Option<u128>, String> {
     match order_events(receipt).into_iter().next() {
@@ -245,6 +283,12 @@ impl Venue for PopdexLive {
         Ok(num(&b["available"]))
     }
 
+    async fn prepare(&self, market: &Market) {
+        let Ok(m) = self.markets.get(market) else { return };
+        let leverage = self.leverage_on(&m).await;
+        *self.prepared.lock().expect("prepared lock") = Some((m.symbol.clone(), leverage, Instant::now()));
+    }
+
     async fn open(&self, market: &Market, side: i8, usd: f64, leverage: u32) -> Result<Fill, String> {
         let mut t = Stages::start();
         let outcome = self.open_timed(market, side, usd, leverage, &mut t).await;
@@ -277,16 +321,34 @@ impl PopdexLive {
         let _one_at_a_time = self.ops.lock().await;
         t.mark("turn");
         let mut used = None;
-        let current = self.leverage_on(&m).await;
-        t.mark("leverage read");
+        let current = match self.take_prepared(&m.symbol) {
+            Some(l) => l,
+            None => {
+                let l = self.leverage_on(&m).await;
+                t.mark("leverage read");
+                l
+            }
+        };
+        // A quantity-sized market order at the polled price, floored to the lot: PopDEX's
+        // matching engine refused a USD-sized one on futures (testnet, 2026-12-04: "[10402]
+        // Operation not supported", with qty=0), though the precompile accepted it. Checked
+        // before anything is sent, so a trade that cannot go leaves the leverage alone.
+        if px <= 0.0 {
+            return Err(format!("no price for {} yet; try again in a moment", market.name()));
+        }
+        let qty = size(usd, px, m.lot).0;
+        let call = calls::market_order(self.account, &m.market_ref(), self.client_id()?, side, qty, SLIPPAGE, self.fee, self.stp).map_err(|e| e.to_string())?;
+        // A leverage change goes first and the order right behind it, without waiting for the
+        // change's receipt: PopDEX takes an account's transactions in the order they arrive
+        // (time-based nonces, each above the last), and the two receipts are awaited together.
+        let mut leverage_tx = None;
         if current != leverage {
             t.note(format!("leverage {current}x to {leverage}x"));
             let lev = u8::try_from(leverage).map_err(|_| "leverage too high".to_string())?;
-            match self.send(calls::update_leverage(self.account, m.symbol_id, lev), "leverage", t).await {
-                Ok(_) => {}
+            match self.submit(calls::update_leverage(self.account, m.symbol_id, lev), "leverage", t).await {
+                Ok(hash) => leverage_tx = Some(hash),
                 Err(e) if e == SEND_LOCKED => return Err(e),
-                // PopDEX does not lower leverage under an open position: the order adds to it
-                // at the leverage it has
+                // not sent: the order goes at the leverage the account has
                 Err(e) if current > leverage => {
                     tracing::info!("{}: kept {current}x instead of {leverage}x ({e})", m.symbol);
                     used = Some(current);
@@ -294,15 +356,32 @@ impl PopdexLive {
                 Err(e) => return Err(e),
             }
         }
-        // A quantity-sized market order at the polled price, floored to the lot: PopDEX's
-        // matching engine refused a USD-sized one on futures (testnet, 2026-12-04: "[10402]
-        // Operation not supported", with qty=0), though the precompile accepted it.
-        if px <= 0.0 {
-            return Err(format!("no price for {} yet; try again in a moment", market.name()));
-        }
-        let qty = size(usd, px, m.lot).0;
-        let call = calls::market_order(self.account, &m.market_ref(), self.client_id()?, side, qty, SLIPPAGE, self.fee, self.stp).map_err(|e| e.to_string())?;
-        let sent = self.send(call, "order", t).await?;
+        let order_tx = self.submit(call, "order", t).await?;
+        let sent = match leverage_tx {
+            None => {
+                let (checks, sent) = self.confirm(order_tx).await;
+                t.mark(confirmed("order", checks, &sent));
+                sent
+            }
+            Some(lev_tx) => {
+                let ((lev_checks, lev_sent), (checks, sent)) = tokio::join!(self.confirm(lev_tx), self.confirm(order_tx));
+                t.mark(format!("{} and {}", confirmed("leverage", lev_checks, &lev_sent), confirmed("order", checks, &sent)));
+                match lev_sent {
+                    Ok(s) if s.confirmed => {}
+                    Ok(_) => tracing::warn!("{}: the change to {leverage}x was not confirmed in time; the order may have used {current}x", m.symbol),
+                    // PopDEX does not lower leverage under an open position, and a refused
+                    // change leaves the order at the leverage the account has: say which
+                    Err(e) => {
+                        let now = self.leverage_on(&m).await;
+                        t.mark("leverage read again");
+                        tracing::info!("{}: kept {now}x instead of {leverage}x ({e})", m.symbol);
+                        used = Some(now).filter(|l| *l != 0 && *l != leverage);
+                    }
+                }
+                sent
+            }
+        };
+        let sent = sent?;
         let estimate = if px > 0.0 { f64::from(side) * size(usd, px, m.lot).0 } else { 0.0 };
         let (qty, px) = match sent.order_id {
             Some(id) => self.fill_of(id, side, t).await?.unwrap_or((estimate, px)),
@@ -338,6 +417,14 @@ impl PopdexLive {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn confirmations_are_named_for_the_log() {
+        let ok = |confirmed| Ok(Sent { hash: "0x1".into(), confirmed, order_id: None });
+        assert_eq!(confirmed("order", 2, &ok(true)), "order confirmed (2 checks)");
+        assert_eq!(confirmed("leverage", 100, &ok(false)), "leverage not confirmed in time");
+        assert_eq!(confirmed("order", 1, &Err("refused".into())), "order confirmed (1 checks)", "a receipt arrived, saying no");
+    }
 
     #[test]
     fn a_mined_transaction_can_still_be_a_refused_order() {

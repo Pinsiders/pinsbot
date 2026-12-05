@@ -158,6 +158,21 @@ fn cursor_of(body: &Value, key: &str) -> Option<String> {
     body.get(key).and_then(|c| c.as_str().map(str::to_string).or_else(|| c.as_u64().map(|v| v.to_string())))
 }
 
+/// The HTTP client for PopDEX's REST and RPC. REST and RPC share one host behind Cloudflare,
+/// and the client speaks HTTP/2, so one client for everything (every user's venue and the
+/// ticker poll) keeps one multiplexed connection warm: a trade never waits on a new connection
+/// (measured from the server on 2026-12-04: about 300 ms a call on a warm connection, 400 to
+/// 900 ms on a new one).
+pub fn http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent("bot/0.1")
+        .timeout(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(300))
+        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .build()?)
+}
+
 impl RestClient {
     pub fn new(network: Network, budget: SharedBudget) -> Result<Self> {
         Self::with_base(network.rest_url(), budget)
@@ -165,8 +180,12 @@ impl RestClient {
 
     /// Against another host (a stand-in for tests).
     pub fn with_base(base: &str, budget: SharedBudget) -> Result<Self> {
-        let http = reqwest::Client::builder().user_agent("bot/0.1").timeout(Duration::from_secs(15)).build()?;
-        Ok(Self { http, base: base.trim_end_matches('/').to_string(), budget })
+        Ok(Self::with_http(base, budget, http_client()?))
+    }
+
+    /// On a shared client ([`http_client`]), so its connection stays warm.
+    pub fn with_http(base: &str, budget: SharedBudget, http: reqwest::Client) -> Self {
+        Self { http, base: base.trim_end_matches('/').to_string(), budget }
     }
 
     /// Full response body (`code`, `msg`, `data`, paging fields).
