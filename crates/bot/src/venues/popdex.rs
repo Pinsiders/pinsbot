@@ -267,7 +267,7 @@ impl PopdexLive {
                 t.mark(format!("fill read ({} tries)", attempt + 1));
                 return Ok(Some(filled_from(&o, side)));
             }
-            if matches!(status, "Cancelled" | "Rejected" | "Expired") || status.ends_with("Canceled") {
+            if stage_of(status) == Stage::Ended {
                 t.mark(format!("fill read ({} tries)", attempt + 1));
                 return Err(not_filled(status, o["cancelReason"].as_str().unwrap_or_default(), side));
             }
@@ -354,15 +354,35 @@ fn state_from(o: &Value, r: &Resting) -> LimitState {
         let pnl = r.entry.as_ref().filter(|_| r.closing).map(|e| Held::from_entry(e).pnl(&f));
         Fill { qty: f.qty, px: f.px, tx: None, confirmed: true, leverage: None, filled_at_ms: f.at_ms, pnl }
     };
-    if status == "Filled" {
-        return LimitState::Filled(fill(filled_from(o, side)));
+    match stage_of(status) {
+        Stage::Filled => LimitState::Filled(fill(filled_from(o, side))),
+        Stage::Ended => {
+            let reason = o["cancelReason"].as_str().filter(|s| !s.is_empty()).unwrap_or(status).to_string();
+            let partial = (num(&o["filledQty"]) > 0.0).then(|| fill(filled_from(o, side)));
+            LimitState::Cancelled { reason, filled: partial }
+        }
+        Stage::Live => LimitState::Open,
     }
-    if matches!(status, "Cancelled" | "Rejected" | "Expired") || status.ends_with("Canceled") {
-        let reason = o["cancelReason"].as_str().filter(|s| !s.is_empty()).unwrap_or(status).to_string();
-        let partial = (num(&o["filledQty"]) > 0.0).then(|| fill(filled_from(o, side)));
-        return LimitState::Cancelled { reason, filled: partial };
+}
+
+/// Where an order is in its life, from PopDEX's `orderStatus`: `WaitToSend`, `PendingNew`,
+/// `PendingCancel`, `NewAccept` and `PartiallyFilled` are live; `FullyFilled` is filled;
+/// `Cancelled`, `PartiallyFilledCancelled` (and `Rejected`, which its cancel reasons name)
+/// have ended. A filled order is `FullyFilled`, never `Filled` (testnet, 2026-12-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Live,
+    Filled,
+    Ended,
+}
+
+fn stage_of(status: &str) -> Stage {
+    match status {
+        "FullyFilled" | "Filled" => Stage::Filled,
+        "Cancelled" | "PartiallyFilledCancelled" | "Rejected" | "Expired" => Stage::Ended,
+        s if s.ends_with("Cancelled") || s.ends_with("Canceled") => Stage::Ended,
+        _ => Stage::Live,
     }
-    LimitState::Open
 }
 
 /// Whether a cancel-all's receipt says PopDEX took it.
@@ -660,7 +680,9 @@ impl PopdexLive {
         t.mark("order read");
         if let Ok(o) = &read {
             let status = o["status"].as_str().unwrap_or_default();
-            if status == "Filled" {
+            let stage = stage_of(status);
+            // filled at once, or partly filled at once and the rest cancelled: a fill either way
+            if stage == Stage::Filled || (stage == Stage::Ended && num(&o["filledQty"]) > 0.0) {
                 let f = filled_from(o, side);
                 let pnl = entry.map(|h| h.pnl(&f));
                 return Ok(Placed::Filled(Fill {
@@ -673,7 +695,7 @@ impl PopdexLive {
                     pnl,
                 }));
             }
-            if (matches!(status, "Cancelled" | "Rejected" | "Expired") || status.ends_with("Canceled")) && num(&o["filledQty"]) <= 0.0 {
+            if stage == Stage::Ended {
                 return Err(not_filled(status, o["cancelReason"].as_str().unwrap_or_default(), side));
             }
         }
@@ -775,7 +797,7 @@ mod tests {
     #[test]
     fn a_resting_order_s_outcome_from_the_history() {
         let open = Resting { order_id: 7, qty: 0.0083, price: 60_000.0, placed_at_ms: 0, closing: false, leverage: Some(25), entry: None };
-        let filled = json!({"orderId": "7", "status": "Filled", "filledQty": "0.0083", "avgDealPrice": "60000", "updatedAt": "1796500000000", "feeDetail": [{"fee": "0.2"}], "builderFee": "0.5"});
+        let filled = json!({"orderId": "7", "status": "FullyFilled", "filledQty": "0.0083", "avgDealPrice": "60000", "updatedAt": "1796500000000", "feeDetail": [{"fee": "0.2"}], "builderFee": "0.5"});
         match state_from(&filled, &open) {
             LimitState::Filled(f) => assert_eq!((f.qty, f.px, f.filled_at_ms, f.pnl), (0.0083, 60_000.0, Some(1_796_500_000_000), None)),
             other => panic!("{other:?}"),
@@ -785,15 +807,33 @@ mod tests {
             LimitState::Cancelled { reason, filled } => assert_eq!((reason.as_str(), filled.map(|f| f.qty)), ("UserRequest", Some(0.004))),
             other => panic!("{other:?}"),
         }
-        assert_eq!(state_from(&json!({"status": "New", "filledQty": "0"}), &open), LimitState::Open);
+        for live in ["WaitToSend", "PendingNew", "PendingCancel", "NewAccept", "PartiallyFilled"] {
+            assert_eq!(state_from(&json!({"status": live, "filledQty": "0.001"}), &open), LimitState::Open, "{live}");
+        }
+        // partly filled, then the rest cancelled: ended, with what did fill
+        let rest_gone = json!({"orderId": "7", "status": "PartiallyFilledCancelled", "cancelReason": "InsufficientLiquidity", "filledQty": "0.003", "avgDealPrice": "60000"});
+        match state_from(&rest_gone, &open) {
+            LimitState::Cancelled { reason, filled } => assert_eq!((reason.as_str(), filled.map(|f| f.qty)), ("InsufficientLiquidity", Some(0.003))),
+            other => panic!("{other:?}"),
+        }
         // a take-profit close gives its PnL, as a market close does
         let entry = Entry { qty: 0.0414, avg_open: 48_266.0, open_fee: -2.637641, leverage: 5.0, margin: 398.4 };
         let tp = Resting { order_id: 8, qty: -0.0414, price: 48_087.0, placed_at_ms: 0, closing: true, leverage: None, entry: Some(entry) };
-        let sold =
-            json!({"status": "Filled", "filledQty": "0.0414", "avgDealPrice": "48087.739130434784", "feeDetail": [{"fee": "0.6271"}], "builderFee": "2.0008"});
+        let sold = json!({"status": "FullyFilled", "filledQty": "0.0414", "avgDealPrice": "48087.739130434784", "feeDetail": [{"fee": "0.6271"}], "builderFee": "2.0008"});
         match state_from(&sold, &tp) {
             LimitState::Filled(f) => assert!((f.pnl.unwrap().usd - -12.645541).abs() < 1e-6, "{:?}", f.pnl),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_popdex_order_status_has_its_stage() {
+        assert_eq!((stage_of("FullyFilled"), stage_of("Filled")), (Stage::Filled, Stage::Filled));
+        for ended in ["Cancelled", "PartiallyFilledCancelled", "Rejected", "Expired"] {
+            assert_eq!(stage_of(ended), Stage::Ended, "{ended}");
+        }
+        for live in ["WaitToSend", "PendingNew", "PendingCancel", "NewAccept", "PartiallyFilled", ""] {
+            assert_eq!(stage_of(live), Stage::Live, "{live}");
         }
     }
 
