@@ -32,8 +32,9 @@ const cloid = (s) => stringToHex(s, { size: 32 });
 const op = (bytes) => '0x' + bytes.map((b) => b.toString(16).padStart(2, '0')).join('') + '00'.repeat(32 - bytes.length);
 const POST_ONLY_BUY = op([2, 0, 0, 4]);
 const POST_ONLY_SELL = op([2, 0, 1, 4]);
-const REDUCE_MKT_SELL = op([2, 1, 1, 1, 0, 0, 1, 0, 0, 2]);
-const MKT_BUY = op([2, 1, 0, 1, 0, 0, 0, 0, 0, 2]);
+// market orders: time in force Default (0), as PopDEX's own app sends them
+const REDUCE_MKT_SELL = op([2, 1, 1, 0, 0, 0, 1, 0, 0, 2]);
+const MKT_BUY = op([2, 1, 0, 0, 0, 0, 0, 0, 0, 2]);
 
 const calldata = {
   batch_place: encodeFunctionData({ abi, functionName: 'batchPlaceOrders', args: [DELEGATOR, 2, 20000, [

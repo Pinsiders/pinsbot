@@ -110,7 +110,9 @@ impl OrderParams {
             category: category::FUTURES,
             order_type: order_type::MARKET,
             side: side_,
-            time_in_force: tif::GTC, // market orders are always GTC
+            // Default (0), as PopDEX's own app sends market orders: GTC on a market order is
+            // refused by the matching engine ("[10402] Operation not supported", testnet 2026-12-04)
+            time_in_force: tif::DEFAULT,
             reduce_only: true,
             stp_mode: stp::CANCEL_MAKER,
             ..Default::default()
@@ -182,8 +184,12 @@ mod tests {
         assert!(tpsl.pack(Function::PlaceOrder).is_err());
         assert!(OrderParams::reduce_only_market(side::SELL).pack(Function::PlaceTpslOrder).is_err());
         assert_eq!(OrderParams::post_only(side::SELL).pack(Function::BatchPlaceOrders).unwrap()[..4], [2, 0, 1, 4]);
-        assert_eq!(OrderParams::reduce_only_market(side::BUY).pack(Function::PlaceOrder).unwrap()[..10], [2, 1, 0, 1, 0, 0, 1, 0, 0, 2]);
+        assert_eq!(
+            OrderParams::reduce_only_market(side::BUY).pack(Function::PlaceOrder).unwrap()[..10],
+            [2, 1, 0, 0, 0, 0, 1, 0, 0, 2],
+            "market orders: time in force Default"
+        );
         // the opening market order differs from the exit only in the reduce-only byte
-        assert_eq!(OrderParams::market(side::SELL).pack(Function::PlaceOrder).unwrap()[..10], [2, 1, 1, 1, 0, 0, 0, 0, 0, 2]);
+        assert_eq!(OrderParams::market(side::SELL).pack(Function::PlaceOrder).unwrap()[..10], [2, 1, 1, 0, 0, 0, 0, 0, 0, 2]);
     }
 }
