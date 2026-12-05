@@ -26,7 +26,7 @@ use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
 use bot_popdex::calls::{self, BuilderFee, Call};
 use bot_popdex::order_params::stp;
-use bot_popdex::receipts::{OrderEvent, order_events};
+use bot_popdex::receipts::{OrderEvent, leverage_outcome, order_events};
 use bot_popdex::rest::{RestClient, SharedBudget};
 use bot_popdex::rpc::{RpcClient, SendGate};
 use bot_popdex::signer::{AgentSigner, GasParams, NonceClock};
@@ -153,9 +153,10 @@ impl PopdexLive {
         }
     }
 
-    /// Waits briefly for the receipt of `hash`: how many checks it took, and what it said. A
-    /// refused order in a mined transaction is an error, with PopDEX's code.
-    async fn confirm(&self, hash: B256) -> (u32, Result<Sent, String>) {
+    /// Waits briefly for the receipt of `hash`: how many checks it took, and what it said.
+    /// `outcome` reads the receipt's event: a mined transaction can still be refused (an
+    /// order, a leverage change), which is an error with PopDEX's code.
+    async fn confirm(&self, hash: B256, outcome: fn(&Value) -> Result<Option<u128>, String>) -> (u32, Result<Sent, String>) {
         // check often: the reply waits on this receipt
         for checks in 1..=100 {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -164,16 +165,16 @@ impl PopdexLive {
                     let why = self.rpc.tx_failure(hash).await.ok().flatten().unwrap_or_else(|| "rejected".into());
                     return (checks, Err(format!("PopDEX rejected the transaction: {why}")));
                 }
-                return (checks, order_outcome(&r).map(|order_id| Sent { hash: format!("{hash}"), confirmed: true, order_id }));
+                return (checks, outcome(&r).map(|order_id| Sent { hash: format!("{hash}"), confirmed: true, order_id }));
             }
         }
         (100, Ok(Sent { hash: format!("{hash}"), confirmed: false, order_id: None }))
     }
 
-    /// Submits and confirms one transaction.
+    /// Submits and confirms one order.
     async fn send(&self, call: Call, what: &str, t: &mut Stages) -> Result<Sent, String> {
         let hash = self.submit(call, what, t).await?;
-        let (checks, sent) = self.confirm(hash).await;
+        let (checks, sent) = self.confirm(hash, order_outcome).await;
         t.mark(confirmed(what, checks, &sent));
         sent
     }
@@ -244,6 +245,14 @@ fn confirmed(what: &str, checks: u32, sent: &Result<Sent, String>) -> String {
     match sent {
         Ok(s) if !s.confirmed => format!("{what} not confirmed in time"),
         _ => format!("{what} confirmed ({checks} checks)"),
+    }
+}
+
+/// Whether a leverage change's receipt says PopDEX took it.
+fn leverage_change_outcome(receipt: &Value) -> Result<Option<u128>, String> {
+    match leverage_outcome(receipt) {
+        Some(l) if !l.succeeded => Err(format!("PopDEX refused the leverage change (code {})", l.code)),
+        _ => Ok(None),
     }
 }
 
@@ -359,12 +368,13 @@ impl PopdexLive {
         let order_tx = self.submit(call, "order", t).await?;
         let sent = match leverage_tx {
             None => {
-                let (checks, sent) = self.confirm(order_tx).await;
+                let (checks, sent) = self.confirm(order_tx, order_outcome).await;
                 t.mark(confirmed("order", checks, &sent));
                 sent
             }
             Some(lev_tx) => {
-                let ((lev_checks, lev_sent), (checks, sent)) = tokio::join!(self.confirm(lev_tx), self.confirm(order_tx));
+                let ((lev_checks, lev_sent), (checks, sent)) =
+                    tokio::join!(self.confirm(lev_tx, leverage_change_outcome), self.confirm(order_tx, order_outcome));
                 t.mark(format!("{} and {}", confirmed("leverage", lev_checks, &lev_sent), confirmed("order", checks, &sent)));
                 match lev_sent {
                     Ok(s) if s.confirmed => {}
@@ -424,6 +434,11 @@ mod tests {
         assert_eq!(confirmed("order", 2, &ok(true)), "order confirmed (2 checks)");
         assert_eq!(confirmed("leverage", 100, &ok(false)), "leverage not confirmed in time");
         assert_eq!(confirmed("order", 1, &Err("refused".into())), "order confirmed (1 checks)", "a receipt arrived, saying no");
+    }
+
+    #[test]
+    fn a_leverage_receipt_without_its_event_counts_as_taken() {
+        assert_eq!(leverage_change_outcome(&json!({"status": "0x1", "logs": []})), Ok(None));
     }
 
     #[test]

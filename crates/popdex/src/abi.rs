@@ -48,6 +48,9 @@ sol! {
 
     /// UserConfig precompile (0x...1009).
     interface IUserConfig {
+        /// A mined `updateLeverage` can still be refused (PopDEX does not lower leverage under
+        /// an open position): `succeeded` and `code` say.
+        event LeverageUpdated(address indexed account, uint8 category, uint16 symbolId, address tokenAddress, uint8 newLeverage, bool succeeded, uint32 code);
         function updateLeverage(address account, UpdateLeverageRequest request) external returns (bool success);
         function updatePositionMode(address account, uint8 positionMode) external returns (bool success);
     }

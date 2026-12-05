@@ -37,6 +37,24 @@ pub fn order_events(receipt: &serde_json::Value) -> Vec<OrderEvent> {
         .collect()
 }
 
+/// What a leverage change's receipt says: the leverage set, whether PopDEX took it, its code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeverageOutcome {
+    pub leverage: u8,
+    pub succeeded: bool,
+    pub code: u32,
+}
+
+/// The UserConfig precompile's `LeverageUpdated` in a receipt, if there is one.
+pub fn leverage_outcome(receipt: &serde_json::Value) -> Option<LeverageOutcome> {
+    let logs: Vec<RawLog> = serde_json::from_value(receipt["logs"].clone()).unwrap_or_default();
+    logs.iter()
+        .filter(|l| l.address == crate::config::precompile::USER_CONFIG)
+        .filter(|l| l.topics.first() == Some(&crate::abi::IUserConfig::LeverageUpdated::SIGNATURE_HASH))
+        .find_map(|l| crate::abi::IUserConfig::LeverageUpdated::decode_raw_log(l.topics.iter().copied(), &l.data).ok())
+        .map(|e| LeverageOutcome { leverage: e.newLeverage, succeeded: e.succeeded, code: e.code })
+}
+
 pub fn decode(log: &RawLog) -> Result<OrderEvent> {
     let t0 = log.topics.first().copied();
     let ev = match t0 {
@@ -119,6 +137,34 @@ mod tests {
 
     fn hex_of(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    fn leverage_receipt(leverage: u8, succeeded: bool, code: u32) -> serde_json::Value {
+        let ev = crate::abi::IUserConfig::LeverageUpdated {
+            account: address!("0x00000000000000000000000000000000000000aa"),
+            category: 2,
+            symbolId: 20002,
+            tokenAddress: Address::ZERO,
+            newLeverage: leverage,
+            succeeded,
+            code,
+        };
+        let data = ev.encode_log_data();
+        let topics: Vec<String> = data.topics().iter().map(|t| format!("{t}")).collect();
+        json!({"status": "0x1", "logs": [
+            {"address": format!("{}", crate::config::precompile::USER_CONFIG), "topics": topics, "data": format!("0x{}", hex_of(&data.data))}
+        ]})
+    }
+
+    #[test]
+    fn a_receipt_says_whether_the_leverage_changed() {
+        assert_eq!(leverage_outcome(&leverage_receipt(10, true, 0)), Some(LeverageOutcome { leverage: 10, succeeded: true, code: 0 }));
+        assert_eq!(
+            leverage_outcome(&leverage_receipt(1, false, 4001)),
+            Some(LeverageOutcome { leverage: 1, succeeded: false, code: 4001 }),
+            "a mined transaction can still be a refused change"
+        );
+        assert_eq!(leverage_outcome(&receipt_with(true, 0)), None, "an order's receipt has no leverage event");
     }
 
     #[test]
