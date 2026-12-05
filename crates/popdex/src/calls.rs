@@ -213,10 +213,14 @@ pub fn update_agent_expiration(agent: Address, new_expires_at_ms: u64) -> Call {
     Call { to: precompile::ACCOUNT, data: IAccount::updateAgentExpirationCall { agent, newExpiresAt: new_expires_at_ms }.abi_encode().into() }
 }
 
+/// The smallest spot cap PopDEX accepts: it refuses 0 ("spotMaxFeeRate must be in
+/// [0.000000000000000001, 0.01]"), so 1e-18, effectively nothing. PINS places no spot orders.
+pub const MIN_SPOT_FEE_RATE: U256 = U256::from_limbs([1, 0, 0, 0]);
+
 /// Wallet-signed: let `builder` charge at most `futures_max_fee_rate` (18-decimal fraction)
-/// on this account's futures orders. The spot cap is 0: PINS places no spot orders.
+/// on this account's futures orders, and PopDEX's minimum on spot.
 pub fn authorize_builder(builder: Address, futures_max_fee_rate: U256) -> Call {
-    let data = IBuilder::authorizeBuilderCall { builder, spotMaxFeeRate: U256::ZERO, futuresMaxFeeRate: futures_max_fee_rate }.abi_encode();
+    let data = IBuilder::authorizeBuilderCall { builder, spotMaxFeeRate: MIN_SPOT_FEE_RATE, futuresMaxFeeRate: futures_max_fee_rate }.abi_encode();
     Call { to: precompile::BUILDER, data: data.into() }
 }
 
@@ -245,4 +249,22 @@ pub fn referral_code_string(b: B64) -> Option<String> {
 pub fn bind_referral(code: &str) -> Result<Call> {
     let data = IReferral::bindCall { code: referral_code_bytes(code)? }.abi_encode();
     Ok(Call { to: precompile::REFERRAL, data: data.into() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fee_authorization_caps_spot_at_popdex_minimum() {
+        let builder: Address = "0x00000000000000000000000000000000000000b1".parse().unwrap();
+        let call = authorize_builder(builder, U256::from(1_000_000_000_000_000u64));
+        assert_eq!(call.to, precompile::BUILDER);
+        let d = &call.data[..];
+        assert_eq!(d.len(), 4 + 3 * 32);
+        let word = |i: usize| U256::from_be_slice(&d[4 + 32 * i..4 + 32 * (i + 1)]);
+        assert_eq!(word(0), U256::from_be_slice(builder.as_slice()));
+        assert_eq!(word(1), U256::from(1u8), "PopDEX refuses a spot cap of 0; 1e-18 is its minimum");
+        assert_eq!(word(2), U256::from(1_000_000_000_000_000u64), "0.1% on futures");
+    }
 }

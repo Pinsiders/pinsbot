@@ -551,7 +551,7 @@ export function Onboarding() {
                     {pdAgentOk ? (
                       <>
                         <p className="text-[13px] text-muted">
-                          {percent(cfg.fee.rate)} of each trade&apos;s size, futures only (spot is 0): ${(Number.parseFloat(cfg.fee.rate) * min).toFixed(3)} on a ${min} trade.
+                          {percent(cfg.fee.rate)} of each trade&apos;s size, futures only (spot is effectively 0): ${(Number.parseFloat(cfg.fee.rate) * min).toFixed(3)} on a ${min} trade.
                         </p>
                         <Button size="sm" onClick={pdAuthorize} loading={active === 'pd-fee'} disabled={busy || !eth}>
                           Authorize in wallet

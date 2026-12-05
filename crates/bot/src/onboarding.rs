@@ -13,8 +13,8 @@
 //!   `PINS` on the user's own account only (`isGlobal = false`), using one of the
 //!   account's 10 agent slots, and rotated with `replaceAgent`, never re-approved. PopDEX
 //!   agents can trade and cancel but cannot withdraw or transfer.
-//! - **The fee:** `authorizeBuilder(ours, spot 0, futures = our rate)`, exactly our rate and
-//!   nothing on spot.
+//! - **The fee:** `authorizeBuilder(ours, spot 1e-18, futures = our rate)`, exactly our rate,
+//!   and on spot the smallest cap PopDEX accepts (it refuses 0): effectively nothing.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
