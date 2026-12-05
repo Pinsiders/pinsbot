@@ -26,7 +26,7 @@ use tracing::Instrument;
 use crate::accounts::Accounts;
 use crate::command::{Action, Parsed, parse};
 use crate::lanes::{Lanes, Queues};
-use crate::maker::{self, End, MAX_PARALLEL, Makers, Run, SIDE_SHARE, Step};
+use crate::maker::{self, End, MARGIN_ROOM, MAX_PARALLEL, Makers, Run, Step};
 use crate::markets::Market;
 use crate::mentions::{MentionRef, snowflake_ms};
 use crate::onboarding::Onboarding;
@@ -459,8 +459,9 @@ impl App {
         }
     }
 
-    /// Stops `author`'s run before a trade of theirs in its market, so their order never meets
-    /// its quotes; the run's reply goes under the post that started it.
+    /// Before a trade of `author`'s own in their run's market: the run's quotes are pulled and
+    /// it places none for a while, so their order never meets them; then it goes on, with what
+    /// the account holds apart from it read again. It never stops for this.
     async fn maker_yield(&self, author: &str, market: &str) {
         if self.makers.get(author).is_none_or(|r| r.market != market) {
             return;
@@ -469,10 +470,19 @@ impl App {
         let _turn = turn.lock().await;
         let Some(mut run) = self.makers.get(author).filter(|r| r.market == market) else { return };
         let Ok(venue) = self.accounts.pick(author, None, bot_popdex::ws::now_ms()) else { return };
-        let text = maker::finish(&mut run, venue.as_ref(), &End::Traded, bot_popdex::ws::now_ms()).await;
-        tracing::info!("market making of {author} on {market} stopped for their own trade there");
-        self.makers.remove(author);
-        self.queue_reply_to(&run.post_id, author, &run.exclude, text);
+        let ids: Vec<u128> = run.quotes.iter().map(|q| q.id).collect();
+        if !ids.is_empty() {
+            match venue.maker_orders(&Market::new(market), &ids, &[]).await {
+                Ok(_) => run.leaving.append(&mut run.quotes),
+                Err(e) => tracing::warn!("market making of {author} on {market}: quotes not pulled before their own trade: {e}"),
+            }
+        }
+        let now = bot_popdex::ws::now_ms();
+        run.yield_until_ms = now + self.makers.settings.yield_ms;
+        run.next_check_ms = run.yield_until_ms;
+        run.rebase = true;
+        tracing::info!("market making of {author} on {market}: quotes pulled for their own trade there; it goes on after");
+        self.makers.put(run);
     }
 
     /// `make start` and `make stop`.
@@ -530,11 +540,12 @@ impl App {
             Err(e) => return refused(author_id, &e).into(),
         };
         t.mark("leverage set");
-        let quote_usd = (balance * f64::from(leverage) * SIDE_SHARE * 100.0).floor() / 100.0;
-        if quote_usd < spec.min_notional {
-            let need = spec.min_notional / (f64::from(leverage) * SIDE_SHARE);
+        // small quotes of a set size, whatever the balance; the leverage lowers their margin
+        let quote_usd = s.quote_usd.max(spec.min_notional);
+        let need = quote_usd * MARGIN_ROOM / f64::from(leverage);
+        if balance < need {
             return not_executed(
-                &format!("market making on {name} at {leverage}x needs ${} available for ${} quotes", with_commas(need, 2), with_commas(spec.min_notional, 2)),
+                &format!("market making on {name} at {leverage}x needs ${} available for ${} quotes", with_commas(need, 2), with_commas(quote_usd, 2)),
                 None,
             )
             .into();
@@ -544,7 +555,7 @@ impl App {
             notes.push(format!("Kept {leverage}x: you hold an open {name} position"));
         }
         let run = Run::new(author_id, name, venue.label(), leverage, now, balance, quote_usd, held);
-        Executed { text: maker::started_reply(&run, &notes), resting: None, maker: Some(Box::new(run)) }
+        Executed { text: maker::started_reply(&run, &notes, s), resting: None, maker: Some(Box::new(run)) }
     }
 
     /// The limit watcher (`watch.rs`): each tick, the orders the price reached or whose timer

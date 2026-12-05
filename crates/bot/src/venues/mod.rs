@@ -211,6 +211,11 @@ pub trait Venue: Send + Sync {
     async fn reduce_by(&self, _m: &Market, _qty: f64) -> Result<Reduced, String> {
         Err(format!("market making is not available on {}", self.label()))
     }
+    /// Whether the account has open orders in `m` other than `own` (the user's own limit
+    /// orders): a run never closes into them.
+    async fn others_open(&self, _m: &Market, _own: &[u128]) -> Result<bool, String> {
+        Ok(false)
+    }
     /// Whether background work may use the venue's request budget now: false while trades
     /// need it.
     fn budget_free(&self) -> bool {

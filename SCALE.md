@@ -113,9 +113,11 @@ the trades do not use: background reads give way at 7/12 of the limit.
 - **Checks at once:** 16 runs are checked at the same time at most (`maker.rs`,
   `MAX_PARALLEL`); a check takes about 0.3 to 1 s, so one process checks about 1,000 to 3,000
   runs a minute, about 80 to 250 runs at a 5 s check. More runs need a higher `MAX_PARALLEL`.
-- **Writes:** each move of a run's quotes costs 2 to 4 of the account's PopDEX writes, and
-  each fill earns its value in USD back; a run whose quotes move more than about 100 times a
-  fill of $450 (at 10x on $100) runs its account's quota down over days.
+- **Writes:** each move of a quote costs 2 of the account's PopDEX writes (a cancel and a
+  place), and each $25 fill earns 25 back. A run whose quotes move more than about 12 times a
+  fill spends from the account's base 10,000: about 5,000 moves, a few hours of a fast market
+  with few fills. When the quota is out, PopDEX refuses the quotes and the run waits, retrying;
+  a larger `BOT_MAKER_REQUOTE_BPS` moves them less.
 - **X:** two replies a run (start and end), whatever it trades.
 - **Raising the limit:** set `POPDEX_WEIGHT_LIMIT` to what PopDEX grants; nothing else changes.
 

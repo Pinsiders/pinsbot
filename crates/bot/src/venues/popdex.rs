@@ -725,6 +725,17 @@ impl Venue for PopdexLive {
         Ok(out)
     }
 
+    /// The open orders (weight 5), a read that waits out a throttle like a trade's.
+    async fn others_open(&self, market: &Market, own: &[u128]) -> Result<bool, String> {
+        let m = self.markets.get(market)?;
+        let open = self.rest.open_orders(self.account).await.map_err(|e| e.to_string())?;
+        Ok(open
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|o| o["symbol"].as_str() == Some(m.symbol.as_str()) && id_of(&o["orderId"]).is_some_and(|id| !own.contains(&id))))
+    }
+
     async fn position_qty(&self, market: &Market) -> Result<f64, String> {
         let m = self.markets.get(market)?;
         Ok(self.position(&m.symbol).await?.qty)

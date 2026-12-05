@@ -37,11 +37,14 @@ every market and code.
   background reads only; a second reply when it fills or ends; followed for 7 days.
 - **Market making, never "volume".** `make start [market] [leverage]` and `make stop` (the
   owner's call on 2026-12-05): no turbo form, no target amount, no "volume" wording anywhere
-  (it reads like wash trading). It quotes post-only orders on the user's own account with
-  the balance (each side 45% of balance times leverage), BTC and 1x by default, one run per
-  user, until `make stop`, a trade of the user's own in that market (it stops first), or 5
-  refusals; it ends by closing what it holds. Builder fee 0.002% (`BOT_MAKER_BUILDER_FEE`),
-  not the trades' 0.1%. `maker.rs`, a service beside the queues; off until `BOT_MAKER=on`.
+  (it reads like wash trading). The least risk: small post-only quotes, $25 each
+  (`BOT_MAKER_QUOTE_USD`), again and again on the user's own account; the whole balance may be
+  spent over time on fees, never used at once. BTC and 1x by default, one run per user.
+  **It never stops on its own:** only `make stop`, or a balance that can no longer carry one
+  quote; no loss stop, refusals are retried, a trade of the user's own in that market only
+  pulls the quotes for a moment. It pauses on price jumps and closes what it held 10 minutes;
+  it ends by closing what it holds. Builder fee 0.002% (`BOT_MAKER_BUILDER_FEE`), not the
+  trades' 0.1%. `maker.rs`, a service beside the queues; off until `BOT_MAKER=on`.
 - **No amount = the whole available balance** (`lb`, `l10b`, `long btc 10x`; in the long form
   only when every word is a command word, so an opinion is never a trade; a close follows the
   same rule); a trailing `p`

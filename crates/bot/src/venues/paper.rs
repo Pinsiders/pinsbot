@@ -213,6 +213,10 @@ impl Venue for Paper {
             .collect())
     }
 
+    async fn others_open(&self, m: &Market, own: &[u128]) -> Result<bool, String> {
+        Ok(self.book.lock().expect("paper lock").resting.iter().any(|o| o.market == *m && !own.contains(&o.id)))
+    }
+
     async fn position_qty(&self, m: &Market) -> Result<f64, String> {
         Ok(self.book.lock().expect("paper lock").positions.get(m).map_or(0.0, |p| p.qty))
     }

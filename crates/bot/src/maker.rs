@@ -9,20 +9,29 @@
 //!   else trades against it. A run never takes while it quotes, so its quotes can never meet
 //!   each other or another PINS user's; PopDEX cancels a post-only order that would trade at
 //!   once.
+//! - **Small quotes, again and again.** Each quote is `quote_usd` ($25 unless set; the owner's
+//!   call on 2026-12-05), whatever the balance: the run goes on for as long as the balance
+//!   carries its quotes. The leverage only lowers the margin they need.
 //! - **One quote's worth at most.** Flat, it quotes both sides at the touch (a buy at the best
 //!   bid, a sell at the best ask). Holding something, it quotes only the side that brings it
-//!   back to flat. Each quote is sized so both sides fit the balance at the run's leverage
-//!   ([`SIDE_SHARE`]).
+//!   back to flat.
 //! - **Moves only when behind.** A quote is replaced only when the price has moved away from it
 //!   by more than `requote_bps` (a buy under the bid, a sell over the ask), at most once a
 //!   check: each move costs PopDEX writes (LIMITS.md).
 //! - **Checks** every `check_ms`: the open orders (weight 5), and the history (20) only for
 //!   quotes that left them. Background reads and writes, which give way to trades.
-//! - **Ends** when the user stops it (`make stop`), trades that market themselves (the run stops
-//!   first, so their order never meets its quotes), PopDEX refuses its quotes [`MAX_ERRORS`]
-//!   times in a row, or (when set) its loss passes `max_loss_pct` of the balance it started
-//!   with. Its quotes are cancelled, what it holds is closed with a reduce-only market order,
-//!   and a reply says what it did.
+//! - **The least risk** (the owner's call on 2026-12-05): when the price jumps more than
+//!   `pause_bps` between two checks, it pulls its quotes and waits `pause_ms` (holding
+//!   something, it keeps only the way back); what it holds for longer than `max_hold_ms` is
+//!   closed at the market, and the run goes on.
+//! - **It never stops on its own** (the owner's rule, 2026-12-05): only `make stop` ends a run,
+//!   or a balance spent down so far that it can no longer carry one quote (fees and small
+//!   losses add up over time; the balance in use at any moment is only its quotes). A refusal
+//!   is tried again, later each time. When the user trades the run's market themselves, the
+//!   run pulls its quotes for `yield_ms` (their order never meets them) and goes on. Neither
+//!   a hold close nor a stop's close trades into the user's own open orders.
+//! - **When it ends**, its quotes are cancelled, what it holds is closed with a reduce-only
+//!   market order, and a reply says what it did.
 //!
 //! Runs are kept in a JSON file beside the users store, so a restart or a deploy loses none.
 
@@ -38,11 +47,12 @@ use crate::markets::Market;
 use crate::pipeline::{duration_words, price_words, qty_words, signed_usd, with_commas};
 use crate::venues::{BUDGET_BUSY, MakerOrder, OrderState, Reduced, Spec, Venue, size};
 
-/// The share of the balance times the leverage that each quote takes: both sides fit, with
-/// room for fees.
-pub const SIDE_SHARE: f64 = 0.45;
-/// Refusals in a row that end a run.
-pub const MAX_ERRORS: u32 = 5;
+/// The balance a run needs, in quotes' worth of margin: both sides at once, with room for
+/// fees.
+pub const MARGIN_ROOM: f64 = 2.2;
+/// A refusal puts the next check off by `check_ms` times 2 to the refusals in a row, up to
+/// this power (16 checks).
+pub const MAX_BACKOFF: u32 = 4;
 /// Runs checked at the same time at most.
 pub const MAX_PARALLEL: usize = 16;
 /// Checks a cancelled quote may stay unseen (PopDEX's history keeps an account's last 50
@@ -56,20 +66,39 @@ pub struct Settings {
     pub on: bool,
     /// `BOT_MAKER_MARKET`: the market when the post names none.
     pub market: String,
+    /// `BOT_MAKER_QUOTE_USD`: each quote's size in USD (raised to the market's minimum).
+    pub quote_usd: f64,
     /// `BOT_MAKER_CHECK_MS`: how often a run looks at its quotes.
     pub check_ms: i64,
     /// `BOT_MAKER_REQUOTE_BPS`: how far behind the price a quote may fall before it moves.
     pub requote_bps: f64,
-    /// `BOT_MAKER_MAX_LOSS_PCT`: a run ends when its loss passes this share of the balance it
-    /// started with; 0 never.
-    pub max_loss_pct: f64,
+    /// `BOT_MAKER_PAUSE_BPS`: a move of the price larger than this between two checks pulls
+    /// the quotes for `pause_ms`; 0 never.
+    pub pause_bps: f64,
+    pub pause_ms: i64,
+    /// `BOT_MAKER_MAX_HOLD_MIN`: what a run holds longer than this is closed at the market;
+    /// 0 never.
+    pub max_hold_ms: i64,
+    /// How long a run keeps no quotes at all while the user trades its market themselves.
+    pub yield_ms: i64,
     /// How often the service looks for runs that are due.
     pub tick: Duration,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { on: false, market: "BTC".into(), check_ms: 5_000, requote_bps: 5.0, max_loss_pct: 0.0, tick: Duration::from_millis(500) }
+        Self {
+            on: false,
+            market: "BTC".into(),
+            quote_usd: 25.0,
+            check_ms: 5_000,
+            requote_bps: 5.0,
+            pause_bps: 30.0,
+            pause_ms: 60_000,
+            max_hold_ms: 10 * 60_000,
+            yield_ms: 15_000,
+            tick: Duration::from_millis(500),
+        }
     }
 }
 
@@ -124,6 +153,27 @@ pub struct Run {
     /// Refusals in a row, and the last one.
     pub errors: u32,
     pub last_error: Option<String>,
+    /// The mid price at the last check, for the jump pause.
+    #[serde(default)]
+    pub last_mid: f64,
+    /// No new quotes before this time (ms since the epoch): the price jumped.
+    #[serde(default)]
+    pub paused_until_ms: i64,
+    /// Since when it holds something (ms since the epoch); None when flat.
+    #[serde(default)]
+    pub held_since_ms: Option<i64>,
+    /// Times it stepped aside and times it closed what it held for too long.
+    #[serde(default)]
+    pub pauses: u32,
+    #[serde(default)]
+    pub hold_closes: u32,
+    /// No quotes at all before this time: the user is trading the market themselves.
+    #[serde(default)]
+    pub yield_until_ms: i64,
+    /// The user traded the market: what the account held there apart from the run is read
+    /// again before it quotes.
+    #[serde(default)]
+    pub rebase: bool,
 }
 
 /// Why a run ended.
@@ -131,12 +181,8 @@ pub struct Run {
 pub enum End {
     /// `make stop`.
     User,
-    /// The user traded the run's market themselves.
-    Traded,
-    /// PopDEX refused its quotes too many times in a row.
-    Refused(String),
-    /// Its loss passed `max_loss_pct` of its starting balance.
-    Loss(f64),
+    /// The balance can no longer carry one quote.
+    Spent,
 }
 
 /// What one check of a run led to.
@@ -171,6 +217,13 @@ impl Run {
             next_check_ms: now_ms,
             errors: 0,
             last_error: None,
+            last_mid: 0.0,
+            paused_until_ms: 0,
+            held_since_ms: None,
+            pauses: 0,
+            hold_closes: 0,
+            yield_until_ms: 0,
+            rebase: false,
         }
     }
 
@@ -293,11 +346,12 @@ impl Run {
 /// is made on the next check.
 pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings) -> Step {
     let m = Market::new(&run.market);
+    run.next_check_ms = now_ms + s.check_ms;
     let spec = match venue.spec(&m) {
         Ok(spec) => spec,
-        Err(e) => return Step::End(End::Refused(e)),
+        // the market is not listed right now: looked at again later, never given up
+        Err(e) => return refused(run, venue, e, now_ms, s).await,
     };
-    run.next_check_ms = now_ms + s.check_ms;
     if !venue.budget_free() {
         return Step::Continue;
     }
@@ -314,14 +368,49 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings) -
             }
         }
     }
-    if s.max_loss_pct > 0.0 && -run.net_pnl() > run.balance_usd * s.max_loss_pct / 100.0 {
-        return Step::End(End::Loss(s.max_loss_pct));
+    // the user traded this market: what the account holds apart from the run, read again
+    if run.rebase && now_ms >= run.yield_until_ms {
+        match venue.position_qty(&m).await {
+            Ok(pos) => {
+                run.base_qty = pos - run.inventory;
+                run.rebase = false;
+            }
+            Err(e) => {
+                tracing::debug!("market making of {}: position not read yet ({e})", run.author_id);
+                return Step::Continue;
+            }
+        }
     }
-    let Some((bid, ask)) = venue.price(&m) else { return Step::Continue };
-    let wanted = run.wanted(bid, ask, &spec);
+    // quotes of the size set now, for a run kept from before a change
+    run.quote_usd = run.quote_usd.min(s.quote_usd.max(spec.min_notional));
     // no sound price (a crossed or empty book): the quotes stay as they are until there is one
-    if wanted.is_empty() {
-        return Step::Continue;
+    let Some((bid, ask)) = venue.price(&m).filter(|(b, a)| *b > 0.0 && a > b) else { return Step::Continue };
+    let mid = (bid + ask) / 2.0;
+    // the price jumped: step aside for a while
+    if s.pause_bps > 0.0 && run.last_mid > 0.0 && (mid - run.last_mid).abs() / run.last_mid * 10_000.0 > s.pause_bps {
+        run.paused_until_ms = now_ms + s.pause_ms;
+        run.pauses += 1;
+        tracing::info!(
+            "market making of {} on {}: the price jumped {} to {}; quotes pulled for {} s",
+            run.author_id,
+            run.market,
+            run.last_mid,
+            mid,
+            s.pause_ms / 1000
+        );
+    }
+    run.last_mid = mid;
+    let flat = run.inventory.abs() < spec.lot / 2.0;
+    run.held_since_ms = if flat { None } else { run.held_since_ms.or(Some(now_ms)) };
+    // held too long: closed at the market, so a turn of the price can cost no more
+    if s.max_hold_ms > 0 && run.held_since_ms.is_some_and(|since| now_ms - since >= s.max_hold_ms) {
+        return close_held(run, venue, &m, now_ms, s).await;
+    }
+    let mut wanted = run.wanted(bid, ask, &spec);
+    // no quotes while the price settles after a jump (holding, the way back stays), and none
+    // at all while the user trades this market
+    if (flat && now_ms < run.paused_until_ms) || now_ms < run.yield_until_ms {
+        wanted.clear();
     }
     let (cancel, place) = run.plan(&wanted, spec.lot, s.requote_bps);
     if cancel.is_empty() && place.is_empty() {
@@ -338,26 +427,70 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings) -
                 .filter_map(|(o, id)| id.map(|id| Quote { id, side: o.side, qty: o.qty, price: o.price, filled: 0.0, unseen: 0 }))
                 .collect();
             if !place.is_empty() && placed.is_empty() {
-                return refused(run, "PopDEX did not take its quotes".into(), now_ms, s);
+                return refused(run, venue, "PopDEX did not take its quotes".into(), now_ms, s).await;
             }
             run.quotes.extend(placed);
             run.errors = 0;
             Step::Continue
         }
         Err(e) if e == BUDGET_BUSY => Step::Continue,
-        Err(e) => refused(run, e, now_ms, s),
+        Err(e) => refused(run, venue, e, now_ms, s).await,
     }
 }
 
-/// A refusal: counted, and the next check put off a little longer each time.
-fn refused(run: &mut Run, e: String, now_ms: i64, s: &Settings) -> Step {
-    run.errors += 1;
-    tracing::info!("market making of {} on {}: refused ({}/{MAX_ERRORS}): {e}", run.author_id, run.market, run.errors);
-    run.last_error = Some(e.clone());
-    if run.errors >= MAX_ERRORS {
-        return Step::End(End::Refused(e));
+/// Closes what a run has held for too long: its quotes cancelled, then a reduce-only market
+/// order; the run goes on, flat.
+async fn close_held(run: &mut Run, venue: &dyn Venue, m: &Market, now_ms: i64, s: &Settings) -> Step {
+    let own: Vec<u128> = run.quotes.iter().chain(&run.leaving).map(|q| q.id).collect();
+    // never into the user's own open orders: then the way back stays a quote, and it waits
+    match venue.others_open(m, &own).await {
+        Ok(false) => {}
+        Ok(true) => {
+            tracing::info!("market making of {} on {}: held too long, but the user has open orders there; not closed", run.author_id, run.market);
+            run.held_since_ms = Some(now_ms);
+            return Step::Continue;
+        }
+        Err(e) => {
+            tracing::debug!("market making of {}: open orders not read ({e}); close put off", run.author_id);
+            return Step::Continue;
+        }
     }
-    run.next_check_ms = now_ms + s.check_ms * (1 << run.errors.min(4));
+    let ids: Vec<u128> = run.quotes.iter().map(|q| q.id).collect();
+    if !ids.is_empty() {
+        if let Err(e) = venue.maker_orders(m, &ids, &[]).await {
+            return refused(run, venue, e, now_ms, s).await;
+        }
+        run.leaving.append(&mut run.quotes);
+    }
+    match venue.reduce_by(m, -run.inventory).await {
+        Ok(r) => {
+            tracing::info!("market making of {} on {}: held {} too long; closed at {}", run.author_id, run.market, run.inventory, r.px);
+            run.apply_fill(if r.qty > 0.0 { 1 } else { -1 }, r.qty.abs(), r.px);
+            run.fees_usd += r.fee;
+            run.fills += 1;
+            run.hold_closes += 1;
+            run.held_since_ms = None;
+            run.errors = 0;
+            Step::Continue
+        }
+        Err(e) => refused(run, venue, e, now_ms, s).await,
+    }
+}
+
+/// A refusal: tried again later each time, never given up, unless the balance can no longer
+/// carry one quote (its own quotes' margin counted back in).
+async fn refused(run: &mut Run, venue: &dyn Venue, e: String, now_ms: i64, s: &Settings) -> Step {
+    run.errors += 1;
+    tracing::info!("market making of {} on {}: refused ({} in a row): {e}", run.author_id, run.market, run.errors);
+    run.last_error = Some(e);
+    let leverage = f64::from(run.leverage.max(1));
+    if let Ok(available) = venue.available_usd().await {
+        let carried = available + run.quotes.len() as f64 * run.quote_usd / leverage;
+        if carried < run.quote_usd * 1.1 / leverage {
+            return Step::End(End::Spent);
+        }
+    }
+    run.next_check_ms = now_ms + s.check_ms * (1 << run.errors.min(MAX_BACKOFF));
     Step::Continue
 }
 
@@ -390,7 +523,12 @@ pub async fn finish(run: &mut Run, venue: &dyn Venue, why: &End, now_ms: i64) ->
     let lot = venue.spec(&m).map_or(0.0, |s| s.lot);
     let mut closed = None;
     let mut left = None;
-    if held.abs() >= lot / 2.0 && held != 0.0 {
+    let own: Vec<u128> = run.leaving.iter().map(|q| q.id).collect();
+    // never into the user's own open orders there: then it stays open, and the reply says so
+    let theirs = venue.others_open(&m, &own).await.unwrap_or(true);
+    if held.abs() >= lot / 2.0 && held != 0.0 && theirs {
+        left = Some(held);
+    } else if held.abs() >= lot / 2.0 && held != 0.0 {
         match venue.reduce_by(&m, -held).await {
             Ok(r) => {
                 run.inventory = held;
@@ -413,7 +551,7 @@ pub async fn finish(run: &mut Run, venue: &dyn Venue, why: &End, now_ms: i64) ->
 }
 
 /// The reply to `make start`.
-pub fn started_reply(run: &Run, notes: &[String]) -> String {
+pub fn started_reply(run: &Run, notes: &[String], s: &Settings) -> String {
     let mut r = format!(
         "🤖 Market making: {} · {}x\n💵 Quotes: ${} a side, from your ${} balance\n🧾 Maker orders only: buys at the bid, sells at the ask",
         run.market,
@@ -421,6 +559,14 @@ pub fn started_reply(run: &Run, notes: &[String]) -> String {
         with_commas(run.quote_usd, 2),
         with_commas(run.balance_usd, 2)
     );
+    let mut guards = vec!["holds one quote at most".to_string()];
+    if s.max_hold_ms > 0 {
+        guards.push(format!("{} min at most", s.max_hold_ms / 60_000));
+    }
+    if s.pause_bps > 0.0 {
+        guards.push("pauses on jumps".into());
+    }
+    r.push_str(&format!("\n🛡 {}", sentence_case(&guards.join(", "))));
     for n in notes {
         r.push_str(&format!("\n📝 {n}"));
     }
@@ -428,17 +574,18 @@ pub fn started_reply(run: &Run, notes: &[String]) -> String {
     r
 }
 
+/// The first letter in capitals.
+fn sentence_case(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 /// The reply when a run ends: why, how long it ran, what it filled, and what it made.
 pub fn ended_reply(run: &Run, why: &End, closed: Option<&Reduced>, left: Option<f64>, now_ms: i64) -> String {
     let name = &run.market;
     let mut r = match why {
         End::User => format!("⏹ Market making stopped: {name}"),
-        End::Traded => format!("⏹ Market making stopped: {name}\n📝 You traded {name} yourself, so it stopped first"),
-        End::Refused(e) => {
-            let public = e.split(" | ").next().unwrap_or(e).trim();
-            format!("⚪ Market making ended: {name}\n📝 PopDEX kept refusing its quotes ({public})")
-        }
-        End::Loss(pct) => format!("⚪ Market making ended: {name}\n📝 Its loss passed {pct}% of your starting balance"),
+        End::Spent => format!("⚪ Market making ended: {name}\n📝 Your balance can no longer carry a ${} quote", with_commas(run.quote_usd, 2)),
     };
     r.push_str(&format!("\n⏱ Ran {}", duration_words(now_ms - run.started_ms)));
     let fills = if run.fills == 1 { "1 fill".to_string() } else { format!("{} fills", run.fills) };
@@ -651,8 +798,8 @@ mod tests {
     fn the_replies_one_line_each() {
         let mut r = run();
         assert_eq!(
-            started_reply(&r, &[]),
-            "🤖 Market making: BTC · 10x\n💵 Quotes: $450.00 a side, from your $100.00 balance\n🧾 Maker orders only: buys at the bid, sells at the ask\n🛑 make stop ends it\n🏦 PopDEX"
+            started_reply(&r, &[], &Settings::default()),
+            "🤖 Market making: BTC · 10x\n💵 Quotes: $450.00 a side, from your $100.00 balance\n🧾 Maker orders only: buys at the bid, sells at the ask\n🛡 Holds one quote at most, 10 min at most, pauses on jumps\n🛑 make stop ends it\n🏦 PopDEX"
         );
         r.fills = 412;
         r.traded_usd = 10_012.4;
@@ -663,11 +810,38 @@ mod tests {
             ended_reply(&r, &End::User, Some(&closed), None, 2 * 3_600_000 + 14 * 60_000),
             "⏹ Market making stopped: BTC\n⏱ Ran 2 h 14 min\n🔄 412 fills · $10,012.40 traded\n🎯 Sold the 0.0075 BTC it held at 61,240.00\n📉 PnL: -$0.99 after $2.10 in fees\n🏦 PopDEX"
         );
-        let refused = End::Refused("PopDEX refused the orders (code 12) | account=0xabc".into());
-        let text = ended_reply(&r, &refused, None, Some(0.0002), 90_000);
-        assert!(text.starts_with("⚪ Market making ended: BTC\n📝 PopDEX kept refusing its quotes (PopDEX refused the orders (code 12))"), "{text}");
-        assert!(text.contains("\n⚠️ 0.0002 BTC from it is still open; close btc closes it") && !text.contains("0xabc"), "{text}");
-        assert!(ended_reply(&r, &End::Traded, None, None, 0).contains("📝 You traded BTC yourself, so it stopped first"));
+        let text = ended_reply(&Run { quote_usd: 25.0, ..r.clone() }, &End::Spent, None, Some(0.0002), 90_000);
+        assert!(text.starts_with("⚪ Market making ended: BTC\n📝 Your balance can no longer carry a $25.00 quote\n⏱ Ran 1 min 30 s"), "{text}");
+        assert!(text.contains("\n⚠️ 0.0002 BTC from it is still open; close btc closes it"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn what_it_held_too_long_is_closed_but_never_into_the_user_s_own_orders() {
+        use crate::command::Exchange;
+        use crate::prices::PriceBook;
+        use crate::venues::paper::Paper;
+        let prices = PriceBook::default();
+        let now = bot_popdex::ws::now_ms();
+        prices.set("BTCUSDT", 60_000.0, 60_010.0, now);
+        let paper = Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(crate::markets::tests::fixture(0.0)), prices.clone(), 1_000.0);
+        let s = Settings { on: true, check_ms: 0, max_hold_ms: 1_000, ..Settings::default() };
+        let btc = Market::new("BTC");
+        let mut r = Run::new("ana", "BTC", "PopDEX paper", 1, now, 1_000.0, 25.0, 0.0);
+        assert_eq!(step(&mut r, &paper, now, &s).await, Step::Continue);
+        assert_eq!(r.quotes.len(), 2, "{r:?}");
+        // someone sells into its bid
+        prices.set("BTCUSDT", 59_990.0, 60_000.0, now);
+        step(&mut r, &paper, now + 10, &s).await;
+        assert!((r.inventory - 0.0004).abs() < 1e-12 && r.held_since_ms == Some(now + 10), "{r:?}");
+        // held too long, but the user has an order of their own in BTC: not closed into it
+        let Ok(crate::venues::Placed::Resting(mine)) = paper.open_limit(&btc, -1, 50.0, 1, 61_000.0).await else { panic!("a resting limit") };
+        step(&mut r, &paper, now + 2_000, &s).await;
+        assert!((r.inventory - 0.0004).abs() < 1e-12 && r.hold_closes == 0, "{r:?}");
+        // their order gone: closed at the market, and the run goes on, flat
+        paper.maker_orders(&btc, &[mine.order_id], &[]).await.unwrap();
+        assert_eq!(step(&mut r, &paper, now + 4_000, &s).await, Step::Continue);
+        assert!(r.inventory.abs() < 1e-12 && r.hold_closes == 1 && r.fills == 2, "{r:?}");
+        assert_eq!(paper.position_qty(&btc).await.unwrap(), 0.0);
     }
 
     #[test]

@@ -68,17 +68,23 @@ readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
      followed for 7 days; after that they stay on PopDEX unfollowed.
    - **Market making**, the long form only: `make start` (BTC at 1x), `make start btc 10x`
      (or `make start 10x btc`, `make start btc`), and `make stop` (or `make stop btc`). It
-     takes no amount: each quote is 45% of the available balance times the leverage, so both
-     sides fit. Its Builder fee is 0.002% of each fill (`BOT_MAKER_BUILDER_FEE`), not the
-     trades' 0.1%. A service of its own (`maker.rs`), beside the queues and the limit watcher,
-     quotes post-only orders on the user's own account: flat, a buy at the bid and a sell at
-     the ask; holding something, only the side back to flat. A quote moves only when the price
-     leaves it behind by more than 5 basis points, and the run looks at its quotes every 5 s
-     with reads that give way to trades. One run per user, until `make stop`, a trade of the
-     user's own in that market (the run stops first, so their order never meets its quotes),
-     or 5 refusals in a row. When it ends, its quotes are cancelled, what it holds is closed
-     with a reduce-only market order, and the reply gives how long it ran, its fills, and its
-     PnL after fees. Runs are kept in `makers.json` beside the users store. Off until
+     takes no amount: it places small quotes, $25 each (`BOT_MAKER_QUOTE_USD`), again and
+     again, whatever the balance; the leverage only lowers their margin. The whole balance may
+     be spent over time on fees and small losses, never all at once. Its Builder fee is 0.002%
+     of each fill (`BOT_MAKER_BUILDER_FEE`), not the trades' 0.1%. A service of its own
+     (`maker.rs`), beside the queues and the limit watcher, quotes post-only orders on the
+     user's own account: flat, a buy at the bid and a sell at the ask; holding something, only
+     the side back to flat, so it never holds more than one quote. A quote moves only when the
+     price leaves it behind by more than 5 basis points, and the run looks at its quotes every
+     5 s with reads that give way to trades. For the least risk it pulls its quotes for 60 s
+     when the price jumps more than 0.3% between two checks, and closes what it has held for
+     10 minutes at the market (never into the user's own open orders), then goes on.
+     **It never stops on its own:** one run per user, until `make stop`, or until the balance
+     can no longer carry one quote. A refusal is tried again, later each time. A trade of the
+     user's own in that market pulls the quotes for 15 s, so their order never meets them,
+     and the run goes on. When it ends, its quotes are cancelled, what it holds is closed with
+     a reduce-only market order, and the reply gives how long it ran, its fills, and its PnL
+     after fees. Runs are kept in `makers.json` beside the users store. Off until
      `BOT_MAKER=on`; `make stop` always works.
      A code or ticker that is also an everyday word or a single letter (`near`, `pump`, `u`)
      counts only when the post names no stronger market word; `a`, `an` and `at` are English
@@ -264,7 +270,9 @@ export BOT_ALLOW_SEND=testnet      # must equal POPDEX_NETWORK
 | `BOT_MAKER_BUILDER_FEE` | `0.00002` (0.002%) | the Builder fee on market making orders, 0 to 0.001; `0` charges none |
 | `BOT_MAKER_CHECK_MS` | `5000` | how often a run reads its quotes (at least 1000) |
 | `BOT_MAKER_REQUOTE_BPS` | `5` | how far behind the price a quote may fall before it moves, in basis points |
-| `BOT_MAKER_MAX_LOSS_PCT` | `0` (never) | a run ends when its loss passes this share of the balance it started with |
+| `BOT_MAKER_QUOTE_USD` | `25` | each quote's size in USD (raised to the market's minimum) |
+| `BOT_MAKER_PAUSE_BPS` | `30` | a price jump between two checks larger than this (basis points) pulls the quotes for 60 s; `0` never |
+| `BOT_MAKER_MAX_HOLD_MIN` | `10` | what a run has held this long is closed at the market; `0` never |
 | `POPDEX_WEIGHT_LIMIT` | `1200` | PopDEX's request weight a minute for this server's IP; background reads give way at 7/12 of it. Set it when PopDEX raises the limit |
 | `BOT_BIND` | `127.0.0.1:8080` | the API and the health endpoint (keep it on localhost) |
 | `BOT_API_URL` (the site) | `http://127.0.0.1:8080` | where the site proxies `/api` |

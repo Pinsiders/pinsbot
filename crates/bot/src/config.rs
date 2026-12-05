@@ -254,13 +254,20 @@ impl Config {
         let maker = crate::maker::Settings {
             on: switch("BOT_MAKER", false)?,
             market: get("BOT_MAKER_MARKET").unwrap_or_else(|| "BTC".into()).trim().to_uppercase(),
+            quote_usd: parse("BOT_MAKER_QUOTE_USD", get("BOT_MAKER_QUOTE_USD"), 25.0)?,
             check_ms: parse("BOT_MAKER_CHECK_MS", get("BOT_MAKER_CHECK_MS"), 5_000)?,
             requote_bps: parse("BOT_MAKER_REQUOTE_BPS", get("BOT_MAKER_REQUOTE_BPS"), 5.0)?,
-            max_loss_pct: parse("BOT_MAKER_MAX_LOSS_PCT", get("BOT_MAKER_MAX_LOSS_PCT"), 0.0)?,
+            pause_bps: parse("BOT_MAKER_PAUSE_BPS", get("BOT_MAKER_PAUSE_BPS"), 30.0)?,
+            max_hold_ms: parse::<i64>("BOT_MAKER_MAX_HOLD_MIN", get("BOT_MAKER_MAX_HOLD_MIN"), 10)? * 60_000,
             ..crate::maker::Settings::default()
         };
-        if maker.check_ms < 1_000 || !(0.0..f64::INFINITY).contains(&maker.requote_bps) || !(0.0..=100.0).contains(&maker.max_loss_pct) {
-            return Err("BOT_MAKER_CHECK_MS must be at least 1000, BOT_MAKER_REQUOTE_BPS 0 or more, BOT_MAKER_MAX_LOSS_PCT 0 to 100".into());
+        if maker.check_ms < 1_000
+            || !(0.0..f64::INFINITY).contains(&maker.requote_bps)
+            || !(0.0..f64::INFINITY).contains(&maker.pause_bps)
+            || maker.max_hold_ms < 0
+            || !(1.0..f64::INFINITY).contains(&maker.quote_usd)
+        {
+            return Err("BOT_MAKER_CHECK_MS must be at least 1000; BOT_MAKER_REQUOTE_BPS, BOT_MAKER_PAUSE_BPS and BOT_MAKER_MAX_HOLD_MIN 0 or more; BOT_MAKER_QUOTE_USD 1 or more".into());
         }
         let maker_set = get("BOT_MAKER_BUILDER_FEE");
         let raw = maker_set.clone().unwrap_or_else(|| DEFAULT_MAKER_FEE.into()).trim().to_string();
