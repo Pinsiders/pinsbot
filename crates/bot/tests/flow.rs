@@ -112,6 +112,9 @@ struct Mock {
     /// (id, author, text) as X serves them
     posts: Vec<(String, String, String)>,
     replies: Vec<(String, String)>,
+    /// how long X takes to post a reply, and when each one was posted
+    reply_delay: Duration,
+    reply_times: Vec<std::time::Instant>,
     /// the query of every mentions read
     mention_reads: Vec<HashMap<String, String>>,
     rate_limited: bool,
@@ -211,12 +214,18 @@ async fn read_post(State(s): State<S>, UrlPath(id): UrlPath<String>, headers: He
 }
 
 async fn x_reply(State(s): State<S>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let delay = {
+        let m = s.lock().unwrap();
+        if !signed(&m, "POST", "/2/tweets", &[], &headers) {
+            return unauthorized();
+        }
+        m.reply_delay
+    };
+    tokio::time::sleep(delay).await;
     let mut m = s.lock().unwrap();
-    if !signed(&m, "POST", "/2/tweets", &[], &headers) {
-        return unauthorized();
-    }
     let to = body["reply"]["in_reply_to_tweet_id"].as_str().unwrap().to_string();
     m.replies.push((to, body["text"].as_str().unwrap().to_string()));
+    m.reply_times.push(std::time::Instant::now());
     let id = format!("r{}", m.replies.len());
     Json(json!({"data": {"id": id, "text": body["text"]}})).into_response()
 }
@@ -638,7 +647,7 @@ async fn rig_full(mode: ExecMode, venue: Option<Arc<dyn Venue>>, balance: f64, a
         health: Mutex::new(Health::default()),
         since: Mutex::new(Since::Time(now_secs() - 600)),
         resume_at_ms: Mutex::new(0),
-        queues: Mutex::new(Default::default()),
+        lanes: Default::default(),
     });
     (app, s)
 }
@@ -909,6 +918,68 @@ async fn the_balance_and_the_venues_read_ahead_cost_one_wait() {
     assert_eq!(*venue.log.lock().unwrap(), ["open ETH (read ahead: ETH)", "open BTC (read ahead: nothing)"]);
     let r = replies(&s);
     assert!(r.iter().any(|(_, t)| t.starts_with("Long ETH")) && r.iter().any(|(_, t)| t.starts_with("Long BTC")), "{r:?}");
+    let _ = std::fs::remove_file(&claims);
+}
+
+/// Paper execution that notes when each order ran.
+struct Clocked(Paper, std::sync::Mutex<Vec<(String, std::time::Instant)>>);
+
+#[async_trait::async_trait]
+impl Venue for Clocked {
+    fn label(&self) -> &'static str {
+        self.0.label()
+    }
+    fn exchange(&self) -> Exchange {
+        self.0.exchange()
+    }
+    fn spec(&self, m: &Market) -> Result<Spec, String> {
+        self.0.spec(m)
+    }
+    async fn available_usd(&self) -> Result<f64, String> {
+        self.0.available_usd().await
+    }
+    async fn open(&self, m: &Market, side: i8, usd: f64, leverage: u32) -> Result<Fill, String> {
+        self.1.lock().unwrap().push((format!("open {}", m.name()), std::time::Instant::now()));
+        self.0.open(m, side, usd, leverage).await
+    }
+    async fn close(&self, m: &Market) -> Result<Fill, String> {
+        self.1.lock().unwrap().push((format!("close {}", m.name()), std::time::Instant::now()));
+        self.0.close(m).await
+    }
+}
+
+#[tokio::test]
+async fn a_trade_never_waits_for_a_reply() {
+    let claims = temp("tradesfirst");
+    let venue = Arc::new(Clocked(Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(popdex_markets()), prices(), 1_000.0), Default::default()));
+    let (app, s) = rig_with(Some(venue.clone()), 1_000.0, &[ANA], &claims).await;
+    s.lock().unwrap().reply_delay = Duration::from_millis(400);
+    add(&s, 1, ANA, "long eth 20$ 2x", 2);
+    add(&s, 2, ANA, "close eth", 1);
+    assert_eq!(app.poll_once().await, 2);
+    let orders = venue.1.lock().unwrap().clone();
+    assert_eq!(orders.iter().map(|(o, _)| o.as_str()).collect::<Vec<_>>(), ["open ETH", "close ETH"], "in the order posted");
+    let first_reply = s.lock().unwrap().reply_times[0];
+    assert!(orders[1].1 < first_reply, "the close ran before the long's reply reached X");
+    let r = replies(&s);
+    assert!(r[0].1.starts_with("Long ETH") && r[1].1.starts_with("Closed ETH"), "one person's replies stay in order: {r:?}");
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+async fn with_no_trade_waiting_the_workers_help_with_replies() {
+    let claims = temp("replyhelp");
+    let authors = [ANA, "222", "333", "444"];
+    let (app, s) = rig_with(None, 1_000.0, &authors, &claims).await;
+    s.lock().unwrap().reply_delay = Duration::from_millis(300);
+    for (i, a) in authors.iter().enumerate() {
+        add(&s, i as u64 + 1, a, "long btc 20$ 2x", 4 - i as i64);
+    }
+    let t = std::time::Instant::now();
+    assert_eq!(app.poll_once().await, 4);
+    let took = t.elapsed();
+    assert!(took < Duration::from_millis(900), "4 replies of 300 ms in {took:?}: not one after another");
+    assert_eq!(replies(&s).len(), 4);
     let _ = std::fs::remove_file(&claims);
 }
 

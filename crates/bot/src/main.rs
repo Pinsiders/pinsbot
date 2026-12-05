@@ -126,7 +126,7 @@ fn now_secs() -> i64 {
     now_ms() / 1000
 }
 
-/// Sends what a stream reads to its author's queue.
+/// Sends what a stream reads to the trade queue (`lanes.rs`).
 fn dispatcher(app: Arc<App>) -> tokio::sync::mpsc::Sender<MentionRef> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
     tokio::spawn(async move {
@@ -381,7 +381,7 @@ async fn main() -> Result<(), String> {
         // on start only the last BOT_MAX_AGE_SECS are read: nothing older is executed anyway
         since: Mutex::new(Since::Time(now_secs() - cfg.max_age_secs)),
         resume_at_ms: Mutex::new(0),
-        queues: Mutex::new(Default::default()),
+        lanes: Default::default(),
     });
     let shared = Arc::new(Shared {
         app: app.clone(),

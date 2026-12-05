@@ -30,10 +30,21 @@ impl WeightBudget {
     }
 
     pub fn allow(&self, optional: bool, now: Instant) -> std::result::Result<(), Error> {
+        self.wait(optional, now, Duration::ZERO).map(|_| ())
+    }
+
+    /// Whether a call may go: `Ok(None)` now, `Ok(Some(wait))` once PopDEX's throttle ends (a
+    /// required call, when that is within `max`), else an error. Optional calls (the ticker
+    /// poll) give way first, at the soft limit.
+    pub fn wait(&self, optional: bool, now: Instant, max: Duration) -> std::result::Result<Option<Duration>, Error> {
         if let Some(until) = self.blocked_until
             && now < until
         {
-            return Err(Error::RateLimited((until - now).as_secs_f64()));
+            let left = until - now;
+            if !optional && left <= max {
+                return Ok(Some(left));
+            }
+            return Err(Error::RateLimited(left.as_secs_f64()));
         }
         if optional
             && let (Some(used), Some(seen)) = (self.last_used, self.last_seen)
@@ -42,7 +53,7 @@ impl WeightBudget {
         {
             return Err(Error::BudgetSkipped);
         }
-        Ok(())
+        Ok(None)
     }
 
     pub fn observe(&mut self, used: Option<u32>, now: Instant) {
@@ -67,6 +78,19 @@ impl WeightBudget {
 }
 
 pub type SharedBudget = Arc<Mutex<WeightBudget>>;
+
+/// How long a required call (a trade's) waits out PopDEX's throttle before giving up: a burst
+/// of trades queues on the budget instead of being refused.
+pub const REQUIRED_WAIT: Duration = Duration::from_secs(5);
+
+/// Waits until `budget` lets a call go (see [`WeightBudget::wait`]).
+pub(crate) async fn gate(budget: &SharedBudget, optional: bool) -> Result<()> {
+    let wait = budget.lock().expect("budget lock").wait(optional, Instant::now(), REQUIRED_WAIT)?;
+    if let Some(d) = wait {
+        tokio::time::sleep(d).await;
+    }
+    Ok(())
+}
 
 pub fn shared_budget(soft_limit: u32) -> SharedBudget {
     Arc::new(Mutex::new(WeightBudget::new(soft_limit)))
@@ -188,15 +212,17 @@ impl RestClient {
         Self { http, base: base.trim_end_matches('/').to_string(), budget }
     }
 
-    /// Full response body (`code`, `msg`, `data`, paging fields).
+    /// Full response body (`code`, `msg`, `data`, paging fields). A required read refused for
+    /// the rate (429) waits out the throttle and asks once more.
     pub async fn get(&self, path: &str, query: &[(&str, String)], optional: bool) -> Result<Value> {
-        self.budget.lock().expect("budget lock").allow(optional, Instant::now())?;
-        let resp = self.http.get(format!("{}{}", self.base, path)).query(query).send().await?;
-        let status = resp.status();
-        let used = header_u32(resp.headers(), "x-ratelimit-weight-used");
-        let retry = header_u32(resp.headers(), "retry-after").map(f64::from);
-        let now = Instant::now();
-        {
+        let mut asked_again = false;
+        let (status, resp) = loop {
+            gate(&self.budget, optional).await?;
+            let resp = self.http.get(format!("{}{}", self.base, path)).query(query).send().await?;
+            let status = resp.status();
+            let used = header_u32(resp.headers(), "x-ratelimit-weight-used");
+            let retry = header_u32(resp.headers(), "retry-after").map(f64::from);
+            let now = Instant::now();
             let mut b = self.budget.lock().expect("budget lock");
             // The /config/* endpoints report a different counter (observed 300 to 1,160
             // while every other endpoint showed this IP under 15), so they are not used
@@ -205,12 +231,18 @@ impl RestClient {
                 b.observe(used, now);
             }
             if status.as_u16() == 429 {
-                return Err(Error::RateLimited(b.on_throttled(retry, now)));
+                let wait = b.on_throttled(retry, now);
+                if optional || asked_again || wait > REQUIRED_WAIT.as_secs_f64() {
+                    return Err(Error::RateLimited(wait));
+                }
+                asked_again = true;
+                continue;
             }
             if status.as_u16() == 403 {
                 return Err(Error::RateLimited(b.on_throttled(Some(300.0), now)));
             }
-        }
+            break (status, resp);
+        };
         let body: Value = resp.json().await?;
         if !status.is_success() || body.get("code").and_then(|c| c.as_str()) != Some("200") {
             return Err(Error::Api {
@@ -314,5 +346,25 @@ impl RestClient {
 
     pub async fn referral_code(&self, code: &str) -> Result<Value> {
         self.data(&format!("/api/v1/referral/codes/{code}"), &[], true).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_trade_waits_out_a_short_throttle_and_the_ticker_poll_gives_way() {
+        let now = Instant::now();
+        let mut b = WeightBudget::new(700);
+        assert!(matches!(b.wait(false, now, REQUIRED_WAIT), Ok(None)));
+        b.on_throttled(Some(2.0), now);
+        let w = b.wait(false, now, REQUIRED_WAIT).unwrap().expect("a required call waits");
+        assert!(w > Duration::from_millis(1_900) && w <= Duration::from_secs(2), "{w:?}");
+        assert!(matches!(b.wait(true, now, REQUIRED_WAIT), Err(Error::RateLimited(_))), "an optional call never waits");
+        assert!(matches!(b.allow(false, now), Err(Error::RateLimited(_))), "allow still fails at once");
+        b.on_throttled(Some(30.0), now);
+        assert!(matches!(b.wait(false, now, REQUIRED_WAIT), Err(Error::RateLimited(_))), "a long throttle is not waited out");
+        assert!(matches!(b.wait(false, now + Duration::from_secs(31), REQUIRED_WAIT), Ok(None)));
     }
 }

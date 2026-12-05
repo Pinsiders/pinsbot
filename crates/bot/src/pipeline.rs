@@ -7,23 +7,26 @@
 //!
 //! Built for speed:
 //! - Every ready user's venue is already warm (`accounts.rs`): reaching it is one lookup.
-//! - Mentions from different authors run at the same time; one author's commands run in the
-//!   order they were posted (a per-author queue), so `long` then `close` never swap.
+//! - Two queues over all posts and all people (`lanes.rs`): trades first, earliest post
+//!   first, taken by [`WORKERS`] workers as fast as they free up; then replies, by one worker
+//!   of their own, helped by the trade workers only while no trade waits. A trade never waits
+//!   for a reply. One person's commands never run at the same time, so `long` then `close`
+//!   never swap.
 //! - The command is read from the post X delivered. The post is read again by id
 //!   (`GET /2/tweets/:id`) only when that text is not a complete command and may have been
 //!   cut short (a long post delivered without its note text).
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tracing::Instrument;
 
 use crate::accounts::Accounts;
 use crate::command::{Action, parse};
-use crate::mentions::MentionRef;
+use crate::lanes::Lanes;
+use crate::mentions::{MentionRef, snowflake_ms};
 use crate::onboarding::Onboarding;
 use crate::reply::Replier;
 use crate::resolve::{Resolver, Size, sizing};
@@ -47,7 +50,51 @@ pub struct Health {
     pub last_handle_ms: Option<u64>,
 }
 
-type Job = (MentionRef, Option<oneshot::Sender<Option<String>>>);
+/// Workers shared by the two queues, trades before replies (`lanes.rs`); one more only ever
+/// replies. A trade mostly waits on the network (about 0.3 s a PopDEX call), so this many
+/// run at once on a few threads; PopDEX's budget per IP (about 1,200 weight a minute, 10 to
+/// 12 a trade) is the real ceiling, and a trade waits for it rather than failing.
+pub const WORKERS: usize = 32;
+
+/// Who waits for a mention's outcome (the backstop poll and the tests): its reply text when
+/// it was claimed, None when it was skipped.
+type Done = Option<oneshot::Sender<Option<String>>>;
+
+/// A mention waiting for a trade worker.
+pub struct TradeJob {
+    m: MentionRef,
+    done: Done,
+    queued: Instant,
+}
+
+/// An executed mention waiting for its reply.
+pub struct ReplyJob {
+    m: MentionRef,
+    text: String,
+    exclude: Vec<String>,
+    queued: Instant,
+    executed: Instant,
+    waited: Duration,
+    checks: Duration,
+    execute: Duration,
+    fast: bool,
+    done: Done,
+}
+
+/// What the trade step did with a mention.
+enum Traded {
+    /// Not handled (not claimed).
+    Skipped,
+    /// Claimed, with nothing to answer.
+    Silent,
+    /// Executed (or refused with a reason): the reply to send.
+    Done { text: String, exclude: Vec<String>, checks: Duration, execute: Duration, fast: bool },
+}
+
+enum Work {
+    Trade(String, TradeJob),
+    Reply(String, ReplyJob),
+}
 
 pub struct App {
     pub bot_handle: String,
@@ -70,8 +117,8 @@ pub struct App {
     pub since: Mutex<Since>,
     /// After a 429 the poll waits until X's reset time (ms since the epoch).
     pub resume_at_ms: Mutex<i64>,
-    /// One queue per author, each drained by its own task.
-    pub queues: Mutex<HashMap<String, mpsc::UnboundedSender<Job>>>,
+    /// The trade queue and the reply queue, over all posts and all people.
+    pub lanes: Lanes<TradeJob, ReplyJob>,
 }
 
 fn qty_words(q: f64) -> String {
@@ -107,36 +154,131 @@ impl App {
         bot_popdex::ws::now_ms() / 1000
     }
 
-    /// Queues `m` on its author's queue and returns at once. The receiver yields the reply
-    /// text when the mention was claimed, None when it was skipped. Authors nobody linked get
-    /// no queue and no reply.
+    /// Queues `m` for a trade worker, by the time it was posted, and returns at once. The
+    /// receiver yields the reply text once the reply is sent when the mention was claimed,
+    /// None when it was skipped. Authors nobody linked are not queued.
     pub fn dispatch(self: &Arc<Self>, m: MentionRef) -> oneshot::Receiver<Option<String>> {
         let (done, rx) = oneshot::channel();
         if !self.onboarding.allowed(&m.author_id) || (!self.accounts.has_venue(&m.author_id) && self.accounts.users.by_x(&m.author_id).is_none()) {
             let _ = done.send(None);
             return rx;
         }
-        let mut queues = self.queues.lock().expect("queues lock");
-        let tx = queues.entry(m.author_id.clone()).or_insert_with(|| {
-            let (tx, mut jobs) = mpsc::unbounded_channel::<Job>();
-            let app = self.clone();
-            tokio::spawn(async move {
-                while let Some((m, done)) = jobs.recv().await {
-                    let r = app.handle(&m).await;
-                    if let Some(d) = done {
-                        let _ = d.send(r);
-                    }
-                }
-            });
-            tx
+        self.start_workers();
+        let posted = snowflake_ms(&m.id).or(m.created_secs.map(|s| s * 1000)).unwrap_or_else(bot_popdex::ws::now_ms);
+        let author = m.author_id.clone();
+        self.lanes.queues.lock().expect("lanes lock").push_trade(posted, &author, TradeJob { m, done: Some(done), queued: Instant::now() });
+        self.lanes.work.notify_one();
+        rx
+    }
+
+    /// The workers, once: [`WORKERS`] shared by the two queues and one for replies only.
+    fn start_workers(self: &Arc<Self>) {
+        let app = self.clone();
+        self.lanes.started.call_once(move || {
+            for _ in 0..WORKERS {
+                tokio::spawn(app.clone().worker());
+            }
+            tokio::spawn(app.reply_worker());
         });
-        if let Err(mpsc::error::SendError((m, d))) = tx.send((m, Some(done))) {
-            tracing::error!("queue for {} is gone; mention {} not handled", m.author_id, m.id);
-            if let Some(d) = d {
-                let _ = d.send(None);
+    }
+
+    /// A shared worker: the earliest-posted trade it may run, else a reply, else it waits.
+    /// After each reply it looks at the trades again first.
+    async fn worker(self: Arc<Self>) {
+        loop {
+            let next = {
+                let mut q = self.lanes.queues.lock().expect("lanes lock");
+                match q.next_trade() {
+                    Some((author, job)) => Some(Work::Trade(author, job)),
+                    None => q.next_reply().map(|(author, r)| Work::Reply(author, r)),
+                }
+            };
+            match next {
+                Some(Work::Trade(author, job)) => self.run_trade(author, job).await,
+                Some(Work::Reply(author, r)) => self.send_reply(author, r).await,
+                None => self.lanes.work.notified().await,
             }
         }
-        rx
+    }
+
+    /// The reply worker: replies only, whatever the trades are doing.
+    async fn reply_worker(self: Arc<Self>) {
+        loop {
+            let next = self.lanes.queues.lock().expect("lanes lock").next_reply();
+            match next {
+                Some((author, r)) => self.send_reply(author, r).await,
+                None => self.lanes.reply.notified().await,
+            }
+        }
+    }
+
+    /// Runs one trade, then hands its reply to the reply queue: the worker is free at once.
+    async fn run_trade(&self, author: String, job: TradeJob) {
+        let waited = job.queued.elapsed();
+        let traded = self.trade(&job.m).await;
+        // the author's next post may run now
+        self.lanes.queues.lock().expect("lanes lock").trade_done(&author);
+        self.lanes.work.notify_one();
+        match traded {
+            Traded::Skipped => {
+                if let Some(d) = job.done {
+                    let _ = d.send(None);
+                }
+            }
+            Traded::Silent => {
+                if let Some(d) = job.done {
+                    let _ = d.send(Some(String::new()));
+                }
+            }
+            Traded::Done { text, exclude, checks, execute, fast } => {
+                tracing::info!(
+                    "mention {} executed: waited {} ms for a worker, {} ms in all; reply queued",
+                    job.m.id,
+                    waited.as_millis(),
+                    (checks + execute).as_millis()
+                );
+                let r = ReplyJob { m: job.m, text, exclude, queued: job.queued, executed: Instant::now(), waited, checks, execute, fast, done: job.done };
+                self.lanes.queues.lock().expect("lanes lock").push_reply(&author, r);
+                self.lanes.reply.notify_one();
+                self.lanes.work.notify_one();
+            }
+        }
+    }
+
+    /// Sends one reply and reports the mention's times end to end.
+    async fn send_reply(&self, author: String, r: ReplyJob) {
+        let waited_for_reply = r.executed.elapsed();
+        let sending = Instant::now();
+        match self.replier.reply(&r.m.id, &r.text, &r.exclude).await {
+            Ok(Some(id)) => tracing::info!("replied to {} with {id}", r.m.id),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("reply to {} failed: {e}", r.m.id),
+        }
+        let reply = sending.elapsed();
+        // the author's next reply may go now
+        self.lanes.queues.lock().expect("lanes lock").reply_done(&author);
+        self.lanes.reply.notify_one();
+        self.lanes.work.notify_one();
+        let total = r.queued.elapsed();
+        tracing::info!(
+            "mention {} handled in {} ms (queued {} ms, checks {} ms, execute {} ms, reply queued {} ms, reply {} ms{})",
+            r.m.id,
+            total.as_millis(),
+            r.waited.as_millis(),
+            r.checks.as_millis(),
+            r.execute.as_millis(),
+            waited_for_reply.as_millis(),
+            reply.as_millis(),
+            if r.fast { "" } else { ", post read by id" }
+        );
+        {
+            let mut h = self.health.lock().expect("health lock");
+            h.handled += 1;
+            h.last_handle_ms = Some(total.as_millis() as u64);
+        }
+        if let Some(d) = r.done {
+            let _ = d.send(Some(r.text));
+        }
     }
 
     /// One backstop poll: read the mentions newer than the cursor, dispatch each, wait for
@@ -206,48 +348,48 @@ impl App {
         Ok(n)
     }
 
-    /// Handles one mention end to end. Returns the reply text when the mention was claimed
-    /// (it is then never handled again), None when it was skipped.
-    pub async fn handle(&self, m: &MentionRef) -> Option<String> {
+    /// The trade step of one mention: checks, claim, execute. The reply is sent by the reply
+    /// queue. A claimed mention is never handled again.
+    async fn trade(&self, m: &MentionRef) -> Traded {
         let started = Instant::now();
         let own = self.bot_user_id == m.author_id || (!m.author_handle.is_empty() && m.author_handle.eq_ignore_ascii_case(&self.bot_handle));
         // reposts, quote posts and edited versions are never commands (an edit has a new id,
         // so trading it would trade the same command twice)
         if own || m.repost || m.quote || m.edited {
-            return None;
+            return Traded::Skipped;
         }
         // a blocked user gets nothing at all (they are out of the stream rules too)
         let user = self.accounts.users.by_x(&m.author_id);
         if user.as_ref().is_some_and(|u| u.is_blocked()) {
-            return None;
+            return Traded::Skipped;
         }
         let parsed = parse(&m.text, self.accounts.catalog());
         let linked = self.onboarding.allowed(&m.author_id) && (self.accounts.has_venue(&m.author_id) || user.is_some());
         // A turbo try the bot cannot read: no reply, and a strike; the second one blocks.
         if let Some(why) = &parsed.mistake {
             if linked && !m.created_secs.is_some_and(|c| Self::now_secs() - c > self.max_age_secs) {
-                return self.strike(m, why);
+                return self.strike(m, why).map_or(Traded::Skipped, |_| Traded::Silent);
             }
-            return None;
+            return Traded::Skipped;
         }
         // Anything that is not a trade (or a try at one), and any post naming two exchanges,
         // get no reply, no second read and no model call. They are not claimed either, so a
         // full-text copy from another source can still be handled.
         if !parsed.is_trade() {
             tracing::info!("mention {} is not a trade; no reply", m.id);
-            return None;
+            return Traded::Skipped;
         }
         // Only linked X accounts still on the allowlist trade, each on its own account; the
         // rest get no reply.
         if !linked {
-            return None;
+            return Traded::Skipped;
         }
         match self.claims.lock().expect("claims lock").claim(&m.id) {
             Ok(true) => {}
-            Ok(false) => return None,
+            Ok(false) => return Traded::Skipped,
             Err(e) => {
                 tracing::error!("could not record mention {}: {e}; not executing it", m.id);
-                return None;
+                return Traded::Skipped;
             }
         }
 
@@ -263,7 +405,7 @@ impl App {
                 Ok(Ok(p)) if p.author_id == m.author_id => (p.text, m.created_secs.or(p.created_secs), true),
                 Ok(Ok(p)) => {
                     tracing::warn!("mention {}: X now gives author {} instead of {}; not executing", m.id, p.author_id, m.author_id);
-                    return Some(String::new());
+                    return Traded::Silent;
                 }
                 Ok(Err(e)) => {
                     tracing::warn!("mention {}: could not read the post ({e}); using the delivered text", m.id);
@@ -281,44 +423,26 @@ impl App {
             let full = parse(&text, self.accounts.catalog());
             if full.exchange_conflict || full.mistake.is_some() || !full.is_trade() {
                 tracing::info!("mention {} is not a command in full; no reply", m.id);
-                return Some(String::new());
+                return Traded::Silent;
             }
             // the whole balance only on the whole post: a cut-short text may have lost its amount
             if !whole && full.whole_balance() {
                 tracing::info!("mention {} opens with the whole balance but its full text could not be read; not executing", m.id);
-                return Some(String::new());
+                return Traded::Silent;
             }
         }
         if created.is_some_and(|c| Self::now_secs() - c > self.max_age_secs) {
             tracing::info!("mention {} is older than {} s; not executing", m.id, self.max_age_secs);
-            return Some(String::new());
+            return Traded::Silent;
         }
 
         // a linked account that cannot trade on the venue it asked for gets the reason
-        let ready = started.elapsed();
+        let checks = started.elapsed();
         // the venue's own timing lines carry the post's id through this span
-        let reply = self.execute(&m.author_id, &text).instrument(tracing::info_span!("mention", id = %m.id)).await;
-        let executed = started.elapsed();
+        let text = self.execute(&m.author_id, &text).instrument(tracing::info_span!("mention", id = %m.id)).await;
+        let execute = started.elapsed() - checks;
         let exclude: Vec<String> = m.others.iter().filter(|id| **id != self.bot_user_id).cloned().collect();
-        match self.replier.reply(&m.id, &reply, &exclude).await {
-            Ok(Some(id)) => tracing::info!("replied to {} with {id}", m.id),
-            Ok(None) => {}
-            Err(e) => tracing::warn!("reply to {} failed: {e}", m.id),
-        }
-        let total = started.elapsed();
-        tracing::info!(
-            "mention {} handled in {} ms (checks {} ms, execute {} ms, reply {} ms{})",
-            m.id,
-            total.as_millis(),
-            ready.as_millis(),
-            (executed - ready).as_millis(),
-            (total - executed).as_millis(),
-            if fast { "" } else { ", post read by id" }
-        );
-        let mut h = self.health.lock().expect("health lock");
-        h.handled += 1;
-        h.last_handle_ms = Some(total.as_millis() as u64);
-        Some(reply)
+        Traded::Done { text, exclude, checks, execute, fast }
     }
 
     /// Records a strike for a command the bot could not read, once per post (the claim log

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::abi::{IMegaPop, IReferral, MegaPopEpochInfo, PoolTokenAmountView};
 use crate::config::{Network, precompile};
 use crate::error::{Error, Result};
-use crate::rest::{SharedBudget, header_u32, http_client};
+use crate::rest::{REQUIRED_WAIT, SharedBudget, gate, header_u32, http_client};
 
 /// Sending is locked unless `BOT_ALLOW_SEND` equals the network's name ("testnet"
 /// or "mainnet"). The owner's rule: nothing is sent without an explicit go.
@@ -67,19 +67,30 @@ impl RpcClient {
         Ok(Self { http, url: network.rpc_url().to_string(), budget, gate })
     }
 
+    /// One JSON-RPC call. Every call waits out PopDEX's throttle first (`rest::gate`); a read
+    /// refused for the rate (429) asks once more, a send never does (a second send could
+    /// place the order twice).
     async fn call_raw(&self, method: &str, params: Value) -> Result<(Value, reqwest::header::HeaderMap)> {
-        self.budget.lock().expect("budget lock").allow(false, Instant::now())?;
-        let resp = self.http.post(&self.url).json(&json!({"jsonrpc": "2.0", "id": "1", "method": method, "params": params})).send().await?;
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let now = Instant::now();
-        {
+        let may_ask_again = method != "eth_sendRawTransaction";
+        let mut asked_again = false;
+        let (resp, headers) = loop {
+            gate(&self.budget, false).await?;
+            let resp = self.http.post(&self.url).json(&json!({"jsonrpc": "2.0", "id": "1", "method": method, "params": params})).send().await?;
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let now = Instant::now();
             let mut b = self.budget.lock().expect("budget lock");
             b.observe(header_u32(&headers, "x-ratelimit-weight-used"), now);
             if status.as_u16() == 429 {
-                return Err(Error::RateLimited(b.on_throttled(header_u32(&headers, "retry-after").map(f64::from), now)));
+                let wait = b.on_throttled(header_u32(&headers, "retry-after").map(f64::from), now);
+                if !may_ask_again || asked_again || wait > REQUIRED_WAIT.as_secs_f64() {
+                    return Err(Error::RateLimited(wait));
+                }
+                asked_again = true;
+                continue;
             }
-        }
+            break (resp, headers);
+        };
         let body: Value = resp.json().await?;
         if let Some(e) = body.get("error") {
             return Err(Error::Rpc {

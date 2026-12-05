@@ -52,7 +52,8 @@ every market and code.
 ## Layout
 
 - `crates/bot`: the bot and the site's API. Trade path: `filtered.rs` (stream rules) ->
-  `pipeline.rs` -> `command.rs` + `codes.rs` (parse) -> `resolve.rs` (intent, sizing) ->
+  `pipeline.rs` + `lanes.rs` (one trade queue, then one reply queue, for all posts) ->
+  `command.rs` + `codes.rs` (parse) -> `resolve.rs` (intent, sizing) ->
   `accounts.rs` -> `venues/popdex.rs` (live) or `venues/paper.rs` -> `reply.rs`/`xapi.rs`.
   Users in `users.rs` (redb), onboarding in `onboarding.rs`, `web.rs`, `siwe.rs`, `xlogin.rs`.
 - `crates/popdex`: PopDEX client (calls, signing, REST, RPC, receipts).

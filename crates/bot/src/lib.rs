@@ -23,6 +23,7 @@ pub mod command;
 pub mod config;
 pub mod crypto;
 pub mod filtered;
+pub mod lanes;
 pub mod markets;
 pub mod mentions;
 pub mod oauth1;
