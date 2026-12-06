@@ -105,7 +105,12 @@ agent they approved in the app (https://app.pinsider.bot). README.md has the who
   landing is `app/(site)/` and `components/landing/` (light root). The app is `app/(app)/`
   (dark root) with `components/setup/Setup.tsx` (set up, `/app`) and
   `components/guide/Guide.tsx` (the guide, `/app/guide`). Brand images come from
-  `scripts/brand-images.mjs`.
+  `scripts/brand-images.mjs`. The landing's footer links two documents: the litepaper
+  (`apps/web/public/lite.pdf`, a copy of `docs/PINS-Litepaper.pdf`; copy it again when the
+  litepaper changes) and the pitch deck at `/deck.pdf`, which gives the litepaper until the
+  deck exists (a redirect in `next.config.mjs`; the owner's call on 2026-12-07). The landing's
+  lengths are in rem, with the root a tenth smaller from 761px up (`landing.css`, "the scale"):
+  the owner liked the page at 90% zoom on a 13-inch MacBook.
 - `deploy/k3s`: production on the Pinsider server's k3s, behind its Traefik ingress (README,
   "On the Pinsider server", "CI/CD", "Versioning"). Pushes to main deploy through
   `.github/workflows/ci-cd.yml`; never start the repo's Caddy there (k3s owns 80 and 443 for the

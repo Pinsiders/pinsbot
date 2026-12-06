@@ -10,7 +10,7 @@
 // as you scroll.
 
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, ArrowUpRight } from 'lucide-react';
+import { ArrowRight, ArrowUpRight, Download } from 'lucide-react';
 
 import { api, type Codes, type SiteConfig } from '@/lib/api';
 import { DEMO_BALANCE, FILL_MS, REST_MS, fillResting, read, respond, priceWords, qtyWords, withCommas, type Demo, type Part, type Reading, type Reply } from '@/lib/command';
@@ -651,6 +651,15 @@ export function Landing() {
             </a>
             <a href={appUrl()}>Set up</a>
             <a href={appUrl('/guide')}>Guide</a>
+            {/* documents, downloaded as they are: `public/lite.pdf` is a copy of `docs/PINS-Litepaper.pdf`
+                (copy it again when the litepaper changes). The pitch deck is not made yet, so its address
+                gives the litepaper until it is (next.config.mjs, redirects) */}
+            <a href="/lite.pdf" download="PINS-litepaper.pdf" type="application/pdf">
+              Litepaper <Download size={13} strokeWidth={2.4} aria-hidden />
+            </a>
+            <a href="/deck.pdf" download="PINS-litepaper.pdf" type="application/pdf">
+              Pitch deck <Download size={13} strokeWidth={2.4} aria-hidden />
+            </a>
             <a href="https://x.com/pinsiderorg" target="_blank" rel="noopener noreferrer">
               Pinsider on X <ArrowUpRight size={13} strokeWidth={2.4} aria-hidden />
             </a>

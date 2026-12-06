@@ -56,12 +56,15 @@ const config = {
   },
   async redirects() {
     // the landing's addresses hand /app over to the app's own; locally /app is the app itself
-    return SITE_HOSTS.map((host) => ({
+    const app = SITE_HOSTS.map((host) => ({
       source: '/app/:path*',
       destination: `https://${APP_HOST}/:path*`,
       permanent: false,
       has: [{ type: 'host', value: host }],
     }));
+    // the pitch deck is not made yet: until it is, its address gives the litepaper (the owner's
+    // call, 2026-12-07). Redirects come before the site's own files, so the deck's file replaces this
+    return [...app, { source: '/deck.pdf', destination: '/lite.pdf', permanent: false }];
   },
   async headers() {
     return [
