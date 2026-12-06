@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PINS Litepaper</title>
+<style>
+  @page { size: A4; margin: 0; }
+  :root {
+    --bg: #09090d;
+    --card: rgba(255, 255, 255, 0.035);
+    --line: rgba(255, 255, 255, 0.09);
+    --text: #ececf3;
+    --soft: #c9c9d6;
+    --muted: #8d8da3;
+    --dim: #5d5d72;
+    --violet: #a78bfa;
+    --violet2: #7c3aed;
+    --green: #34d399;
+    --sans: -apple-system, "SF Pro Display", "Helvetica Neue", Helvetica, Arial, sans-serif;
+    --mono: "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: var(--bg); }
+  body { font-family: var(--sans); color: var(--text); -webkit-print-color-adjust: exact; print-color-adjust: exact; font-size: 10pt; line-height: 1.55; }
+  .page { width: 210mm; height: 297mm; padding: 15mm 18mm 13mm; position: relative; overflow: hidden; break-after: page; background: var(--bg); display: flex; flex-direction: column; }
+  .page:last-child { break-after: auto; }
+  .orb { position: absolute; border-radius: 50%; pointer-events: none; }
+  .orb.a { width: 150mm; height: 150mm; right: -60mm; top: -70mm; background: radial-gradient(circle, rgba(124, 58, 237, 0.3), rgba(124, 58, 237, 0) 65%); }
+  .orb.b { width: 120mm; height: 120mm; left: -55mm; bottom: -60mm; background: radial-gradient(circle, rgba(167, 139, 250, 0.14), rgba(167, 139, 250, 0) 65%); }
+  .content { position: relative; z-index: 1; display: flex; flex-direction: column; flex: 1; }
+
+  .top { display: flex; justify-content: space-between; align-items: center; font-size: 8pt; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); }
+  .mark { font-weight: 800; letter-spacing: 0.06em; color: var(--text); font-size: 11pt; display: flex; align-items: center; gap: 7px; }
+  .mark i { width: 8px; height: 8px; border-radius: 50%; background: var(--violet); box-shadow: 0 0 12px var(--violet); display: inline-block; }
+  .foot { margin-top: auto; display: flex; justify-content: space-between; font-size: 7.4pt; color: var(--dim); letter-spacing: 0.08em; text-transform: uppercase; }
+
+  .eyebrow { font-size: 7.8pt; letter-spacing: 0.18em; text-transform: uppercase; color: var(--violet); font-weight: 600; margin-bottom: 8px; }
+  h1 { font-size: 44pt; line-height: 1.0; letter-spacing: -0.035em; font-weight: 800; }
+  h1 span { color: var(--dim); }
+  h2 { font-size: 21pt; letter-spacing: -0.02em; font-weight: 750; line-height: 1.15; }
+  h2 span { color: var(--muted); font-weight: 600; }
+  h3 { font-size: 10.6pt; font-weight: 700; margin-bottom: 3px; }
+  p { color: var(--muted); }
+  .lead { font-size: 11.6pt; line-height: 1.55; color: #b9b9ca; max-width: 150mm; }
+  code { font-family: var(--mono); color: var(--violet); white-space: nowrap; }
+  b { color: var(--text); font-weight: 650; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
+  .block { margin-top: 27mm; }
+  .first { margin-top: 18mm; }
+
+  .cols { display: grid; gap: 22px; margin-top: 8mm; }
+  .c2 { grid-template-columns: 1fr 1fr; }
+  .c3 { grid-template-columns: repeat(3, 1fr); }
+  .c4 { grid-template-columns: repeat(4, 1fr); }
+  .col { border-top: 1px solid var(--line); padding-top: 11px; }
+  .col .n { font-family: var(--mono); font-size: 8pt; color: var(--violet); margin-bottom: 4px; }
+  .col p { font-size: 9.2pt; line-height: 1.5; }
+
+  /* ---------- an X thread, dark mode ---------- */
+  .x { background: #000; border: 1px solid #2f3336; border-radius: 16px; padding: 12px 16px 2px; }
+  .tw { display: grid; grid-template-columns: 40px 1fr; column-gap: 12px; position: relative; padding-bottom: 10px; }
+  .tw + .tw { padding-top: 2px; }
+  .tw .rail { position: absolute; left: 19px; top: 46px; bottom: -2px; width: 2px; background: #333639; border-radius: 1px; }
+  .av { width: 40px; height: 40px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 13pt; color: #fff; }
+  .av.k { background: linear-gradient(135deg, #f59e0b, #ef4444); }
+  .av.u { background: linear-gradient(135deg, #22d3ee, #3b82f6); }
+  .av.p { background: radial-gradient(circle at 50% 50%, #c4b5fd 0, #c4b5fd 16%, #7c3aed 17%, #4c1d95 100%); }
+  .hd { display: flex; align-items: center; gap: 4px; font-size: 10.6pt; line-height: 1.25; white-space: nowrap; }
+  .nm { font-weight: 700; color: #e7e9ea; }
+  .hn, .dt { color: #71767b; }
+  .badge { width: 15px; height: 15px; display: inline-block; }
+  .auto { display: flex; align-items: center; gap: 4px; color: #71767b; font-size: 9pt; margin-top: 1px; }
+  .auto svg { width: 13px; height: 13px; }
+  .rto { color: #71767b; font-size: 10pt; margin-top: 2px; }
+  .rto span { color: #1d9bf0; }
+  .tx { color: #e7e9ea; font-size: 10.9pt; line-height: 1.38; margin-top: 3px; }
+  .tx .at { color: #1d9bf0; }
+  .acts { display: flex; justify-content: space-between; margin-top: 8px; max-width: 125mm; color: #71767b; font-size: 8.8pt; }
+  .acts span { display: flex; align-items: center; gap: 6px; }
+  .acts svg { width: 15px; height: 15px; fill: none; stroke: #71767b; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px; margin-top: 11mm; }
+  .stat { border-top: 1px solid var(--line); padding-top: 10px; }
+  .stat .v { font-size: 27pt; font-weight: 800; letter-spacing: -0.03em; line-height: 1.05; }
+  .stat .v em { font-style: normal; color: var(--violet); font-size: 15pt; }
+  .stat .l { font-size: 8.6pt; color: var(--muted); margin-top: 4px; }
+
+  /* turbo grammar */
+  .grammar { padding: 26px 28px 22px; margin-top: 9mm; }
+  .anatomy { display: flex; gap: 14px; align-items: flex-end; }
+  .seg { text-align: center; }
+  .seg .t { font-family: var(--mono); font-size: 30pt; font-weight: 700; padding: 6px 18px; border-radius: 12px; line-height: 1.2; }
+  .seg .k { font-size: 7.4pt; color: var(--muted); margin-top: 7px; text-transform: uppercase; letter-spacing: 0.1em; }
+  .s1 .t { color: var(--green); background: rgba(52, 211, 153, 0.1); }
+  .s2 .t { color: #fbbf24; background: rgba(251, 191, 36, 0.1); }
+  .s3 .t { color: var(--violet); background: rgba(167, 139, 250, 0.12); }
+  .s4 .t { color: #60a5fa; background: rgba(96, 165, 250, 0.1); }
+  .grammar .note { display: flex; justify-content: space-between; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 9.2pt; color: var(--muted); }
+
+  /* codes */
+  .tag { padding: 22px 22px 20px; }
+  .tag .head { display: flex; justify-content: space-between; align-items: baseline; }
+  .tag .head span { font-size: 8pt; color: var(--dim); letter-spacing: 0.1em; text-transform: uppercase; }
+  .tag p { font-size: 9.2pt; margin-top: 2px; }
+  .chips { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin-top: 14px; }
+  .chip { display: flex; align-items: baseline; gap: 8px; padding: 9px 12px; border-radius: 9px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--line); font-size: 9.6pt; color: var(--soft); white-space: nowrap; }
+  .chip code { font-weight: 700; font-size: 10.4pt; }
+  .more { margin-top: 12px; font-size: 8.8pt; color: var(--muted); }
+  .more b { color: var(--violet); }
+
+  .nums { display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px; margin-top: 8mm; }
+
+  /* speed */
+  .speed { padding: 18px 20px; margin-top: 8mm; }
+  .bar { display: grid; grid-template-columns: 36mm 1fr 20mm; align-items: center; gap: 14px; font-size: 9.4pt; color: var(--soft); }
+  .bar + .bar { margin-top: 12px; }
+  .track { height: 10px; border-radius: 5px; background: rgba(255, 255, 255, 0.05); overflow: hidden; }
+  .fill { height: 100%; border-radius: 5px; background: rgba(255, 255, 255, 0.22); }
+  .fill.v { background: linear-gradient(90deg, var(--violet2), var(--violet)); }
+  .bar .t { text-align: right; font-weight: 700; color: var(--text); }
+  .bar .t.v { color: var(--violet); }
+
+  .cta { margin-top: auto; margin-bottom: 9mm; padding: 18px 22px; display: flex; justify-content: space-between; align-items: center; background: linear-gradient(120deg, rgba(124, 58, 237, 0.28), rgba(124, 58, 237, 0.06)); border-color: rgba(167, 139, 250, 0.35); }
+  .cta h3 { font-size: 14pt; }
+  .cta p { font-size: 9pt; }
+  .cta code { font-size: 11pt; color: #fff; background: rgba(9, 9, 13, 0.55); padding: 8px 13px; border-radius: 8px; border: 1px solid rgba(167, 139, 250, 0.35); }
+</style>
+</head>
+<body>
+
+<!-- the icons of the X thread -->
+<svg width="0" height="0" style="position: absolute">
+  <defs>
+    <symbol id="i-reply" viewBox="0 0 24 24"><path d="M4.5 5.5h15a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5H10l-4.5 3.5V17h-1A1.5 1.5 0 0 1 3 15.5V7a1.5 1.5 0 0 1 1.5-1.5z"/></symbol>
+    <symbol id="i-repost" viewBox="0 0 24 24"><path d="M4 11V8.5A2.5 2.5 0 0 1 6.5 6H18"/><path d="M15 3l3 3-3 3"/><path d="M20 13v2.5a2.5 2.5 0 0 1-2.5 2.5H6"/><path d="M9 21l-3-3 3-3"/></symbol>
+    <symbol id="i-like" viewBox="0 0 24 24"><path d="M12 20s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7a4.3 4.3 0 0 1 7.5 2.8C19.5 15.4 12 20 12 20z"/></symbol>
+    <symbol id="i-views" viewBox="0 0 24 24"><path d="M5 20v-7"/><path d="M10 20V5"/><path d="M15 20v-9"/><path d="M20 20V9"/></symbol>
+    <symbol id="i-mark" viewBox="0 0 24 24"><path d="M6.5 3.5h11v17l-5.5-4-5.5 4z"/></symbol>
+    <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 15V3.5"/><path d="M7.5 8L12 3.5 16.5 8"/><path d="M4.5 14.5v4A2 2 0 0 0 6.5 20.5h11a2 2 0 0 0 2-2v-4"/></symbol>
+  </defs>
+</svg>
+
+<!-- ========================== 1. cover ========================== -->
+<section class="page">
+  <div class="orb a"></div><div class="orb b"></div>
+  <div class="content">
+    <div class="top"><div class="mark"><i></i>PINS</div><div>Litepaper · December 2026</div></div>
+
+    <div style="margin-top: 16mm">
+      <div class="eyebrow">Trading on X, settled on PopDEX</div>
+      <h1>Trade the tweet.<br><span>Right where you read it.</span></h1>
+      <p class="lead" style="margin-top: 7mm">Reply to any post with a command for <b>@pinsbot</b>. PINS trades on <b>your own PopDEX account</b> and replies with the fill, in seconds.</p>
+    </div>
+
+    <div class="x" style="margin-top: 10mm">
+      <div class="tw">
+        <div class="av k">K</div><div class="rail"></div>
+        <div>
+          <div class="hd"><span class="nm">Kai Markets</span>
+            <svg class="badge" viewBox="0 0 24 24"><path fill="#1d9bf0" d="M12 1.6l2.5 1.8 3.1-.1 1 2.9 2.5 1.9-.9 3 .9 2.9-2.5 1.9-1 2.9-3.1-.1L12 22.4l-2.5-1.8-3.1.1-1-2.9-2.5-1.9.9-2.9-.9-3 2.5-1.9 1-2.9 3.1.1z"/><path d="M8.2 12.3l2.6 2.6 5-5.4" stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="hn">@kaimarkets</span><span class="dt">· 2m</span></div>
+          <div class="tx">BTC just reclaimed the range high. This leg is not done. 🚀</div>
+          <div class="acts">
+            <span><svg><use href="#i-reply"/></svg>214</span><span><svg><use href="#i-repost"/></svg>1.2K</span><span><svg><use href="#i-like"/></svg>4.8K</span><span><svg><use href="#i-views"/></svg>312K</span><span><svg><use href="#i-mark"/></svg><svg><use href="#i-share"/></svg></span>
+          </div>
+        </div>
+      </div>
+      <div class="tw">
+        <div class="av u">A</div><div class="rail"></div>
+        <div>
+          <div class="hd"><span class="nm">Ana</span><span class="hn">@ana_trades</span><span class="dt">· 1m</span></div>
+          <div class="rto">Replying to <span>@kaimarkets</span></div>
+          <div class="tx"><span class="at">@pinsbot</span> l10b50</div>
+          <div class="acts">
+            <span><svg><use href="#i-reply"/></svg>1</span><span><svg><use href="#i-repost"/></svg></span><span><svg><use href="#i-like"/></svg>6</span><span><svg><use href="#i-views"/></svg>184</span><span><svg><use href="#i-mark"/></svg><svg><use href="#i-share"/></svg></span>
+          </div>
+        </div>
+      </div>
+      <div class="tw">
+        <div class="av p"></div>
+        <div>
+          <div class="hd"><span class="nm">PINS</span><span class="hn">@pinsbot</span><span class="dt">· 1m</span></div>
+          <div class="auto"><svg viewBox="0 0 24 24" fill="none" stroke="#71767b" stroke-width="1.8" stroke-linecap="round"><rect x="5" y="8" width="14" height="11" rx="3"/><path d="M12 4v4M9.5 13h.01M14.5 13h.01"/></svg>Automated by @pinsiderorg</div>
+          <div class="rto">Replying to <span>@ana_trades</span></div>
+          <div class="tx">🟢 Long BTC · 10x<br>💵 Size: $50.00<br>🎯 Bought 0.0011 BTC at 61,240.00<br>⚡ Post to fill: 4.80 s<br>🏦 PopDEX</div>
+          <div class="acts">
+            <span><svg><use href="#i-reply"/></svg></span><span><svg><use href="#i-repost"/></svg>2</span><span><svg><use href="#i-like"/></svg>11</span><span><svg><use href="#i-views"/></svg>402</span><span><svg><use href="#i-mark"/></svg><svg><use href="#i-share"/></svg></span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="stats">
+      <div class="stat"><div class="v">≈5<em> s</em></div><div class="l">from post to fill</div></div>
+      <div class="stat"><div class="v">100<em>+</em></div><div class="l">PopDEX markets</div></div>
+      <div class="stat"><div class="v">0</div><div class="l">custody: funds stay in your account</div></div>
+    </div>
+
+    <div class="foot"><div>pinsider.bot · @pinsbot</div><div>01</div></div>
+  </div>
+</section>
+
+<!-- ========================== 2. how it works, commands ========================== -->
+<section class="page">
+  <div class="orb a" style="opacity: 0.6"></div>
+  <div class="content">
+    <div class="top"><div class="mark"><i></i>PINS</div><div>How it works</div></div>
+
+    <div class="first">
+      <div class="eyebrow">How it works</div>
+      <h2>Set up once. <span>Then just post.</span></h2>
+    </div>
+    <div class="cols c4">
+      <div class="col"><div class="n">01</div><h3>Connect</h3><p>Your wallet and your X account.</p></div>
+      <div class="col"><div class="n">02</div><h3>Approve</h3><p>A trade-only agent. It can never withdraw.</p></div>
+      <div class="col"><div class="n">03</div><h3>Post</h3><p>Reply to any post with a command.</p></div>
+      <div class="col"><div class="n">04</div><h3>Filled</h3><p>PINS replies with the fill.</p></div>
+    </div>
+
+    <div class="block">
+      <div class="eyebrow">Turbo syntax</div>
+      <h2>One token. <span>Four parts.</span></h2>
+    </div>
+    <div class="card grammar">
+      <div class="anatomy">
+        <div class="seg s1"><div class="t">l</div><div class="k">side</div></div>
+        <div class="seg s2"><div class="t">10</div><div class="k">leverage</div></div>
+        <div class="seg s3"><div class="t">b</div><div class="k">market code</div></div>
+        <div class="seg s4"><div class="t">50</div><div class="k">amount in $</div></div>
+      </div>
+      <div class="note"><span><code>l</code> long, <code>s</code> short. Leverage and amount are optional.</span><span><code>c</code> and a code closes: <code>cb</code></span></div>
+    </div>
+
+    <div class="cols c2" style="margin-top: 16mm">
+      <div class="col"><h3>Long form</h3><p>Plain words, in any order: <code>long btc 50$ 10x</code></p></div>
+      <div class="col"><h3>Limit orders</h3><p>Add a price: <code>long btc 500$ limit 60k</code></p></div>
+    </div>
+
+    <div class="foot"><div>pinsider.bot · @pinsbot</div><div>02</div></div>
+  </div>
+</section>
+
+<!-- ========================== 3. codes, market making ========================== -->
+<section class="page">
+  <div class="orb a" style="opacity: 0.6"></div><div class="orb b"></div>
+  <div class="content">
+    <div class="top"><div class="mark"><i></i>PINS</div><div>Markets</div></div>
+
+    <div class="first">
+      <div class="eyebrow">Market codes</div>
+      <h2>One letter for crypto. <span>Two for TradFi.</span></h2>
+    </div>
+    <div class="cols c2" style="gap: 14px">
+      <div class="card tag">
+        <div class="head"><h3>CTC</h3><span>Crypto Tag Code</span></div>
+        <p>The first letter of a well-known coin.</p>
+        <div class="chips">
+          <div class="chip"><code>b</code>BTC</div><div class="chip"><code>e</code>ETH</div><div class="chip"><code>s</code>SOL</div>
+          <div class="chip"><code>x</code>XRP</div><div class="chip"><code>d</code>DOGE</div><div class="chip"><code>h</code>HYPE</div>
+        </div>
+        <div class="more"><b>+10 more</b> on pinsider.bot</div>
+      </div>
+      <div class="card tag">
+        <div class="head"><h3>TTC</h3><span>TradFi Tag Code</span></div>
+        <p>The first and last letter of its ticker.</p>
+        <div class="chips">
+          <div class="chip"><code>na</code>NVDA</div><div class="chip"><code>ta</code>TSLA</div><div class="chip"><code>al</code>AAPL</div>
+          <div class="chip"><code>sy</code>S&amp;P 500</div><div class="chip"><code>gd</code>Gold</div><div class="chip"><code>qq</code>Nasdaq</div>
+        </div>
+        <div class="more"><b>+37 more</b> on pinsider.bot</div>
+      </div>
+    </div>
+
+    <div class="block">
+      <div class="eyebrow">Market making</div>
+      <h2>make start. <span>Until you say stop.</span></h2>
+    </div>
+    <div class="cols c3">
+      <div class="col"><h3>Maker only</h3><p>Small orders at the bid and the ask, from your own account.</p></div>
+      <div class="col"><h3>Least risk</h3><p>$100 orders, one held at most, never for long.</p></div>
+      <div class="col"><h3>Low fee</h3><p>0.002% per fill. <code>make stop</code> ends it.</p></div>
+    </div>
+    <div class="nums">
+      <div class="stat"><div class="v">13<em>+ h</em></div><div class="l">live run on testnet, no errors</div></div>
+      <div class="stat"><div class="v">1,324</div><div class="l">fills</div></div>
+      <div class="stat"><div class="v">$125<em>K</em></div><div class="l">traded</div></div>
+    </div>
+
+    <div class="foot"><div>pinsider.bot · @pinsbot</div><div>03</div></div>
+  </div>
+</section>
+
+<!-- ========================== 4. speed, roadmap, start ========================== -->
+<section class="page">
+  <div class="orb a" style="opacity: 0.7"></div><div class="orb b"></div>
+  <div class="content">
+    <div class="top"><div class="mark"><i></i>PINS</div><div>What comes next</div></div>
+
+    <div class="first">
+      <div class="eyebrow">Speed</div>
+      <h2>About 5 seconds today. <span>About 1 with Powerstream.</span></h2>
+    </div>
+    <div class="card speed">
+      <div class="bar"><div>Today</div><div class="track"><div class="fill" style="width: 100%"></div></div><div class="t">≈5 s</div></div>
+      <div class="bar"><div>With X Powerstream</div><div class="track"><div class="fill v" style="width: 22%"></div></div><div class="t v">≈1 s</div></div>
+    </div>
+
+    <div class="block">
+      <div class="eyebrow">Roadmap</div>
+      <h2>Next.</h2>
+    </div>
+    <div class="cols c3">
+      <div class="col"><h3>Stop loss, take profit</h3><p>In turbo and the long form.</p></div>
+      <div class="col"><h3>Copy trading on X</h3><p>Follow a trader's posted trades, your way.</p></div>
+      <div class="col"><h3>Mainnet</h3><p>Real time, with X Powerstream.</p></div>
+    </div>
+
+    <div class="block">
+      <div class="eyebrow">Fees</div>
+    </div>
+    <div class="cols c3" style="margin-top: 2mm">
+      <div class="stat"><div class="v">0.1<em>%</em></div><div class="l">per trade</div></div>
+      <div class="stat"><div class="v">0.002<em>%</em></div><div class="l">market making</div></div>
+      <div class="stat"><div class="v">$15</div><div class="l">smallest trade</div></div>
+    </div>
+
+    <div class="card cta">
+      <div><h3>Get started</h3><p>pinsider.bot</p></div>
+      <code>@pinsbot long btc 50$ 10x</code>
+    </div>
+
+    <div class="foot"><div>pinsider.bot · @pinsbot</div><div>04</div></div>
+  </div>
+</section>
+
+</body>
+</html>
