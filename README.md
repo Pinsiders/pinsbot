@@ -143,6 +143,8 @@ Code:
   PINS does, the template, setup, commands with the code tables (served by the server from
   the parser's own table), and a FAQ. It proxies `/api` to the Rust server.
 - `docs/market-codes.md`: every market, its code and its maximum leverage.
+- `architecture/`: `LIMITS.md` (every rate limit, cap and price PINS runs into) and
+  `SCALE.md` (what 10 to 1,000,000 users need), with the X provider review.
 
 ## Markets
 
@@ -447,7 +449,8 @@ kubectl -n pinsider rollout restart deploy/pins-server
    Traefik, and rolls every changed part back if anything fails.
 4. **Tags** and a GitHub release, only once the release is live.
 
-A change to the site ships only the site. Run the workflow by hand from the Actions tab to ship
+A change to the site ships only the site, and a change to `docs/` or `architecture/` ships
+nothing. Run the workflow by hand from the Actions tab to ship
 a part again (`parts: all`) or take a bigger version step. On the server, `pins-deploy status`
 shows what is live and `/var/lib/pins/history.log` every release.
 

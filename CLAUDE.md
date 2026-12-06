@@ -77,9 +77,13 @@ every market and code.
   `maker.rs` (its own service) -> the reply queue.
   Users in `users.rs` (redb), onboarding in `onboarding.rs`, `web.rs`, `siwe.rs`, `xlogin.rs`.
 - `crates/popdex`: PopDEX client (calls, signing, REST, RPC, receipts).
-- `LIMITS.md`: every rate limit, cap and price PINS runs into, with PINS's use of each.
-  `SCALE.md`: what 10 to 1,000,000 users need, worked out from LIMITS.md. When a value in
-  LIMITS.md changes, update SCALE.md in the same commit.
+- `architecture/`: the architecture and infrastructure docs. `LIMITS.md`: every rate limit,
+  cap and price PINS runs into, with PINS's use of each. `SCALE.md`: what 10 to 1,000,000
+  users need, worked out from LIMITS.md. When a value in LIMITS.md changes, update SCALE.md
+  in the same commit. Also the X provider review.
+- `docs/`: product docs (`market-codes.md`, the live test run sheet, the litepaper).
+  Neither `docs/` nor `architecture/` is part of a release: changing them never builds or
+  restarts anything.
 - `apps/web`: Next.js and Tailwind site; `components/Onboarding.tsx` is the page.
 - `deploy/k3s`: production on the Pinsider server's k3s, behind its Traefik ingress (README,
   "On the Pinsider server", "CI/CD", "Versioning"). Pushes to main deploy through
