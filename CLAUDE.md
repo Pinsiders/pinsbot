@@ -82,6 +82,12 @@ agent they approved in the app (https://app.pinsider.bot). README.md has the who
   thread as the one dark object, the reply replayed at true speed, no scroll fade-ins. The
   app's pages keep the old dark look only until their own redesign, which the owner left for
   later: do not restyle them unprompted, only keep them working.
+- **The landing's names and words** (the owner's call on 2026-12-07). The first section is
+  "Simulator" (in the nav and as its label; its address is still `#token`), titled "One word.
+  Read by position." The owner calls market making DMM, "Democratizing Market Making": the nav
+  says "DMM" and the section is titled "Democratizing Market Making." Never call a command a
+  "token" in the landing's copy, where it reads like a crypto token: "command", or "one word"
+  for the turbo form.
 
 ## Layout
 

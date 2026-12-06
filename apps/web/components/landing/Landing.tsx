@@ -1,7 +1,7 @@
 'use client';
 
 // PINS's landing, in the Paper look: white paper, ink type, one violet. One idea carries the
-// first screen: a post, your reply, PINS's answer, with the seconds on it. Then the token
+// first screen: a post, your reply, PINS's answer, with the seconds on it. Then the simulator
 // (type a command and read it), the commands, limit orders, market making, how set-up goes,
 // and the way into the app.
 //
@@ -148,7 +148,7 @@ function Playground({ bot, codes, strikes }: { bot: string; codes: Codes | null;
 
   let line: ReactNode;
   if (r.kind === 'loading') line = 'Reading the market codes...';
-  else if (r.kind === 'empty') line = 'Type a command: a token such as l10b50, or the long form.';
+  else if (r.kind === 'empty') line = 'Type a command: one word such as l10b50, or the long form.';
   else if (r.kind === 'command') line = r.line;
   else if (r.kind === 'model') line = 'A trade with a piece missing. On X, the small model settles it; this box cannot. Write it whole: long btc 10$.';
   else if (r.strike !== null) line = `PINS would not read this: ${r.strike}. On X it gets no reply, and ${strikes === 2 ? 'two' : strikes} of these block the account.`;
@@ -329,9 +329,9 @@ export function Landing() {
             PINS
           </a>
           <nav className="lp-nav" aria-label="Sections">
-            <a href="#token">The token</a>
+            <a href="#token">Simulator</a>
             <a href="#limits">Limit orders</a>
-            <a href="#making">Market making</a>
+            <a href="#making">DMM</a>
             <a href={appUrl('/guide')}>Guide</a>
           </nav>
           <div className="lp-mast__end">
@@ -426,17 +426,17 @@ export function Landing() {
         <Section
           id="token"
           index="01"
-          name="The token"
+          name="Simulator"
           title={
             <>
-              One token.
+              One word.
               <br />
               Read by position.
             </>
           }
           lead={
             <>
-              The action letter always comes first, so every token has one meaning. Type one and PINS reads it here, as it would on X. The long form reads the same way, word by word.
+              The action letter always comes first, so every command has one meaning. Type one and PINS reads it here, as it would on X. The long form reads the same way, word by word.
             </>
           }
         >
@@ -490,7 +490,7 @@ export function Landing() {
               <dd>The first says what is on the book. The second comes when it fills, with the price it filled at.</dd>
             </div>
             <div>
-              <dt>Words, not the token</dt>
+              <dt>Words, not turbo</dt>
               <dd>Turbo is always a market order: speed is its point. A limit is written in the long form.</dd>
             </div>
             <div>
@@ -505,11 +505,9 @@ export function Landing() {
         <Section
           id="making"
           index="04"
-          name="Market making"
+          name="Democratizing market making"
           title={
             <>
-              DMM:
-              <br />
               Democratizing
               <br />
               Market Making.
@@ -606,10 +604,10 @@ export function Landing() {
               </div>
               <div>
                 <dt>Only trades get a reply</dt>
-                <dd>Talk is never traded. A token inside a sentence is left alone.</dd>
+                <dd>Talk is never traded. A command inside a sentence is left alone.</dd>
               </div>
               <div>
-                <dt>Two unreadable tokens block</dt>
+                <dt>Two unreadable commands block</dt>
                 <dd>
                   Ordinary words never count. <a className="lp-link" href={appUrl('/guide#faq')}>The guide says what does.</a>
                 </dd>
