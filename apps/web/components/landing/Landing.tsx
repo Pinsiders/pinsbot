@@ -508,9 +508,11 @@ export function Landing() {
           name="Market making"
           title={
             <>
-              Both sides,
+              DMM:
               <br />
-              from your balance.
+              Democratizing
+              <br />
+              Market Making.
             </>
           }
           lead={
