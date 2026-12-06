@@ -14,13 +14,15 @@
 # Settings come from the secret pins-env (the server's .env); the store, audit log and claim
 # log live on the pins-data volume.
 #
-# Domains: PINS is https://pinsider.bot and https://bot.pinsider.org, each a whole site of its own
-# (no redirect between them; the server's BOT_PUBLIC_URL lists both, so sign-in and Connect X
-# work on each). www.pinsider.bot redirects to pinsider.bot, path kept. app.pinsider.bot and www.app.pinsider.bot are reserved for the main app:
-# the certificate covers them, nothing routes them yet. Cloudflare is in front (SSL mode
-# Full) and serves the public certificates; the origin serves self-signed ones, like the
-# other Pinsider sites: pins-tls for the four pinsider.bot names, pinsider-bot-tls for
-# bot.pinsider.org (the openssl commands are in README.md, "On the Pinsider server").
+# Domains: two addresses in one site. https://pinsider.bot (and https://bot.pinsider.org, a
+# second address for it, with no redirect) is the landing; https://app.pinsider.bot is the app:
+# set up there, and the guide. The server's BOT_PUBLIC_URL lists all three, so sign-in and
+# Connect X work on each (every address needs its /api/x/callback registered in the X app).
+# www.pinsider.bot redirects to pinsider.bot, path kept; www.app.pinsider.bot is reserved for
+# the main app (in the certificate, not routed). Cloudflare is in front (SSL mode Full) and
+# serves the public certificates; the origin serves self-signed ones, like the other Pinsider
+# sites: pins-tls for the pinsider.bot names, pinsider-bot-tls for bot.pinsider.org (the
+# openssl commands are in README.md, "On the Pinsider server").
 
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -83,9 +85,10 @@ spec:
               value: 0.0.0.0:8080
             - name: BOT_TRUST_PROXY
               value: "on"
-            # the main address first; each is a whole site of its own
+            # every address of the site, the landing's first: sign-in and Connect X are
+            # bound to the address in use
             - name: BOT_PUBLIC_URL
-              value: https://pinsider.bot,https://bot.pinsider.org
+              value: https://pinsider.bot,https://bot.pinsider.org,https://app.pinsider.bot
             - name: BOT_USERS_FILE
               value: /data/users.redb
             - name: BOT_AUDIT_FILE
@@ -276,6 +279,7 @@ spec:
   tls:
     - hosts:
         - pinsider.bot
+        - app.pinsider.bot
       secretName: pins-tls
     - hosts:
         - bot.pinsider.org
@@ -301,6 +305,24 @@ spec:
                 port:
                   number: 8996
     - host: bot.pinsider.org
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: pins-api
+                port:
+                  number: 8997
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: pins-web
+                port:
+                  number: 8996
+    # the app's own address: the same site too, which serves it the pages under /app there
+    - host: app.pinsider.bot
       http:
         paths:
           - path: /api

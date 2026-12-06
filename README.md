@@ -1,7 +1,7 @@
 # PINS: trade the tweet on PopDEX by posting on X
 
-Users link their X account and their wallet once on the site (https://pinsider.bot).
-After that, a trade they post on X, as a reply under any post or on its own, runs on **their
+Users link their X account and their wallet once in the app (https://app.pinsider.bot);
+https://pinsider.bot is the landing. After that, a trade they post on X, as a reply under any post or on its own, runs on **their
 own PopDEX account**, through a trading agent they approved for that account only, with
 PINS's Builder fee on each fill. The bot is `@pinsbot`.
 
@@ -10,7 +10,7 @@ PopDEX is the only venue.
 Everything on X goes through the official X API v2 and nothing else: no third-party
 readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
 
-0. **Onboarding (the site, `apps/web`):** everything happens on the site; see Security.
+0. **Onboarding (the app, `https://app.pinsider.bot`):** everything happens there; see Security.
    - Sign in with the wallet (Sign-In with Ethereum).
    - Connect X: X's own consent page (OAuth 2.0 with PKCE, read-only scopes), back to the
      site. PINS reads the account's id and handle once and revokes the token at once. No
@@ -39,8 +39,8 @@ readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
    - **Two strikes:** a post that is a single turbo try with a digit the bot cannot read
      (`lzzz50`, `lk50`, `l0b50`, `cb50`, a percent over 100) gets no reply and counts as a
      strike, once per post. The second blocks the account: the bot ignores the user and drops
-     them from the stream rules, so their posts are no longer delivered or billed. The site
-     shows the two posts and tells them to message `@pinsiderorg`; only the admin unblocks
+     them from the stream rules, so their posts are no longer delivered or billed. The app's
+     set-up page shows the two posts and tells them to message `@pinsiderorg`; only the admin unblocks
      (`POST /admin/unblock`, see Run). Ordinary words never count.
    - Reposts, quote posts and **edited posts** are never traded (an edit has a new id, so
      trading it would trade the same command twice).
@@ -58,8 +58,8 @@ readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
      (`long btc 500$ 25`, `long eth 50% 10`). Two bare numbers (`long btc 500 25`) are two
      sizes and are refused.
    - **Limit orders**, the long form only (turbo stays market orders, for speed): `limit` and
-     its price (`long btc 500$ limit 60k`; `close btc limit 62000` takes profit with a
-     reduce-only limit), and `cancel btc` cancels every open order in a market. Never `@60000`:
+     its price (`long btc 500$ limit 44k`; `close btc limit 48k` takes profit with a
+     reduce-only limit), and `cancel btc` cancels every open order in a market. Never `@44000`:
      on X that is a mention, so a post with one is refused. A limit through the price fills at
      once; otherwise the reply says it is on the book, and the limit watcher (`watch.rs`)
      follows it: it checks the order as soon as the price PINS already polls reaches the limit,
@@ -139,9 +139,12 @@ Code:
 - `crates/popdex`: the PopDEX client (signing, calldata cross-checked against viem, RPC with a
   send lock, REST with the shared per-IP weight budget). Its WebSocket feeds stay as library
   code; the bot does not use them.
-- `apps/web` (Next.js, Tailwind): the site in the bot's look (X's black, the logo's red): what
-  PINS does, the template, setup, commands with the code tables (served by the server from
-  the parser's own table), and a FAQ. It proxies `/api` to the Rust server.
+- `apps/web` (Next.js, Tailwind): one site on two addresses. `https://pinsider.bot` (and
+  `https://bot.pinsider.org`) is the landing: what PINS does, and the command shown in a
+  demonstration that reads a reply as the bot does (nothing trades there). `https://app.pinsider.bot`
+  is the app: set up (the wallet, X, two signatures) at `/`, and the guide at `/guide`
+  (commands with the code tables, served by the server from the parser's own table, and a
+  FAQ). Locally the app's pages are `/app` and `/app/guide`. It proxies `/api` to the Rust server.
 - `docs/market-codes.md`: every market, its code and its maximum leverage.
 - `architecture/`: `LIMITS.md` (every rate limit, cap and price PINS runs into) and
   `SCALE.md` (what 10 to 1,000,000 users need), with the X provider review.
@@ -204,8 +207,9 @@ pnpm --dir apps/web dev                         # the site on http://127.0.0.1:3
 ```
 
 That runs in paper mode with replies written to the log. Open the site at exactly
-`http://127.0.0.1:3100`: the wallet sign-in is bound to the site's address
-(`BOT_PUBLIC_URL`), and X accepts `127.0.0.1`, not `localhost`, as a local callback.
+`http://127.0.0.1:3100`: the landing is `/`, the app's pages `/app` (set up) and `/app/guide`.
+The wallet sign-in is bound to the site's address (`BOT_PUBLIC_URL`), and X accepts
+`127.0.0.1`, not `localhost`, as a local callback.
 
 - **The master key:** losing it loses every sealed agent (users approve again); leaking it
   together with the user store exposes the agents (they can trade, not withdraw). Keep it in
@@ -242,14 +246,14 @@ export BOT_ALLOW_SEND=testnet      # must equal POPDEX_NETWORK
 |---|---|---|
 | `X_API_KEY`, `X_API_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_SECRET` | required | the app's keys and the bot account's tokens (OAuth 1.0a) |
 | `X_BEARER_TOKEN` | required with a stream | the app's Bearer token: both streams, the rules and the catch-up search |
-| `X_CLIENT_ID`, `X_CLIENT_SECRET` | required | the app's OAuth 2.0 Client ID and Secret, for "Connect X". Register `https://<your domain>/api/x/callback` (and `http://127.0.0.1:3100/api/x/callback` for local tests) |
+| `X_CLIENT_ID`, `X_CLIENT_SECRET` | required | the app's OAuth 2.0 Client ID and Secret, for "Connect X". Register `https://<your domain>/api/x/callback` for each address the site answers on (and `http://127.0.0.1:3100/api/x/callback` for local tests) |
 | `THE_BOT_HANDLE` | required | the bot handle (`pinsbot`); checked against the keys at start |
 | `BOT_ALLOWED_AUTHORS` | required | X user ids who may use PINS (a closed beta), or `*` for anyone. Checked when linking and on every trade |
 | `BOT_MASTER_KEY` | required | 64 hex characters; seals the agent keys (`openssl rand -hex 32`) |
 | `BOT_BUILDER_ADDRESS` | required with a fee | the Builder account that receives the fee (its address only) |
 | `BOT_BUILDER_FEE` | `0.001` | the fee on each fill, 0 to 0.001 (PopDEX's futures maximum, 0.1%); `0` charges none |
 | `BOT_MIN_TRADE_USD` | `15` | the smallest position, after rounding to the lot. There is no maximum of PINS's own |
-| `BOT_PUBLIC_URL` | `http://127.0.0.1:3100` | the site as users open it (https, or plain http only on 127.0.0.1 or localhost); several, comma-separated, when it answers on more than one, the main one first: each is a whole site of its own, and each needs its `/api/x/callback` registered in the X app |
+| `BOT_PUBLIC_URL` | `http://127.0.0.1:3100` | the site as users open it (https, or plain http only on 127.0.0.1 or localhost); several, comma-separated, when it answers on more than one (the landing's and the app's), the main one first: each address serves the whole site, and each needs its `/api/x/callback` registered in the X app |
 | `BOT_SESSION_SECRET` | random per start | signs the session cookies; set it so sign-ins survive a restart |
 | `BOT_AGENT_EXPIRY_DAYS` | `30` | how long an approved agent lasts; the site offers a renewal in the last 7 days |
 | `BOT_USERS_FILE` | `bot-users.redb` | the user store, an embedded database (owner-only permissions; one process at a time) |
@@ -411,12 +415,14 @@ used). `deploy/k3s/pins.yaml` is the whole setup, a template `pins-deploy` fills
 
 Settings come from the secret `pins-env` (the server's `.env`).
 
-**Domains:** PINS is `https://pinsider.bot` and `https://bot.pinsider.org`, each a whole site
-of its own, with no redirect between them: the manifest's `BOT_PUBLIC_URL` lists both, so the
-wallet sign-in and Connect X work on each (both callbacks are registered in the X app).
+**Domains:** one site on three addresses. `https://pinsider.bot` and `https://bot.pinsider.org`
+are the landing, with no redirect between them. `https://app.pinsider.bot` is the app (set up
+at `/`, the guide at `/guide`). It is the same site: its pages live under `/app` in `apps/web`,
+and that address serves them without the prefix. The manifest's `BOT_PUBLIC_URL` lists all
+three, so the wallet sign-in and Connect X work on each (every `/api/x/callback` is registered
+in the X app).
 `www.pinsider.bot` (a CNAME to the apex) redirects to `https://pinsider.bot` permanently, path
-kept. `app.pinsider.bot` and
-`www.app.pinsider.bot` are reserved for the main app (in the certificate, not routed yet).
+kept. `www.app.pinsider.bot` is reserved for later (in the certificate, not routed).
 Cloudflare proxies the zone in SSL mode **Full** and serves the public certificates; the
 origin serves self-signed ones like the other Pinsider sites, valid ten years:
 

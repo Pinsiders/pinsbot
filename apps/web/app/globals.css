@@ -2,12 +2,65 @@
 @tailwind components;
 @tailwind utilities;
 
-/* PINS in the Pinsider look: the popdex-ui pack (ui.pinsider.org), its tokens, backdrop, glass
-   cards with drifting corner lights, pills, buttons and one easing curve. Manrope and JetBrains
-   Mono come from next/font as --font-sans and --font-mono (app/layout.tsx). */
+/* Two looks share this file, each on its own root layout. The base is neutral. The app's
+   pages (the set-up and the guide) carry the Pinsider pack (ui.pinsider.org) under .site-dark,
+   as they look today: violet on near-black, glass cards, pills and buttons. The landing has its
+   own stylesheet (components/landing/landing.css). */
 
 :root {
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html {
+  scroll-behavior: smooth;
+  background: #fff;
+  color-scheme: light;
+}
+
+/* the app's pages are dark: their root layout (app/(app)/layout.tsx) renders them so */
+html[data-theme='dark'] {
+  background: #0b0b0d;
   color-scheme: dark;
+}
+
+html,
+body {
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  /* nothing decorative may widen the page */
+  overflow-x: clip;
+}
+
+::selection {
+  background: rgba(77, 66, 252, 0.28);
+}
+
+.site-dark ::selection {
+  background: rgba(128, 119, 255, 0.45);
+  color: #fff;
+}
+
+:focus-visible {
+  outline: none;
+  box-shadow: var(--ring, 0 0 0 3px rgba(77, 66, 252, 0.35));
+  border-radius: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* -- the app's pages: tokens, fonts and backdrop --------------------------------------------- */
+
+.site-dark {
   --bg: #0b0b0d;
   --panel: #141518;
   --panel-2: #1b1c20;
@@ -26,48 +79,15 @@
   --error: #f03277;
   --warning: #f5c46b;
   --ring: 0 0 0 3px rgba(128, 119, 255, 0.28);
-  --ease: cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-html {
-  scroll-behavior: smooth;
-}
-
-html,
-body {
-  background: var(--bg);
+  /* the pack's two families stand in for the landing's */
+  --font-sans: var(--font-pack-sans);
+  --font-mono: var(--font-pack-mono);
+  min-height: 100vh;
   color: var(--text);
-  -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
-  /* nothing decorative may widen the page */
-  overflow-x: clip;
+  font-family: var(--font-sans);
 }
 
-::selection {
-  background: rgba(128, 119, 255, 0.45);
-  color: #fff;
-}
-
-:focus-visible {
-  outline: none;
-  box-shadow: var(--ring);
-  border-radius: 6px;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  html {
-    scroll-behavior: auto;
-  }
-  *,
-  *::before,
-  *::after {
-    animation: none !important;
-    transition: none !important;
-  }
-}
-
-/* -- backdrop: the 48px grid and the violet ambient light, fixed to the screen ---------------- */
-
+/* the pack's backdrop: the 48px grid and the violet ambient light, fixed to the screen */
 .pd-backdrop {
   position: fixed;
   inset: 0;
@@ -91,123 +111,7 @@ body {
     linear-gradient(180deg, rgba(11, 11, 13, 0.1), rgba(11, 11, 13, 0.85));
 }
 
-/* the hero's live grid (HeroGrid): one canvas over the backdrop, lighting its lines */
-.hero-grid {
-  position: fixed;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  z-index: 0;
-  pointer-events: none;
-  /* one canvas pixel per css px: its 1px lines stay as sharp as the backdrop's */
-  image-rendering: pixelated;
-}
-
-/* -- glass card and its five drifting corner lights ------------------------------------------ */
-
-.pd-card {
-  position: relative;
-  overflow: hidden;
-  border-radius: 22px;
-  background: rgba(20, 21, 26, 0.55);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.06),
-    0 30px 90px -30px rgba(77, 66, 252, 0.35),
-    0 24px 48px -24px rgba(0, 0, 0, 0.7);
-  backdrop-filter: blur(22px) saturate(140%);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
-}
-
-.pd-card > *:not(.pd-bokeh) {
-  position: relative;
-  z-index: 1;
-}
-
-.pd-card--brand {
-  border-color: rgba(128, 119, 255, 0.4);
-}
-
-.pd-card--success {
-  border-color: rgba(23, 167, 129, 0.4);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.06),
-    0 30px 90px -30px rgba(23, 167, 129, 0.35),
-    0 24px 48px -24px rgba(0, 0, 0, 0.7);
-}
-
-.pd-bokeh {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  overflow: hidden;
-  border-radius: inherit;
-  pointer-events: none;
-}
-
-.pd-bokeh span {
-  position: absolute;
-  border-radius: 50%;
-  filter: blur(var(--blur, 18px));
-  background: radial-gradient(circle, var(--c1) 0%, var(--c2) 55%, transparent 72%);
-  animation: pd-bokeh var(--t, 12s) ease-in-out infinite alternate;
-  animation-delay: var(--delay, 0s);
-  will-change: transform;
-}
-
-.pd-bokeh span:nth-child(1) { --c1: rgba(128, 119, 255, 0.32); --c2: rgba(77, 66, 252, 0.1); --blur: 34px; --t: 14s; width: 260px; height: 260px; left: -70px; top: -110px; }
-.pd-bokeh span:nth-child(2) { --c1: rgba(189, 185, 255, 0.22); --c2: rgba(128, 119, 255, 0.06); --blur: 18px; --t: 11s; --delay: -4s; width: 120px; height: 120px; left: 60%; top: -70px; }
-.pd-bokeh span:nth-child(3) { --c1: rgba(100, 90, 255, 0.28); --c2: rgba(77, 66, 252, 0.08); --blur: 30px; --t: 16s; --delay: -7s; width: 220px; height: 220px; right: -80px; bottom: -100px; }
-.pd-bokeh span:nth-child(4) { --c1: rgba(240, 50, 119, 0.14); --c2: rgba(240, 50, 119, 0.03); --blur: 26px; --t: 13s; --delay: -2s; width: 140px; height: 140px; right: -40px; top: 40%; }
-.pd-bokeh span:nth-child(5) { --c1: rgba(189, 185, 255, 0.2); --c2: rgba(128, 119, 255, 0.05); --blur: 14px; --t: 9s; --delay: -5s; width: 70px; height: 70px; left: -20px; bottom: 6%; }
-.pd-card--success .pd-bokeh span:nth-child(1) { --c1: rgba(23, 167, 129, 0.34); --c2: rgba(23, 167, 129, 0.08); }
-.pd-card--success .pd-bokeh span:nth-child(3) { --c1: rgba(95, 209, 179, 0.26); --c2: rgba(23, 167, 129, 0.06); }
-.pd-card--success .pd-bokeh span:nth-child(4) { --c1: rgba(23, 167, 129, 0.16); --c2: rgba(23, 167, 129, 0.03); }
-
-@keyframes pd-bokeh {
-  0% { transform: translate(0, 0) scale(1); opacity: 0.85; }
-  50% { opacity: 1; }
-  100% { transform: translate(28px, 20px) scale(1.1); opacity: 0.8; }
-}
-
-/* glass that catches the light under the pointer (GlassLight), mouse only */
-.glass-light {
-  isolation: isolate;
-}
-
-.glass-light::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  border-radius: inherit;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 160ms ease;
-  background: radial-gradient(260px circle at var(--glass-x, 50%) var(--glass-y, 50%), rgba(189, 185, 255, 0.13), transparent 70%);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .glass-light:hover::before {
-    opacity: 1;
-  }
-}
-
 /* -- type ------------------------------------------------------------------------------------ */
-
-.pd-display {
-  font-size: clamp(28px, 4vw, 44px);
-  font-weight: 700;
-  line-height: 1.15;
-  letter-spacing: -0.015em;
-  text-wrap: balance;
-}
-
-.pd-display em,
-.pd-title em {
-  font-style: normal;
-  color: var(--brand-soft);
-}
 
 .pd-title {
   font-size: clamp(24px, 2.8vw, 34px);
@@ -215,6 +119,11 @@ body {
   line-height: 1.18;
   letter-spacing: -0.02em;
   text-wrap: balance;
+}
+
+.pd-title em {
+  font-style: normal;
+  color: var(--brand-soft);
 }
 
 .pd-body {
@@ -229,14 +138,6 @@ body {
   letter-spacing: 0.12em;
   text-transform: uppercase;
   color: var(--dim);
-}
-
-.pd-stat {
-  font-family: var(--font-mono);
-  font-size: 24px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
-  font-variant-numeric: tabular-nums;
 }
 
 /* -- pills and inline code ------------------------------------------------------------------- */
@@ -281,7 +182,12 @@ body {
 .pd-code {
   font-family: var(--font-mono);
   font-size: 0.9em;
-  white-space: nowrap;
+  /* a long command in a narrow column wraps instead of running past the edge; a short code,
+     which is all that most are, always fits and never breaks */
+  white-space: normal;
+  overflow-wrap: anywhere;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
   color: var(--brand-tint);
   background: rgba(128, 119, 255, 0.14);
   border: 1px solid rgba(128, 119, 255, 0.3);
@@ -355,249 +261,4 @@ body {
   .pd-brand .brand-mark { height: 20px; }
   .pd-brand .wordmark { font-size: 18px; line-height: 20px; }
   .pd-brand .section { font-size: 13px; }
-}
-
-/* -- motion: the pack's rise, staggered in 70ms steps ----------------------------------------- */
-
-@keyframes pd-rise {
-  from { opacity: 0; transform: translateY(14px); }
-  to { opacity: 1; transform: none; }
-}
-
-.pk-enter {
-  animation: pd-rise 600ms var(--ease) both;
-  animation-delay: calc(var(--enter, 0) * 70ms);
-}
-
-/* sections rise in once as they come into view (Reveal): each child in its turn */
-.pk-reveal > * {
-  opacity: 0;
-  transform: translateY(14px);
-  transition:
-    opacity 600ms var(--ease),
-    transform 600ms var(--ease);
-  transition-delay: calc(var(--i, 0) * 70ms);
-}
-
-.pk-reveal[data-in] > * {
-  opacity: 1;
-  transform: none;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .pk-reveal > * {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-/* -- the hero -------------------------------------------------------------------------------- */
-
-.pk-hero {
-  position: relative;
-  isolation: isolate;
-  display: grid;
-  gap: 40px;
-  align-items: center;
-  padding: 40px 0 64px;
-}
-
-/* two of the backdrop's lights, fainter and fixed to the section: behind the demo, behind the title */
-.pk-hero::before {
-  content: '';
-  position: absolute;
-  inset: -40px 0;
-  z-index: -1;
-  pointer-events: none;
-  background:
-    radial-gradient(40% 50% at 74% 50%, rgba(77, 66, 252, 0.16), transparent 70%),
-    radial-gradient(30% 40% at 16% 34%, rgba(100, 90, 255, 0.08), transparent 70%);
-}
-
-.pk-hero__copy {
-  max-width: 600px;
-}
-
-.pk-hero__title {
-  font-size: clamp(52px, 7vw, 84px);
-  font-weight: 800;
-  line-height: 0.98;
-  letter-spacing: -0.04em;
-  text-wrap: balance;
-}
-
-/* the accent word, underlined by the token's own violet rule, drawn after the title lands */
-.pk-hero__title em {
-  position: relative;
-  font-style: normal;
-  color: var(--brand-soft);
-  white-space: nowrap;
-}
-
-.pk-hero__title em::after {
-  content: '';
-  position: absolute;
-  left: 0.04em;
-  right: 0.04em;
-  bottom: -0.06em;
-  height: 0.07em;
-  min-height: 3px;
-  border-radius: 999px;
-  background: linear-gradient(90deg, var(--brand), var(--brand-soft));
-  box-shadow: 0 0 18px rgba(128, 119, 255, 0.75);
-  transform: scaleX(0);
-  transform-origin: left center;
-  animation: pk-rule 700ms var(--ease) 520ms forwards;
-}
-
-@keyframes pk-rule {
-  to { transform: scaleX(1); }
-}
-
-.pk-hero__show {
-  width: 100%;
-  max-width: 648px;
-  justify-self: center;
-}
-
-@media (min-width: 1100px) {
-  .pk-hero {
-    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
-    gap: 48px;
-    padding: 72px 0 88px;
-  }
-  .pk-hero__show {
-    justify-self: end;
-  }
-}
-
-@media (max-width: 640px) {
-  .pk-hero {
-    gap: 32px;
-    padding: 20px 0 40px;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .pk-hero__title em::after {
-    transform: none;
-  }
-}
-
-/* the hero's figures: caption, rolling value, a sub-line, split by hairlines */
-.pk-figures {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  border-top: 1px solid var(--line);
-}
-
-.pk-figures > div {
-  min-width: 0;
-  padding: 14px 16px 0;
-}
-
-.pk-figures > div + div {
-  border-left: 1px solid var(--line);
-}
-
-.pk-figures > div:first-child {
-  padding-left: 0;
-}
-
-.pk-figures dd {
-  white-space: nowrap;
-}
-
-/* phones: the figures alone, a size down, without their sub-lines (Pinsider's rule) */
-@media (max-width: 480px) {
-  .pk-figures > div {
-    padding: 12px 12px 0;
-  }
-  .pk-figures .pd-stat {
-    font-size: 20px;
-  }
-  .pk-figures__sub {
-    display: none;
-  }
-}
-
-/* -- replies sliding by under the hero ------------------------------------------------------- */
-
-@keyframes rh-marquee {
-  to { transform: translateX(-50%); }
-}
-
-.rh-marquee {
-  mask-image: linear-gradient(to right, transparent, #000 12%, #000 88%, transparent);
-}
-
-.rh-marquee__track {
-  animation: rh-marquee 52s linear infinite;
-}
-
-.rh-marquee:hover .rh-marquee__track {
-  animation-play-state: paused;
-}
-
-/* -- the template: each part rises in, its rule drawing after it ----------------------------- */
-
-.rh-template .rh-part {
-  opacity: 0;
-  transform: translateY(10px);
-  transition:
-    opacity 500ms var(--ease),
-    transform 600ms var(--ease);
-  transition-delay: calc(var(--i) * 110ms);
-}
-
-.rh-template .rh-rule {
-  transform: scaleX(0);
-  transition: transform 600ms var(--ease);
-  transition-delay: calc(var(--i) * 110ms + 180ms);
-}
-
-.rh-template[data-in] .rh-part {
-  opacity: 1;
-  transform: none;
-}
-
-.rh-template[data-in] .rh-rule {
-  transform: none;
-}
-
-/* -- the usual way crawls; the reply is done at once ----------------------------------------- */
-
-.rh-speed .rh-step {
-  opacity: 0.35;
-  transition: opacity 400ms ease;
-  transition-delay: calc(var(--i) * 900ms + 200ms);
-}
-
-.rh-speed[data-in] .rh-step {
-  opacity: 1;
-}
-
-.rh-speed .rh-bar {
-  width: 0;
-}
-
-.rh-speed .rh-bar--slow {
-  transition: width 4.6s linear 200ms;
-}
-
-.rh-speed .rh-bar--fast {
-  transition: width 500ms var(--ease) 300ms;
-}
-
-.rh-speed[data-in] .rh-bar {
-  width: 100%;
-}
-
-.rh-speed .rh-done {
-  opacity: 0;
-  transition: opacity 400ms ease 850ms;
-}
-
-.rh-speed[data-in] .rh-done {
-  opacity: 1;
 }

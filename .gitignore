@@ -26,3 +26,6 @@ apps/web/next-env.d.ts
 # design tooling kept on this machine only (the stageshow skill), not part of PINS
 .claude/skills/
 skills-lock.json
+# Local only: never committed
+docs/PINS-Litepaper.docx
+.claude/skills/stageshow/shots/

@@ -2,8 +2,8 @@
 
 A trading bot on X: a user replies under any post (or posts on its own) with a command that
 mentions the bot, and PINS places the trade on the user's own PopDEX account through an
-agent they approved on the site. README.md has the whole flow; `docs/market-codes.md` has
-every market and code.
+agent they approved in the app (https://app.pinsider.bot). README.md has the whole flow;
+`docs/market-codes.md` has every market and code.
 
 ## Owner rules (always)
 
@@ -30,7 +30,7 @@ every market and code.
   leverage is `25x`, a number after `lev`, or the one bare whole number beside a size written
   as money or a percent (`long btc 500$ 25`, the owner's call on 2026-12-05).
   Amounts take `k` and `m`. Full symbols always work next to the codes.
-- **Limit orders: the long form only** (`limit 60k`, `close btc limit 62000`, `cancel btc`);
+- **Limit orders: the long form only** (`limit 44k`, `close btc limit 48k`, `cancel btc`);
   turbo stays market orders, for speed. Never `@` for a price (a mention on X). A resting
   order is followed by the limit watcher (`watch.rs`), a service beside the two queues: price
   reached (from prices polled anyway) or a backup timer by distance, one account per tick,
@@ -59,13 +59,29 @@ every market and code.
   (TradFi Tag Code, first and last letter of the symbol). The owner sets them; never rename a
   code or drop symbol support to avoid a collision. A new code must not equal another code,
   another market's symbol, or a two-letter crypto symbol. Edit `crates/bot/src/codes.rs` and
-  `docs/market-codes.md` together; the site reads the tables from the server.
+  `docs/market-codes.md` together; the guide reads the tables from the server. The landing's
+  demonstration (`apps/web/components/landing/`) reads posts with `apps/web/lib/command.ts`,
+  a port of the parser, the sizer and the replies. Its copies (aliases, the not-listed list,
+  `FILLER`, `WORDLIKE`, the reply and mistake texts) must match `codes.rs` and `command.rs`,
+  and `apps/web/lib/markets.ts` holds maximum leverages with sample prices; the code tables
+  come from the server. When the parser changes, change the port with it and compare the two
+  on a corpus of posts (parse and sizing): they must not differ. The limit examples on the
+  site are written against BTC near $46.5k (a buy limit at 44k rests, a close limit at 48k
+  takes profit): move them when the price moves far.
 - **PopDEX over REST and RPC only**, no WebSocket (PopDEX allows 10 per IP). Orders are sized
   in USD; reads happen only when a trade needs them, within 1,200 weight a minute per IP.
 - **X:** official API v2 only. The Filtered Stream rule has no keywords (`@bot` plus `from:`
   ids); the parser decides what is a trade. Only trades get a reply. A reply never mentions
   anyone (`xapi::reply_text`) and excludes everyone else in the thread.
 - No users and no live test yet: renames need no backward compatibility.
+- **Two addresses (the owner's call on 2026-12-06).** `https://pinsider.bot` (and
+  `https://bot.pinsider.org`) is the landing; `https://app.pinsider.bot` is the app, where the
+  wallet, Connect X and the approvals are. The landing's look is the owner's pick too: the old
+  Pinsider look (X's black and red, glass, the kit) was dropped for it as "AI-looking". What
+  replaced it: minimal, white paper and one violet, an editorial grid, mono labels, the X
+  thread as the one dark object, the reply replayed at true speed, no scroll fade-ins. The
+  app's pages keep the old dark look only until their own redesign, which the owner left for
+  later: do not restyle them unprompted, only keep them working.
 
 ## Layout
 
@@ -84,7 +100,12 @@ every market and code.
 - `docs/`: product docs (`market-codes.md`, the live test run sheet, the litepaper).
   Neither `docs/` nor `architecture/` is part of a release: changing them never builds or
   restarts anything.
-- `apps/web`: Next.js and Tailwind site; `components/Onboarding.tsx` is the page.
+- `apps/web`: one Next.js site on two addresses; `next.config.mjs` does the routing (the app's
+  host is rewritten to `/app/*`, the landing's hosts redirect `/app/*` to the app). The
+  landing is `app/(site)/` and `components/landing/` (light root). The app is `app/(app)/`
+  (dark root) with `components/setup/Setup.tsx` (set up, `/app`) and
+  `components/guide/Guide.tsx` (the guide, `/app/guide`). Brand images come from
+  `scripts/brand-images.mjs`.
 - `deploy/k3s`: production on the Pinsider server's k3s, behind its Traefik ingress (README,
   "On the Pinsider server", "CI/CD", "Versioning"). Pushes to main deploy through
   `.github/workflows/ci-cd.yml`; never start the repo's Caddy there (k3s owns 80 and 443 for the

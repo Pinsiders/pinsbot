@@ -18,17 +18,20 @@ function Item({ q, children }: { q: string; children: ReactNode }) {
   );
 }
 
-export function Faq({ fee, min }: { fee: string | null; min: number }) {
+export function Faq({ fee, min, makerFee }: { fee: string | null; min: number; makerFee?: string | null }) {
   return (
     <section id="faq" className="scroll-mt-24">
       <SectionTitle eyebrow="Questions" title={<>Before you <em>connect</em></>} />
       <div className="grid gap-3">
         <Item q="What does it cost?">
           {fee ? (
-            <p>
-              One fee: {fee} of each trade&apos;s size, added by PopDEX at the fill. On a ${min} trade that is about ${(Number.parseFloat(fee) / 100 * min).toFixed(3)}. Nothing else:
-              no subscription, no referral.
-            </p>
+            <>
+              <p>
+                One fee: {fee} of each trade&apos;s size, added by PopDEX at the fill. On a ${min} trade that is about ${(Number.parseFloat(fee) / 100 * min).toFixed(3)}. Nothing else:
+                no subscription, no referral.
+              </p>
+              {makerFee && <p>Market making is charged {makerFee} a fill instead.</p>}
+            </>
           ) : (
             <p>PINS charges no fee on this server.</p>
           )}
@@ -59,6 +62,20 @@ export function Faq({ fee, min }: { fee: string | null; min: number }) {
             &quot;gonna long btc tonight&quot; is never a trade, and &quot;should I close btc?&quot; closes nothing.
           </p>
         </Item>
+        <Item q="Can I place a limit order?">
+          <p>
+            Yes, in the long form: <Code>long btc 500$ limit 44k</Code> waits for the price, and <Code>close btc limit 48k</Code> takes profit on a long. <Code>cancel btc</Code>
+            cancels every open order you have there. Write <Code>limit</Code> and the price, never <Code>@44000</Code>: on X that is a mention, and the post is refused.
+          </p>
+          <p>An order through the price fills at once. One that rests gets a second reply when it fills or ends, and is followed for 7 days.</p>
+        </Item>
+        <Item q="What does make start do?">
+          <p>
+            It places small orders on both sides of a market, again and again, on your own account: $100 each, or what your balance carries when that is less. It takes no
+            amount. <Code>make stop</Code> ends it and closes what it holds.
+          </p>
+          <p>It never stops on its own: only make stop ends it, or a balance that can no longer carry one quote. Over time the balance may be spent on fees and small losses.</p>
+        </Item>
         <Item q="Cross or isolated margin?">
           <p>
             Cross: PopDEX does not offer isolated margin yet, so your whole available balance backs your positions. Keep on PopDEX only what you mean to trade with.
@@ -67,7 +84,7 @@ export function Faq({ fee, min }: { fee: string | null; min: number }) {
         <Item q="Why was my account blocked?">
           <p>
             Two commands PINS could not read, such as an unknown code (<Code>lzzz50</Code>) or a leverage of 0 (<Code>l0b50</Code>), block an account: each one is read and
-            paid for and leads nowhere. Ordinary words never count. This page lists the two posts; to be unblocked, send a direct message to <Code>@pinsiderorg</Code> on X.
+            paid for and leads nowhere. Ordinary words never count. The set-up page lists the two posts; to be unblocked, send a direct message to <Code>@pinsiderorg</Code> on X.
           </p>
         </Item>
         <Item q="Why did the bot not reply to my post?">

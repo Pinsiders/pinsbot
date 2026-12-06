@@ -1,45 +1,10 @@
 // Small building blocks in the Pinsider look (the popdex-ui pack): radius-12 buttons with one
-// violet primary, radius-6 uppercase pills, glass cards, the Pinsider mark.
+// violet primary, radius-6 uppercase pills, inline code, the Pinsider mark. The app's pages
+// use them; the landing has its own (components/landing).
 
 'use client';
 
-import { type CSSProperties, type ReactNode, type RefObject, useEffect, useRef, useState } from 'react';
-
-/** True once the element has come into view (stays true): for entrance motion that plays once. */
-export function useInView<T extends Element>(threshold = 0.35): [RefObject<T | null>, boolean] {
-  const ref = useRef<T | null>(null);
-  const [seen, setSeen] = useState(false);
-  useEffect(() => {
-    const el = ref.current;
-    if (!el || seen) return;
-    if (typeof IntersectionObserver === 'undefined') return setSeen(true);
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setSeen(true);
-          io.disconnect();
-        }
-      },
-      { threshold },
-    );
-    io.observe(el);
-    return () => io.disconnect();
-  }, [seen, threshold]);
-  return [ref, seen];
-}
-
-/** Children that rise in one after another, 70ms apart, the first time they come into view. */
-export function Reveal({ children, className = '', threshold = 0.2 }: { children: ReactNode; className?: string; threshold?: number }) {
-  const [ref, seen] = useInView<HTMLDivElement>(threshold);
-  return (
-    <div ref={ref} data-in={seen || undefined} className={`pk-reveal ${className}`}>
-      {children}
-    </div>
-  );
-}
-
-/** The `--i` a revealed child waits on. */
-export const nth = (i: number) => ({ '--i': i }) as CSSProperties;
+import type { ReactNode } from 'react';
 
 export function Spinner() {
   return <span className="inline-block size-4 animate-spin rounded-full border-2 border-current border-r-transparent" aria-hidden />;
@@ -167,39 +132,4 @@ export function SectionTitle({ eyebrow, title, children }: { eyebrow: string; ti
       {children && <p className="pd-body mt-3 max-w-xl">{children}</p>}
     </div>
   );
-}
-
-/** The pack's glass card, with its five drifting corner lights. */
-export function Glass({
-  children,
-  className = '',
-  tone,
-  light,
-  style,
-}: {
-  children: ReactNode;
-  className?: string;
-  tone?: 'brand' | 'success';
-  /** Catches a soft light under the pointer. */
-  light?: boolean;
-  style?: CSSProperties;
-}) {
-  const look = tone === 'brand' ? 'pd-card--brand' : tone === 'success' ? 'pd-card--success' : '';
-  return (
-    <div className={`pd-card ${look} ${light ? 'glass-light' : ''} ${className}`} style={style}>
-      <span className="pd-bokeh" aria-hidden>
-        <span />
-        <span />
-        <span />
-        <span />
-        <span />
-      </span>
-      {children}
-    </div>
-  );
-}
-
-/** An icon in the pack's tinted square. */
-export function IconSquare({ children }: { children: ReactNode }) {
-  return <span className="grid size-10 shrink-0 place-items-center rounded-[10px] border border-brand-soft/30 bg-brand-soft/[0.14] text-brand-tint">{children}</span>;
 }

@@ -1,0 +1,1589 @@
+/* PINS's landing, the Paper look: white paper, ink type, one violet. An editorial grid with
+   hairlines, like a printed spec sheet, and the X thread as the one dark object on the page.
+   Type: Bricolage Grotesque and IBM Plex Mono (app/(site)/layout.tsx, --font-sans and
+   --font-mono). Scoped under .lp: the app's pages keep their own look (app/globals.css). */
+
+.lp {
+  --paper: #fff;
+  --ink: #0a0a0e;
+  --ink-2: #3b3a46;
+  --ink-3: #6c6b7a;
+  --ink-4: #a9a8b6;
+  --rule: #e7e6ef;
+  --rule-2: #cfcdde;
+  --violet: #4d42fc;
+  --violet-2: #8f87ff;
+  --violet-wash: #efeeff;
+  --violet-rule: #d9d6ff;
+  --x-bg: #000;
+  --x-text: #e7e9ea;
+  --x-dim: #71767b;
+  --x-line: #2f3336;
+  --ring: 0 0 0 3px rgba(77, 66, 252, 0.28);
+  --gutter: clamp(20px, 4.5vw, 64px);
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --mono: var(--font-mono);
+  --x-font: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+
+  min-height: 100vh;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.55;
+  font-optical-sizing: auto;
+  overflow-x: clip;
+}
+
+.lp ::selection {
+  background: var(--violet-rule);
+}
+
+.lp a:focus-visible,
+.lp button:focus-visible,
+.lp input:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
+
+.lp-wrap {
+  width: 100%;
+  max-width: 1440px;
+  margin-inline: auto;
+  padding-inline: var(--gutter);
+}
+
+/* -- type ------------------------------------------------------------------------------------ */
+
+.lp-h1 {
+  margin: 0;
+  font-size: clamp(3.25rem, 7.4vw, 6.75rem);
+  font-weight: 800;
+  line-height: 0.9;
+  letter-spacing: -0.045em;
+}
+
+/* each line rises from behind its own mask, once, as the page opens */
+.lp-line {
+  display: block;
+  overflow: hidden;
+  padding: 0.06em 0 0.12em;
+  margin: -0.06em 0 -0.12em;
+}
+
+.lp-line > span {
+  display: block;
+  animation: lp-rise 820ms var(--ease) both;
+  animation-delay: calc(120ms + var(--i, 0) * 90ms);
+}
+
+@keyframes lp-rise {
+  from {
+    transform: translateY(104%);
+  }
+}
+
+.lp-h2 {
+  margin: 0;
+  font-size: clamp(2.125rem, 4.4vw, 3.75rem);
+  font-weight: 700;
+  line-height: 0.96;
+  letter-spacing: -0.04em;
+  text-wrap: balance;
+}
+
+.lp-lead {
+  margin: 0;
+  max-width: 34em;
+  font-size: clamp(1.0625rem, 1.25vw, 1.25rem);
+  line-height: 1.5;
+  font-weight: 450;
+  color: var(--ink-2);
+  text-wrap: pretty;
+}
+
+.lp-label {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.lp-label--violet,
+.lp-sec-index b,
+.lp-fig span:first-child {
+  color: var(--violet);
+}
+
+.lp-note {
+  margin: 0;
+  max-width: 36em;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--ink-3);
+}
+
+.lp-mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.lp-token {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--violet);
+  background: var(--violet-wash);
+  border: 1px solid var(--violet-rule);
+  border-radius: 6px;
+  padding: 0 6px;
+}
+
+/* a link underlined by a rule that draws in from the left */
+.lp-link {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: none;
+  background: linear-gradient(var(--violet), var(--violet)) no-repeat 0 100% / 0 1.5px;
+  transition: background-size 280ms var(--ease);
+}
+
+.lp-link:hover {
+  background-size: 100% 1.5px;
+}
+
+/* -- buttons --------------------------------------------------------------------------------- */
+
+.lp-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 24px;
+  border-radius: 10px;
+  background: var(--violet);
+  color: #fff;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  text-decoration: none;
+  transition: background 160ms ease, transform 160ms var(--ease);
+}
+
+.lp-btn svg {
+  transition: transform 240ms var(--ease);
+}
+
+.lp-btn:hover {
+  background: var(--ink);
+}
+
+.lp-btn:hover svg {
+  transform: translateX(3px);
+}
+
+.lp-btn:active {
+  transform: translateY(1px);
+}
+
+.lp-btn--ink {
+  background: var(--ink);
+}
+
+.lp-btn--ink:hover {
+  background: var(--violet);
+}
+
+.lp-btn--sm {
+  padding: 9px 16px;
+  border-radius: 8px;
+  font-size: 14px;
+}
+
+/* -- masthead -------------------------------------------------------------------------------- */
+
+.lp-mast {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  background: var(--paper);
+  border-bottom: 1px solid var(--rule);
+}
+
+.lp-mast__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  height: 64px;
+}
+
+.lp-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--ink);
+  font-size: 22px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.035em;
+  text-decoration: none;
+}
+
+.lp-brand svg {
+  width: 19px;
+  height: auto;
+  color: var(--violet);
+}
+
+.lp-nav {
+  display: flex;
+  gap: clamp(20px, 2.6vw, 40px);
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.lp-nav a {
+  position: relative;
+  color: inherit;
+  text-decoration: none;
+}
+
+.lp-nav a::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -4px;
+  height: 1.5px;
+  background: var(--violet);
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform 260ms var(--ease);
+}
+
+.lp-nav a:hover::after {
+  transform: scaleX(1);
+}
+
+.lp-mast__end {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+}
+
+.lp-net {
+  white-space: nowrap;
+}
+
+/* -- the hero -------------------------------------------------------------------------------- */
+
+.lp-hero {
+  border-bottom: 1px solid var(--rule);
+}
+
+.lp-hero__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  column-gap: clamp(32px, 5vw, 80px);
+  padding: clamp(40px, 6vw, 80px) 0 clamp(40px, 5vw, 72px);
+}
+
+.lp-hero__copy {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: clamp(20px, 2.6vw, 32px);
+  padding-top: 10px;
+}
+
+.lp-hero__copy .lp-lead {
+  max-width: 29em;
+}
+
+.lp-cta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px 28px;
+}
+
+.lp-hero__show {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin: 0;
+  min-width: 0;
+}
+
+.lp-fig {
+  display: flex;
+  gap: 16px;
+}
+
+/* the thread, held at the height it has once every row is open */
+.lp-fit {
+  position: relative;
+}
+
+.lp-fit__still {
+  visibility: hidden;
+}
+
+/* it holds the height from the first frame: nothing may open in it */
+.lp-fit__still .lp-drop {
+  animation: none;
+}
+
+.lp-fit__live {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+}
+
+.lp-hero__under {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.lp-replay {
+  appearance: none;
+  border: 0;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  color: var(--violet);
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 240ms ease;
+}
+
+.lp-replay[data-on] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.lp-facts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 0;
+  border-top: 1px solid var(--rule);
+}
+
+.lp-facts > div {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: 6px;
+  padding: 18px 24px 22px 0;
+}
+
+.lp-facts > div + div {
+  border-left: 1px solid var(--rule);
+  padding-left: 24px;
+}
+
+.lp-facts dd {
+  margin: 0;
+  font-size: clamp(1.5rem, 2.4vw, 2rem);
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.lp-facts small {
+  font-size: 14px;
+  color: var(--ink-3);
+}
+
+/* -- the thread: the one dark object --------------------------------------------------------- */
+
+.lp-thread {
+  background: var(--x-bg);
+  color: var(--x-text);
+  border-radius: 20px;
+  padding: 0 20px;
+  font-family: var(--x-font);
+  font-size: 15px;
+  font-weight: 400;
+  line-height: 20px;
+}
+
+.lp-post {
+  display: flex;
+  gap: 12px;
+  padding: 18px 0;
+}
+
+.lp-post--main {
+  padding-top: 22px;
+}
+
+/* a row that drops in: its height opens, then it is there. Keyframes, not a transition: a row
+   that arrives open plays them too, so each new answer of the demo drops in as the first did */
+.lp-drop {
+  display: grid;
+  grid-template-rows: 0fr;
+}
+
+.lp-drop[data-on] {
+  grid-template-rows: 1fr;
+  animation: lp-drop 520ms var(--ease);
+}
+
+@keyframes lp-drop {
+  from {
+    grid-template-rows: 0fr;
+  }
+}
+
+/* the row's padding sits inside what is clipped, so closed it is exactly nothing */
+.lp-drop > .lp-clip {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.lp-drop .lp-post {
+  border-top: 1px solid var(--x-line);
+}
+
+.lp-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: none;
+  width: 40px;
+}
+
+/* the thread line, from the post above down to this reply's avatar */
+.lp-rail-line {
+  width: 2px;
+  height: 18px;
+  margin-top: -18px;
+  border-radius: 2px;
+  background: var(--x-line);
+}
+
+/* the same line leaving a post, through its padding below the avatar */
+.lp-rail-stub {
+  width: 2px;
+  flex: 1;
+  margin-top: 4px;
+  border-radius: 2px;
+  background: var(--x-line);
+}
+
+.lp-avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  color: #fff;
+  font-weight: 700;
+}
+
+.lp-avatar--big {
+  background: linear-gradient(135deg, #e9b74d, #d8692b);
+}
+
+.lp-avatar--you {
+  background: linear-gradient(135deg, #2cc4e6, #3a6cf0);
+}
+
+.lp-avatar--bot {
+  background: linear-gradient(135deg, #645aff, #3b31d9);
+}
+
+.lp-avatar--bot svg {
+  width: 46%;
+  height: auto;
+  color: #fff;
+}
+
+.lp-post-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.lp-who {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.lp-who b {
+  color: var(--x-text);
+  font-weight: 700;
+}
+
+.lp-who span {
+  color: var(--x-dim);
+}
+
+/* X's own mark on a bot account's replies */
+.lp-bot-tag {
+  margin-left: 8px;
+  padding: 0 4px;
+  border: 1px solid var(--x-line);
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.lp-replying {
+  margin: 0;
+  color: var(--x-dim);
+  font-size: 13px;
+  line-height: 16px;
+}
+
+.lp-post-text {
+  margin: 2px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.lp-post-text--big {
+  margin-top: 6px;
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 26px;
+  letter-spacing: -0.01em;
+}
+
+.lp-post-meta {
+  margin: 8px 0 0;
+  color: var(--x-dim);
+  font-size: 13px;
+  line-height: 16px;
+}
+
+.lp-at {
+  color: var(--violet-2);
+}
+
+.lp-answer {
+  margin: 2px 0 0;
+  white-space: pre-line;
+  line-height: 21px;
+}
+
+.lp-silent {
+  margin: 2px 0 0;
+  color: var(--x-dim);
+}
+
+/* a reply that comes later, as a limit order's does: a line above it says when */
+.lp-later {
+  width: fit-content;
+  margin: 10px 0 2px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: rgba(143, 135, 255, 0.14);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--violet-2);
+}
+
+/* the token: one line in mono that opens into its parts, each with a rule and what it means.
+   The long form is words, so on a phone they wrap */
+.lp-parts {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  row-gap: 6px;
+  font-family: var(--mono);
+  font-weight: 500;
+  color: #fff;
+}
+
+.lp-part {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+  transition: min-width 520ms var(--ease), margin 520ms var(--ease);
+}
+
+.lp-part i {
+  font-style: normal;
+  line-height: 20px;
+}
+
+.lp-part u {
+  width: calc(100% - 4px);
+  height: 2px;
+  margin-top: 1px;
+  border-radius: 2px;
+  background: var(--violet-2);
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform 480ms var(--ease);
+  transition-delay: calc(var(--i, 0) * 70ms);
+}
+
+/* its meaning: always the same height, so the reply never jumps as they arrive */
+.lp-part em {
+  height: 12px;
+  margin-top: 5px;
+  font-style: normal;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 12px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--violet-2);
+  opacity: 0;
+  transform: translateY(-4px);
+  transition: opacity 260ms ease, transform 360ms var(--ease);
+  transition-delay: calc(var(--i, 0) * 70ms + 140ms);
+}
+
+/* not read into parts: no rule and no room for a meaning */
+.lp-parts:not(.lp-read-on) .lp-part u,
+.lp-parts:not(.lp-read-on) .lp-part em {
+  display: none;
+}
+
+/* open: a part is as wide as its meaning takes (--cap is that meaning's length) */
+.lp-read-on .lp-part {
+  min-width: max(46px, calc(var(--cap, 0) * 0.78ch + 4px));
+}
+
+.lp-read-on .lp-part + .lp-part {
+  margin-left: 4px;
+}
+
+.lp-read-on .lp-part u {
+  transform: scaleX(1);
+}
+
+.lp-read-on .lp-part em {
+  opacity: 1;
+  transform: none;
+}
+
+/* a word that is only a word: dim, with no rule and no meaning. It keeps a word's width */
+.lp-part--plain i {
+  color: var(--x-dim);
+}
+
+/* a word's space, while nothing is read into parts */
+.lp-part--plain + .lp-part,
+.lp-part + .lp-part--plain {
+  margin-left: 0.3em;
+}
+
+.lp-read-on .lp-part--plain {
+  min-width: 0;
+}
+
+/* -- the timeline: the moments of the trade, marked as they happen ---------------------------- */
+
+.lp-log__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 10px;
+}
+
+.lp-clock {
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--violet);
+}
+
+.lp-bar {
+  position: relative;
+  height: 2px;
+  background: var(--rule);
+}
+
+.lp-bar i {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: var(--violet);
+}
+
+.lp-bar b {
+  position: absolute;
+  top: -4px;
+  width: 2px;
+  height: 10px;
+  margin-left: -1px;
+  background: var(--rule-2);
+  transition: background 200ms ease;
+}
+
+.lp-bar b[data-on] {
+  background: var(--ink);
+}
+
+.lp-log ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.lp-log li {
+  display: grid;
+  grid-template-columns: 4.6rem minmax(0, 1fr);
+  align-items: baseline;
+  gap: 16px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--rule);
+  font-size: 15px;
+  color: var(--ink-4);
+  transition: color 300ms ease;
+}
+
+.lp-log li[data-on] {
+  color: var(--ink);
+}
+
+.lp-log time {
+  font-family: var(--mono);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lp-log li[data-on] time {
+  color: var(--violet);
+}
+
+/* -- sections -------------------------------------------------------------------------------- */
+
+.lp-section {
+  border-bottom: 1px solid var(--rule);
+  padding: clamp(56px, 8vw, 112px) 0;
+  scroll-margin-top: 64px;
+}
+
+.lp-sec-head {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 9fr);
+  gap: 16px clamp(24px, 5vw, 80px);
+  margin-bottom: clamp(36px, 5vw, 64px);
+}
+
+.lp-sec-index {
+  display: flex;
+  gap: 16px;
+}
+
+.lp-sec-head > div {
+  display: grid;
+  gap: 20px;
+  max-width: 46rem;
+}
+
+.lp-more {
+  margin: 24px 0 0;
+  font-size: 16px;
+}
+
+/* -- the token playground -------------------------------------------------------------------- */
+
+.lp-play {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  gap: 40px clamp(24px, 5vw, 80px);
+  align-items: start;
+}
+
+.lp-play__write {
+  display: grid;
+  /* a fixed track to the column's width: an input's own width would otherwise set it */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+}
+
+.lp-compose {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 0 14px;
+  border-bottom: 2px solid var(--ink);
+  transition: border-color 200ms ease;
+}
+
+.lp-compose:focus-within {
+  border-color: var(--violet);
+}
+
+.lp-compose--bad {
+  border-color: var(--rule-2);
+}
+
+.lp-input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: clamp(1.5rem, 2.6vw, 2.25rem);
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+}
+
+.lp-input::selection,
+.lp-input::placeholder {
+  background: none;
+}
+
+.lp-cells {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 12px 0 0;
+  border-top: 1px solid var(--rule);
+}
+
+.lp-cell {
+  min-width: 0;
+  padding: 12px 12px 14px 0;
+  transition: opacity 200ms ease;
+}
+
+.lp-cell + .lp-cell {
+  border-left: 1px solid var(--rule);
+  padding-left: 12px;
+}
+
+.lp-cell--empty {
+  opacity: 0.6;
+}
+
+.lp-cell__part {
+  margin: 8px 0 0;
+  font-family: var(--mono);
+  font-size: clamp(1.25rem, 2vw, 1.75rem);
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  color: var(--violet);
+  overflow-wrap: anywhere;
+}
+
+.lp-cell__part--none {
+  color: var(--ink-4);
+  font-weight: 400;
+}
+
+.lp-cell__mean {
+  margin: 4px 0 0;
+  font-size: 14px;
+  line-height: 1.35;
+  color: var(--ink-2);
+}
+
+.lp-read {
+  min-height: 3.6em;
+  margin: 8px 0 0;
+  font-size: clamp(1.125rem, 1.5vw, 1.375rem);
+  font-weight: 500;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+}
+
+.lp-read--bad {
+  font-size: 16px;
+  font-weight: 400;
+  color: var(--ink-2);
+}
+
+.lp-play__show {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+/* -- the figures: a limit order waiting, market making quoting ------------------------------- */
+
+.lp-figure {
+  display: grid;
+  grid-template-columns: minmax(0, 6fr) minmax(0, 5fr);
+  gap: 40px clamp(24px, 5vw, 80px);
+  align-items: center;
+}
+
+.lp-figure__thread {
+  max-width: 520px;
+}
+
+.lp-fig__box {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  margin: 0;
+}
+
+/* what the figure is at this moment: ink while it waits, violet when it has happened */
+.lp-fig__state {
+  min-height: 1.5em;
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: -0.015em;
+  color: var(--ink-3);
+  transition: color 300ms ease;
+}
+
+.lp-fig__state[data-on] {
+  color: var(--violet);
+}
+
+.lp-figure + .lp-cmds {
+  margin-top: clamp(32px, 4vw, 48px);
+}
+
+/* the chart: the price coming down to the limit. Its two labels sit over it, in the page's type */
+.lp-chart {
+  position: relative;
+  aspect-ratio: 560 / 250;
+  border-bottom: 1px solid var(--rule);
+}
+
+.lp-chart svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.lp-chart__line {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+/* the limit: a dashed rule until the price reaches it */
+.lp-chart__limit {
+  stroke: var(--rule-2);
+  stroke-width: 1.5;
+  stroke-dasharray: 5 6;
+  vector-effect: non-scaling-stroke;
+  transition: stroke 300ms ease;
+}
+
+.lp-chart__head {
+  fill: var(--paper);
+  stroke: var(--ink);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+  transition: fill 200ms ease, stroke 200ms ease;
+}
+
+/* filled: the limit and the head are PINS's own color, and whole */
+.lp-chart--filled .lp-chart__limit {
+  stroke: var(--violet);
+  stroke-dasharray: none;
+}
+
+.lp-chart--filled .lp-chart__head {
+  fill: var(--violet);
+  stroke: var(--violet);
+}
+
+/* the fill: a ring that opens out from the limit */
+.lp-chart__ring {
+  fill: none;
+  stroke: var(--violet);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+  transform-box: fill-box;
+  transform-origin: center;
+  opacity: 0;
+}
+
+.lp-chart--filled .lp-chart__ring {
+  animation: lp-ring 1.6s ease-out both;
+}
+
+@keyframes lp-ring {
+  from {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+
+  to {
+    transform: scale(4.5);
+    opacity: 0;
+  }
+}
+
+.lp-chart__tag {
+  position: absolute;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--ink-3);
+  transition: opacity 200ms ease;
+}
+
+.lp-chart__tag b {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+/* above the limit line, at its left end */
+.lp-chart__tag--limit {
+  left: 0;
+  transform: translateY(calc(-100% - 7px));
+}
+
+/* the price now: beside the head of the line, on the side the line has not come by */
+.lp-chart__tag--now {
+  color: var(--ink);
+  transform: translate(12px, -50%);
+}
+
+.lp-chart__tag--now.lp-chart__tag--flip {
+  transform: translate(calc(-100% - 12px), -50%);
+}
+
+.lp-chart--filled .lp-chart__tag--now {
+  opacity: 0;
+}
+
+/* the book: a price on each line, its size as a bar, and PINS's two quotes in violet */
+.lp-book {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--rule);
+}
+
+.lp-book__row {
+  display: grid;
+  grid-template-columns: 4.6rem minmax(0, 1fr) 3.6rem 2.9rem;
+  align-items: center;
+  gap: 12px;
+  height: 38px;
+  border-bottom: 1px solid var(--rule);
+  font-family: var(--mono);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-3);
+}
+
+.lp-book__px {
+  color: var(--ink-2);
+}
+
+.lp-book__bar {
+  height: 8px;
+  background: var(--rule);
+}
+
+.lp-book__bar i {
+  display: block;
+  height: 100%;
+  background: var(--rule-2);
+  transition: opacity 260ms ease, background 200ms ease;
+}
+
+.lp-book__qty {
+  text-align: right;
+}
+
+.lp-book__tag {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-align: right;
+  color: var(--violet);
+}
+
+/* one of PINS's quotes: violet and named. Gone: the line is only a price again */
+.lp-book__row[data-pins='on'] .lp-book__bar i,
+.lp-book__row[data-pins='fill'] .lp-book__bar i {
+  background: var(--violet);
+}
+
+.lp-book__row[data-pins='fill'] .lp-book__tag {
+  color: var(--ink-4);
+}
+
+.lp-book__row[data-pins='off'] .lp-book__bar i {
+  opacity: 0;
+}
+
+.lp-book__mid {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  border-top: 1px solid var(--ink);
+  border-bottom: 1px solid var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.lp-book__mid span {
+  color: var(--ink);
+}
+
+.lp-tally {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  margin: 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--rule);
+}
+
+.lp-tally > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lp-tally dd {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+
+/* -- the commands ---------------------------------------------------------------------------- */
+
+.lp-cmds {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--rule);
+}
+
+.lp-cmd {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 5fr) auto;
+  align-items: center;
+  gap: 16px 24px;
+  padding: 16px 0 16px 20px;
+  border-bottom: 1px solid var(--rule);
+  transition: background 180ms ease;
+}
+
+/* on hover: a violet rule on the row's edge, and the command turns violet */
+.lp-cmd::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: -1px;
+  bottom: -1px;
+  width: 2px;
+  background: var(--violet);
+  transform: scaleY(0);
+  transform-origin: center top;
+  transition: transform 260ms var(--ease);
+}
+
+.lp-cmd:hover::before {
+  transform: scaleY(1);
+}
+
+.lp-cmd:hover {
+  background: linear-gradient(90deg, rgba(77, 66, 252, 0.045), rgba(77, 66, 252, 0) 55%);
+}
+
+.lp-cmd__token {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 17px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: color 160ms ease;
+}
+
+.lp-cmd__token:hover,
+.lp-cmd:hover .lp-cmd__token {
+  color: var(--violet);
+}
+
+.lp-cmd__what {
+  color: var(--ink-3);
+  font-size: 15px;
+}
+
+.lp-cmd__acts {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.lp-cmd__acts a,
+.lp-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-3);
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  text-decoration: none;
+  cursor: pointer;
+  transition: color 160ms ease;
+}
+
+.lp-cmd__acts a:hover,
+.lp-copy:hover,
+.lp-copy[data-done] {
+  color: var(--violet);
+}
+
+/* -- set up ---------------------------------------------------------------------------------- */
+
+.lp-setup {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  gap: 40px clamp(24px, 5vw, 80px);
+  align-items: start;
+}
+
+.lp-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--ink);
+}
+
+.lp-steps li {
+  display: grid;
+  grid-template-columns: 3.5rem minmax(0, 1fr);
+  gap: 8px 16px;
+  padding: 24px 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.lp-steps b {
+  padding-top: 4px;
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--violet);
+}
+
+.lp-steps h3 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+}
+
+.lp-steps p {
+  grid-column: 2;
+  margin: 0;
+  color: var(--ink-3);
+  font-size: 15.5px;
+}
+
+.lp-know {
+  display: grid;
+  gap: 22px;
+  margin: 0;
+  padding-top: 16px;
+  border-top: 1px solid var(--ink);
+}
+
+.lp-points {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 32px clamp(24px, 5vw, 64px);
+  margin: clamp(40px, 6vw, 64px) 0 0;
+  padding-top: 28px;
+  border-top: 1px solid var(--ink);
+}
+
+.lp-know dt,
+.lp-points dt {
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+}
+
+.lp-know dd,
+.lp-points dd {
+  margin: 4px 0 0;
+  color: var(--ink-3);
+  font-size: 15px;
+}
+
+/* -- the way in, and the footer -------------------------------------------------------------- */
+
+.lp-close {
+  padding: clamp(56px, 8vw, 120px) 0;
+}
+
+.lp-close__row {
+  display: grid;
+  grid-template-columns: minmax(0, 9fr) minmax(0, 3fr);
+  gap: 32px;
+  align-items: end;
+}
+
+.lp-close__end {
+  display: grid;
+  justify-items: start;
+  gap: 14px;
+}
+
+.lp-foot {
+  border-top: 1px solid var(--ink);
+  padding: 28px 0 40px;
+  font-size: 14px;
+  color: var(--ink-3);
+}
+
+.lp-foot__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24px 48px;
+}
+
+.lp-foot__line {
+  margin: 12px 0 20px;
+}
+
+.lp-foot .lp-brand {
+  font-size: 20px;
+}
+
+.lp-foot__nav {
+  display: grid;
+  gap: 10px;
+  font-weight: 500;
+}
+
+.lp-foot__nav a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.lp-foot__nav a:hover {
+  color: var(--violet);
+}
+
+/* -- the 404: the masthead, then one line and the ways back ---------------------------------- */
+
+.lp-missing {
+  padding-block: clamp(72px, 12vw, 168px) clamp(96px, 14vw, 220px);
+}
+
+.lp-missing__title {
+  margin-top: 20px;
+}
+
+.lp-missing .lp-lead {
+  margin-top: 20px;
+}
+
+.lp-missing__acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px 28px;
+  margin-top: 36px;
+}
+
+/* -- narrower -------------------------------------------------------------------------------- */
+
+@media (max-width: 1080px) {
+  .lp-hero__grid {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 48px;
+  }
+
+  .lp-hero__copy {
+    padding-top: 0;
+  }
+
+  .lp-hero__show {
+    max-width: 640px;
+  }
+
+  .lp-play,
+  .lp-setup {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .lp-play__show {
+    max-width: 640px;
+  }
+
+  .lp-net {
+    display: none;
+  }
+
+  .lp-figure {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .lp-figure__thread {
+    max-width: 640px;
+  }
+
+  .lp-fig__box {
+    max-width: 640px;
+  }
+
+  .lp-points {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .lp-sec-head {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .lp-close__row {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+  }
+}
+
+@media (max-width: 760px) {
+  .lp-nav {
+    display: none;
+  }
+
+  /* the handle above the line: the long form is long, and a phone's line is short */
+  .lp-compose {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+
+  .lp-input {
+    font-size: 1.25rem;
+  }
+
+  .lp-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .lp-facts > div:nth-child(3),
+  .lp-facts > div:nth-child(4) {
+    border-top: 1px solid var(--rule);
+  }
+
+  .lp-facts > div:nth-child(3) {
+    border-left: 0;
+    padding-left: 0;
+  }
+
+  .lp-cells {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .lp-cell:nth-child(3) {
+    border-left: 0;
+    padding-left: 0;
+  }
+
+  .lp-cell:nth-child(n + 3) {
+    border-top: 1px solid var(--rule);
+  }
+
+  .lp-cmd {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding-left: 16px;
+  }
+
+  .lp-cmd__token {
+    grid-column: 1 / -1;
+  }
+
+  .lp-cmd__acts {
+    grid-column: 2;
+    grid-row: 2;
+  }
+
+  .lp-thread {
+    padding: 0 14px;
+    border-radius: 16px;
+  }
+
+  .lp-log li {
+    grid-template-columns: 4rem minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .lp-points {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .lp-book__row {
+    grid-template-columns: 4rem minmax(0, 1fr) 3.4rem 2.6rem;
+    gap: 8px;
+    font-size: 13px;
+  }
+
+  .lp-tally {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

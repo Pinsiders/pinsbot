@@ -1,17 +1,24 @@
-// The PINS site. It talks to the Rust server only through /api, proxied below, so the
-// session cookie, the same-origin check and the wallet sign-in all live on this site's own
-// address (BOT_PUBLIC_URL on the server). The wallet's setup actions go straight from the
-// browser to PopDEX's RPC.
+// The PINS site: two addresses in one app. The landing is pinsider.bot (and bot.pinsider.org);
+// the app is app.pinsider.bot: set up there, and the guides. Each address talks to the Rust
+// server only through /api, proxied below, so the session cookie, the same-origin check and the
+// wallet sign-in all live on the address in use (BOT_PUBLIC_URL on the server). The wallet's
+// setup actions go straight from the browser to PopDEX's RPC.
 
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// In production the reverse proxy (deploy/Caddyfile) sends /api straight to the server; this
+// In production the ingress (deploy/k3s/pins.yaml) sends /api straight to the server; this
 // rewrite serves development and setups without it. It is fixed at build time.
 const api = process.env.BOT_API_URL ?? 'http://127.0.0.1:8080';
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const dev = process.env.NODE_ENV !== 'production';
 const popdexRpc = ['https://api.popdex.xyz', 'https://testnet-api.popdex.xyz'];
+
+// The app's own address. Its pages live under /app: there the address is stripped, so its root
+// is the set-up page and app.pinsider.bot/guide is the guide. On the landing's addresses (and
+// locally) the same pages sit under /app.
+const APP_HOST = 'app.pinsider.bot';
+const SITE_HOSTS = ['pinsider.bot', 'bot.pinsider.org'];
 
 const csp = [
   "default-src 'self'",
@@ -34,8 +41,27 @@ const config = {
   // a self-contained server for the Docker image (deploy/web.Dockerfile)
   output: 'standalone',
   outputFileTracingRoot: repoRoot,
+  // development only: the local address may also be reached through a browser pane, whose
+  // requests the dev server would otherwise keep out (and the page would never come alive)
+  allowedDevOrigins: ['127.0.0.1', 'localhost'],
   async rewrites() {
-    return [{ source: '/api/:path*', destination: `${api}/api/:path*` }];
+    return {
+      beforeFiles: [
+        // the app's address: / and /guide become /app and /app/guide. Next's own files, /api
+        // and anything with a file name (the icon, the social card) stay where they are.
+        { source: '/:path((?!_next/|api/|[^/]+\\.[^/]+$).*)', has: [{ type: 'host', value: APP_HOST }], destination: '/app/:path' },
+      ],
+      afterFiles: [{ source: '/api/:path*', destination: `${api}/api/:path*` }],
+    };
+  },
+  async redirects() {
+    // the landing's addresses hand /app over to the app's own; locally /app is the app itself
+    return SITE_HOSTS.map((host) => ({
+      source: '/app/:path*',
+      destination: `https://${APP_HOST}/:path*`,
+      permanent: false,
+      has: [{ type: 'host', value: host }],
+    }));
   },
   async headers() {
     return [
