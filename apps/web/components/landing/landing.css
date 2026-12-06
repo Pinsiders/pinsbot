@@ -1,5 +1,6 @@
 /* PINS's landing, the Paper look: white paper, ink type, one violet. An editorial grid with
-   hairlines, like a printed spec sheet, and the X thread as the one dark object on the page.
+   hairlines, like a printed spec sheet, and the X thread and the closing band as the dark
+   objects on the page.
    Type: Bricolage Grotesque and IBM Plex Mono (app/(site)/layout.tsx, --font-sans and
    --font-mono). Scoped under .lp: the app's pages keep their own look (app/globals.css).
    Lengths are in rem: the scale is set once, at the end of the file. */
@@ -1372,23 +1373,327 @@
   font-size: 0.9375rem;
 }
 
-/* -- the way in, and the footer -------------------------------------------------------------- */
+/* -- the way in: a black band, with posts that keep getting a first reply (Flow.tsx) ------------ */
 
 .lp-close {
-  padding: clamp(3.5rem, 8vw, 7.5rem) 0;
+  --band-pad: clamp(4rem, 8vw, 6.5rem);
+  position: relative;
+  overflow: hidden;
+  /* tall enough for the picture, which stands behind the words and does not hold the band open */
+  min-height: calc(var(--band-pad) * 2 + 22rem);
+  padding: var(--band-pad) 0;
+  background: var(--x-bg);
+  color: #fff;
 }
 
+/* a violet light under the threads, along the bottom of the band */
+.lp-close::before {
+  content: '';
+  position: absolute;
+  left: 34%;
+  right: -10%;
+  bottom: -34%;
+  height: 76%;
+  background: radial-gradient(58% 62% at 62% 100%, rgba(77, 66, 252, 0.34), transparent 72%);
+  pointer-events: none;
+}
+
+/* the headline and the button take the left; the picture has the right half to itself */
 .lp-close__row {
+  position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 9fr) minmax(0, 3fr);
+  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
   gap: 2rem;
-  align-items: end;
+  align-items: center;
+}
+
+.lp-close__words {
+  display: grid;
+  justify-items: start;
+  gap: 2.25rem;
 }
 
 .lp-close__end {
   display: grid;
   justify-items: start;
   gap: 0.875rem;
+}
+
+/* on black the button cannot turn ink as it does on paper: it turns white. Its focus ring is
+   white too, since the violet one would vanish into it */
+.lp-close .lp-btn:hover {
+  background: #fff;
+  color: var(--ink);
+}
+
+.lp-close a:focus-visible {
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.7);
+}
+
+.lp-close .lp-label {
+  color: var(--violet-2);
+}
+
+/* the picture: the right half of the band, dissolving toward the headline */
+.lp-replies {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 46%;
+  display: grid;
+  /* the front thread's column is the widest: its commands are the long ones */
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.25fr) minmax(0, 0.9fr);
+  gap: 1.5rem;
+  padding: var(--band-pad) var(--gutter) 0 1rem;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 38%);
+  mask-image: linear-gradient(to right, transparent, #000 38%);
+  pointer-events: none;
+}
+
+/* it moves only while the band is on screen, and stands still with reduced motion */
+.lp-replies:not([data-on]) *,
+.lp-replies:not([data-on]) *::after {
+  animation-play-state: paused;
+}
+
+.lp-flow {
+  position: relative;
+  display: grid;
+  gap: 1rem;
+  align-content: start;
+  min-width: 0;
+  transform: scale(var(--s, 1));
+  transform-origin: top center;
+  opacity: var(--o, 1);
+}
+
+/* the thread's line, from the post's avatar down through its replies; it thins out with them */
+.lp-flow::before {
+  content: '';
+  position: absolute;
+  top: 1.25rem;
+  bottom: 0;
+  left: calc(0.75rem - 0.5px);
+  width: 1px;
+  background: linear-gradient(to bottom, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0.22) 66%, transparent 92%);
+}
+
+/* three threads at three depths: far and dim, the front one, then the side one */
+.lp-flow--back {
+  --s: 0.92;
+  --o: 0.66;
+}
+
+.lp-flow--front {
+  --s: 1.2;
+  --o: 1;
+}
+
+.lp-flow--side {
+  --s: 1.02;
+  --o: 0.78;
+}
+
+/* the post: an avatar and lines of writing, as shapes */
+.lp-flow__post {
+  display: grid;
+  grid-template-columns: 1.5rem minmax(0, 1fr);
+  column-gap: 0.75rem;
+  row-gap: 0.45rem;
+  align-items: center;
+}
+
+.lp-flow__avatar {
+  grid-column: 1;
+  grid-row: 1 / span 4;
+  justify-self: center;
+  width: 1.375rem;
+  height: 1.375rem;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.55);
+  background: var(--x-bg);
+}
+
+.lp-flow__bar {
+  display: block;
+  grid-column: 2;
+  height: 0.5rem;
+  border-radius: 0.25rem;
+  background: #fff;
+}
+
+.lp-flow__bar--thin {
+  height: 0.375rem;
+  border-radius: 0.1875rem;
+}
+
+/* the stream of replies: it fades in under the band and out under the post. Replies arrive
+   out of a violet glow where they light */
+.lp-flow__window {
+  position: relative;
+  height: 16rem;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 14%, #000 76%, transparent);
+  mask-image: linear-gradient(to bottom, transparent, #000 14%, #000 76%, transparent);
+}
+
+.lp-flow__window::after {
+  content: '';
+  position: absolute;
+  left: -35%;
+  right: -35%;
+  bottom: 0;
+  height: 50%;
+  background: radial-gradient(50% 52% at 50% 50%, rgba(77, 66, 252, 0.4), transparent 70%);
+  pointer-events: none;
+}
+
+.lp-flow__list {
+  display: grid;
+  grid-auto-rows: 2.75rem;
+  animation: lp-flow var(--t) linear infinite;
+  animation-delay: var(--d);
+  will-change: transform;
+}
+
+@keyframes lp-flow {
+  to {
+    transform: translateY(-50%);
+  }
+}
+
+.lp-flow__row {
+  display: grid;
+  grid-template-columns: 1.5rem minmax(0, 1fr);
+  column-gap: 0.75rem;
+  row-gap: 0.25rem;
+  align-content: center;
+}
+
+/* a reply lights when it reaches the arrival line: its delay is its place in the loop. One
+   period is taken off it, so every reply is already in its loop as the page opens */
+.lp-flow__dot,
+.lp-flow__cmd,
+.lp-flow__answer {
+  animation: lp-flow-dot var(--t) linear infinite;
+  animation-delay: calc(var(--at) * var(--t) + var(--d) - var(--t));
+}
+
+.lp-flow__dot {
+  position: relative;
+  grid-column: 1;
+  grid-row: 1 / span 3;
+  align-self: center;
+  justify-self: center;
+  width: 0.75rem;
+  height: 0.75rem;
+  border-radius: 50%;
+  background: var(--violet-2);
+}
+
+/* a ring leaves the reply's dot as it arrives */
+.lp-flow__dot::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1px solid var(--violet-2);
+  animation: lp-flow-ring var(--t) linear infinite;
+  animation-delay: calc(var(--at) * var(--t) + var(--d) - var(--t));
+}
+
+@keyframes lp-flow-ring {
+  0% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  1.5% {
+    transform: scale(1.6);
+    opacity: 0.7;
+  }
+  7%,
+  100% {
+    transform: scale(3.4);
+    opacity: 0;
+  }
+}
+
+.lp-flow__bar--name {
+  grid-column: 2;
+  height: 0.375rem;
+  border-radius: 0.1875rem;
+}
+
+.lp-flow__cmd {
+  grid-column: 2;
+  justify-self: start;
+  padding: 0 0.4375rem;
+  border-radius: 0.25rem;
+  background: rgba(143, 135, 255, 0.16);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.125rem;
+  white-space: nowrap;
+  color: #d9d6ff;
+  animation-name: lp-flow-cmd;
+}
+
+.lp-flow__cmd b {
+  font-weight: 500;
+  opacity: 0.55;
+}
+
+.lp-flow__answer {
+  grid-column: 2;
+  display: block;
+  height: 0.375rem;
+  border-radius: 0.1875rem;
+  background: rgba(255, 255, 255, 0.18);
+  transform-origin: left center;
+  animation-name: lp-flow-answer;
+}
+
+@keyframes lp-flow-dot {
+  0%,
+  1.5% {
+    background: #fff;
+  }
+  7% {
+    background: var(--violet-2);
+  }
+}
+
+@keyframes lp-flow-cmd {
+  0%,
+  1.5% {
+    background: var(--violet);
+    color: #fff;
+    box-shadow: 0 0 0 0.25rem rgba(77, 66, 252, 0.3);
+  }
+  7% {
+    background: rgba(143, 135, 255, 0.16);
+    color: #d9d6ff;
+    box-shadow: 0 0 0 0.25rem rgba(77, 66, 252, 0);
+  }
+}
+
+@keyframes lp-flow-answer {
+  0%,
+  2.5% {
+    transform: scaleX(0);
+  }
+  9% {
+    transform: scaleX(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lp-replies *,
+  .lp-replies *::after {
+    animation: none;
+  }
 }
 
 .lp-foot {
@@ -1456,7 +1761,26 @@
 
 /* -- narrower -------------------------------------------------------------------------------- */
 
+/* three threads need the width, two a little less: below 1080 the picture has the front one */
+@media (max-width: 1359px) {
+  .lp-flow--side {
+    display: none;
+  }
+
+  .lp-replies {
+    grid-template-columns: minmax(0, 0.7fr) minmax(0, 1.3fr);
+  }
+}
+
 @media (max-width: 1080px) {
+  .lp-flow--back {
+    display: none;
+  }
+
+  .lp-replies {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .lp-hero__grid {
     grid-template-columns: minmax(0, 1fr);
     row-gap: 3rem;
@@ -1507,11 +1831,41 @@
     grid-template-columns: minmax(0, 1fr);
     align-items: start;
   }
+
+  /* the words take the whole width, so the picture keeps to the right half */
+  .lp-replies {
+    left: 50%;
+    gap: 1rem;
+  }
 }
 
 @media (max-width: 760px) {
   .lp-nav {
     display: none;
+  }
+
+  /* on a phone the picture follows the words, as a band of its own that fades out below */
+  .lp-close {
+    min-height: 0;
+  }
+
+  .lp-replies {
+    position: relative;
+    left: auto;
+    height: 18rem;
+    margin-top: 2.5rem;
+    padding: 0 var(--gutter);
+    -webkit-mask-image: linear-gradient(to bottom, #000 50%, transparent);
+    mask-image: linear-gradient(to bottom, #000 50%, transparent);
+  }
+
+  /* at its own size, so it stays inside the margins */
+  .lp-flow--front {
+    --s: 1;
+  }
+
+  .lp-flow__window {
+    height: 11rem;
   }
 
   /* the handle above the line: the long form is long, and a phone's line is short */

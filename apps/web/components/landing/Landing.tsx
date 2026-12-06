@@ -19,6 +19,7 @@ import { appUrl } from '@/lib/site';
 import { WEB, liveApp } from '@/lib/version';
 
 import { Mark } from '../ui';
+import { Flow } from './Flow';
 import { LimitFigure, MakingFigure } from './Figures';
 import { Thread, Timeline, clock } from './Thread';
 import './landing.css';
@@ -616,18 +617,22 @@ export function Landing() {
           </div>
         </Section>
 
+        {/* the way in: a black band, with posts that keep getting a first reply behind the right half (Flow.tsx) */}
         <section className="lp-close" aria-labelledby="lp-close-title">
           <div className="lp-wrap lp-close__row">
-            <h2 id="lp-close-title" className="lp-h2">
-              Be first under
-              <br />
-              the next post.
-            </h2>
-            <div className="lp-close__end">
-              {start}
-              <p className="lp-label">About two minutes: a wallet, X, two signatures</p>
+            <div className="lp-close__words">
+              <h2 id="lp-close-title" className="lp-h2">
+                Be first under
+                <br />
+                the next post.
+              </h2>
+              <div className="lp-close__end">
+                {start}
+                <p className="lp-label">About two minutes: a wallet, X, two signatures</p>
+              </div>
             </div>
           </div>
+          <Flow />
         </section>
       </main>
 

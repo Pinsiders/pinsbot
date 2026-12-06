@@ -88,6 +88,13 @@ agent they approved in the app (https://app.pinsider.bot). README.md has the who
   says "DMM" and the section is titled "Democratizing Market Making." Never call a command a
   "token" in the landing's copy, where it reads like a crypto token: "command", or "one word"
   for the turbo form.
+- **Motion on the landing** (the owner's call on 2026-12-07). The owner finds base.org attractive
+  for its animation and visual elements and wants the landing to feel like that too, but never
+  with a copied element: take the spirit and draw the picture from PINS's own things. So far
+  one place, the closing band: "Be first under the next post." stands on a black band (the
+  second dark object, with the X thread) with a picture behind its right half
+  (`components/landing/Flow.tsx`): posts whose replies keep arriving, each lighting violet as
+  it lands. CSS animation only; it rests while off screen and stands still with reduced motion.
 
 ## Layout
 
