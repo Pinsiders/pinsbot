@@ -11,8 +11,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
  * they are and draws nothing.
  *
  *   app/(site)/opengraph-image.png, twitter-image.png   the wide card link previews show
- *   app/(site)/icon.png, apple-icon.png                 the mark on violet, as the X avatar
+ *   app/(site)/icon.png, apple-icon.png                 the logo, framed on its head
  *   app/(app)/icon.png, apple-icon.png                  the same, for the app's address
+ *   public/bot.png                                     the PINS account's avatar in the thread
  *
  * Chrome: $CHROME, or the usual place on a Mac. The card uses the site's two families, from
  * scripts/fonts with their licences (Latin subsets, SIL Open Font License); the thread in the
@@ -28,6 +29,17 @@ export const CARD = {
 const CHROME = process.env.CHROME ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const APP = fileURLToPath(new URL('../app/', import.meta.url));
 const font = (file) => pathToFileURL(path.join(fileURLToPath(new URL('./fonts/', import.meta.url)), file)).href;
+
+/**
+ * The owner's logo (2026-12-07): the robot on its own lavender, `logo.png` beside this script.
+ * It is framed on the head: at a favicon's or an avatar's size, the whole picture leaves the
+ * face too small to read. HEAD is x, y and the side of that square, in the logo's pixels.
+ */
+const LOGO = new URL('./logo.png', import.meta.url);
+const LOGO_SIDE = 1500;
+const HEAD = [183, 86, 1000];
+/** The logo filling a square box with its head. The box clips and gives the background. */
+const headInBox = `position:absolute;left:${(-HEAD[0] / HEAD[2]) * 100}%;top:${(-HEAD[1] / HEAD[2]) * 100}%;width:${(LOGO_SIDE / HEAD[2]) * 100}%;height:${(LOGO_SIDE / HEAD[2]) * 100}%`;
 
 /** The Pinsider mark, a P of four blocks. */
 const MARK = 'M315.16 610.42h393.67v196.84H315.16zM708.84 216.74h196.84v393.67H708.84zM315.16 19.91h393.67v196.84H315.16zM118.33 216.74h196.84v787.35H118.33z';
@@ -67,12 +79,14 @@ const face = `
 @font-face { font-family: 'IBM Plex Mono'; src: url('${font('IBMPlexMono-Medium-latin.woff2')}') format('woff2'); font-weight: 500; }
 `;
 
-// -- the icon: the mark, white on the brand's violet -------------------------------------------
+// -- the icon: the logo on its head, the page its frame ----------------------------------------
 
-const ICON = `<!doctype html><html><head><meta charset="utf-8"><style>
-html, body { margin: 0; }
-body { width: 100vw; height: 100vh; background: linear-gradient(135deg, #645aff, #3b31d9); display: grid; place-items: center; }
-</style></head><body>${mark('62vh', '#fff')}</body></html>`;
+// The frame is set in pixels, not in vw and vh: headless Chrome lays a small window out at its
+// own least size, and the picture would sit off the part of the page that is taken.
+const iconPage = (size) => `<!doctype html><html><head><meta charset="utf-8"><style>
+html, body { margin: 0; overflow: hidden; }
+body { position: relative; width: ${size}px; height: ${size}px; background: #c7d0ed; }
+</style></head><body><img src="${LOGO.href}" style="${headInBox}"></body></html>`;
 
 // -- the card -----------------------------------------------------------------------------------
 
@@ -99,7 +113,7 @@ const THREAD = `
       </span></div></div>
   </div>
   <div class="post">
-    <div class="rail">${avatar('bot', mark('19px', '#fff'))}</div>
+    <div class="rail">${avatar('bot', `<img src="${LOGO.href}" alt="">`)}</div>
     <div><div class="who"><b>PINS</b><span>@pinsbot</span><span class="tag">Automated</span></div>
       <div class="answer">🟢 Long BTC · 10x<br>💵 Size: $50.00<br>🎯 Bought 0.001083 BTC at 46,156.00<br>⚡ Post to fill: 4.80 s<br>🏦 PopDEX</div></div>
   </div>
@@ -128,7 +142,8 @@ h1 { margin-top: 18px; font-size: 92px; font-weight: 800; line-height: 0.9; lett
 .av { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 50%; color: #fff; font-weight: 700; }
 .av.big { background: linear-gradient(135deg, #e9b74d, #d8692b); }
 .av.you { background: linear-gradient(135deg, #2cc4e6, #3a6cf0); }
-.av.bot { background: linear-gradient(135deg, #645aff, #3b31d9); }
+.av.bot { position: relative; overflow: hidden; background: #c7d0ed; }
+.av.bot img { ${headInBox} }
 .who { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
 .who b { font-weight: 700; }
 .who span { color: #71767b; }
@@ -162,16 +177,21 @@ h1 { margin-top: 18px; font-size: 92px; font-weight: 800; line-height: 0.9; lett
 
 // -- write them all -----------------------------------------------------------------------------
 
-for (const [file, html, width, height] of [
-  ['icon.png', ICON, 512, 512],
-  ['apple-icon.png', ICON, 180, 180],
+for (const [file, size] of [
+  ['icon.png', 512],
+  ['apple-icon.png', 180],
 ]) {
-  const png = shoot(html, width, height);
+  const png = shoot(iconPage(size), size, size);
   for (const root of ['(site)', '(app)']) {
     writeFileSync(path.join(APP, root, file), png);
     console.log(`[brand-images] wrote app/${root}/${file}`);
   }
 }
+
+// the avatar the thread shows at 40 px: the same frame, large enough for any screen
+const avatarPng = shoot(iconPage(240), 240, 240);
+writeFileSync(new URL('../public/bot.png', import.meta.url), avatarPng);
+console.log('[brand-images] wrote public/bot.png');
 
 const cardPng = shoot(card(), 1200, 630);
 for (const name of ['opengraph-image', 'twitter-image']) {

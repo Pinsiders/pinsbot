@@ -8,8 +8,6 @@ import type { CSSProperties, ReactNode } from 'react';
 
 import type { Part } from '@/lib/command';
 
-import { Mark } from '../ui';
-
 /** A word of the reply with what it means (`l` Long, `10` 10x, `b` BTC, `50` $50); a plain one is only a word. */
 export type { Part };
 
@@ -50,7 +48,7 @@ function Row({ bot, on = true, note, children }: { bot: string; on?: boolean; no
         <div className="lp-post lp-post--answer">
           <div className="lp-rail">
             <span className="lp-avatar lp-avatar--bot">
-              <Mark />
+              <img src="/bot.png" alt="" width={40} height={40} />
             </span>
           </div>
           <div className="lp-post-body">

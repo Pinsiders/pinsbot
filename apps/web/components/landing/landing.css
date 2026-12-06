@@ -505,14 +505,16 @@
   background: linear-gradient(135deg, #2cc4e6, #3a6cf0);
 }
 
+/* PINS's avatar: the owner's logo, framed on the robot's head (scripts/brand-images.mjs) */
 .lp-avatar--bot {
-  background: linear-gradient(135deg, #645aff, #3b31d9);
+  overflow: hidden;
+  background: #c7d0ed;
 }
 
-.lp-avatar--bot svg {
-  width: 46%;
-  height: auto;
-  color: #fff;
+.lp-avatar--bot img {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 .lp-post-body {

@@ -105,7 +105,9 @@ agent they approved in the app (https://app.pinsider.bot). README.md has the who
   landing is `app/(site)/` and `components/landing/` (light root). The app is `app/(app)/`
   (dark root) with `components/setup/Setup.tsx` (set up, `/app`) and
   `components/guide/Guide.tsx` (the guide, `/app/guide`). Brand images come from
-  `scripts/brand-images.mjs`. The landing's footer links two documents: the litepaper
+  `scripts/brand-images.mjs`. The owner's logo is `apps/web/scripts/logo.png` (2026-12-07): the
+  icons of both addresses and PINS's avatar in the landing's thread (`public/bot.png`) are cut
+  from it, framed on the robot's head. The landing's footer links two documents: the litepaper
   (`apps/web/public/lite.pdf`, a copy of `docs/PINS-Litepaper.pdf`; copy it again when the
   litepaper changes) and the pitch deck at `/deck.pdf`, which gives the litepaper until the
   deck exists (a redirect in `next.config.mjs`; the owner's call on 2026-12-07). The landing's
