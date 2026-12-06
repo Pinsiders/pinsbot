@@ -1,12 +1,15 @@
 //! The JSON API the site (`apps/web`, Next.js) uses for onboarding (`onboarding.rs`). The site
-//! proxies `/api` here, so to the browser it is one origin: `BOT_PUBLIC_URL`. Served by the
-//! same Axum server as `/health`.
+//! proxies `/api` here, so to the browser it is one origin: `BOT_PUBLIC_URL`, or each of its
+//! addresses when it lists several (each serves the whole site on its own, no redirect).
+//! Served by the same Axum server as `/health`.
 //!
 //! Security:
 //! - Session: an HMAC-signed token in an HttpOnly, SameSite=Strict cookie (Secure on https).
 //! - Writes (every POST) need the `x-bot: 1` header and, when the browser sends one, an
-//!   Origin equal to `BOT_PUBLIC_URL`. A cross-site page can send neither without CORS, which
-//!   is never enabled.
+//!   Origin that is one of the site's addresses. A cross-site page can send neither without
+//!   CORS, which is never enabled.
+//! - The wallet sign-in names the address in use, and a message signed for one address is
+//!   refused on another.
 //! - Responses are never cached or framed, and never sniffed as another type.
 //! - "Connect X" (`xlogin.rs`): the callback is matched to the flow the signed-in wallet
 //!   started (by `state`, kept on the server) and to this browser (a short-lived cookie with
@@ -41,15 +44,29 @@ const XFLOW_COOKIE: &str = "bot_xflow";
 /// (client or wallet, bucket) -> (window start ms, hits in the window)
 type Hits = HashMap<(String, &'static str), (i64, u32)>;
 
+/// One address the site answers on.
+struct Addr {
+    /// `scheme://host[:port]`
+    origin: String,
+    /// `host[:port]`, as the sign-in message names it.
+    domain: String,
+    secure: bool,
+}
+
+impl Addr {
+    fn new(url: &str) -> Self {
+        let origin = url.trim().trim_end_matches('/').to_string();
+        let domain = origin.split_once("://").map_or(origin.as_str(), |(_, d)| d).to_string();
+        Self { secure: origin.starts_with("https://"), origin, domain }
+    }
+}
+
 pub struct Site {
     pub ob: Arc<Onboarding>,
     x: Arc<XLogin>,
     tokens: TokenKey,
-    /// `host[:port]`, as the sign-in message names it.
-    domain: String,
-    /// `scheme://host[:port]`
-    origin: String,
-    secure: bool,
+    /// The addresses the site answers on, the main one first.
+    addrs: Vec<Addr>,
     /// Take the client address from the reverse proxy's headers.
     trust_proxy: bool,
     config: Value,
@@ -61,22 +78,34 @@ fn now_ms() -> i64 {
 }
 
 impl Site {
-    /// `public_url` is the site's own address (`BOT_PUBLIC_URL`); `config` is what the page
+    /// `public_url` is the site's main address (`BOT_PUBLIC_URL`); `config` is what the page
     /// shows (fee, limits, network, bot).
     pub fn new(ob: Arc<Onboarding>, x: Arc<XLogin>, session_secret: &[u8], public_url: &str, config: Value) -> Self {
-        let origin = public_url.trim_end_matches('/').to_string();
-        let domain = origin.split_once("://").map_or(origin.as_str(), |(_, d)| d).to_string();
-        Self {
-            ob,
-            x,
-            tokens: TokenKey::new(session_secret),
-            secure: origin.starts_with("https://"),
-            trust_proxy: false,
-            domain,
-            origin,
-            config,
-            hits: Mutex::default(),
+        Self { ob, x, tokens: TokenKey::new(session_secret), addrs: vec![Addr::new(public_url)], trust_proxy: false, config, hits: Mutex::default() }
+    }
+
+    /// More addresses the site answers on, each on its own (the rest of `BOT_PUBLIC_URL`).
+    pub fn also_at(mut self, urls: &[String]) -> Self {
+        for u in urls {
+            let a = Addr::new(u);
+            if !self.addrs.iter().any(|b| b.origin == a.origin) {
+                self.addrs.push(a);
+            }
         }
+        self
+    }
+
+    /// The address a request came to: its Origin, or else the host it was sent to, when that is
+    /// one of the site's; the main address otherwise.
+    fn addr(&self, h: &HeaderMap) -> &Addr {
+        let text = |v: Option<&HeaderValue>| v.and_then(|v| v.to_str().ok()).map(|v| v.trim().to_ascii_lowercase());
+        if let Some(o) = text(h.get(header::ORIGIN))
+            && let Some(a) = self.addrs.iter().find(|a| a.origin == o)
+        {
+            return a;
+        }
+        let host = text(h.get("x-forwarded-host")).map(|v| v.split(',').next().unwrap_or_default().trim().to_string()).or_else(|| text(h.get(header::HOST)));
+        host.and_then(|host| self.addrs.iter().find(|a| a.domain == host)).unwrap_or(&self.addrs[0])
     }
 
     /// Trust the reverse proxy's client-address headers from any peer. Only for a deployment
@@ -149,7 +178,7 @@ impl FromRequestParts<Arc<Site>> for SameSite {
             return Err(Fail { status: 403, msg: "missing x-bot header".into() });
         }
         if let Some(o) = parts.headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-            && o != site.origin
+            && !site.addrs.iter().any(|a| a.origin == o)
         {
             return Err(Fail { status: 403, msg: "this request did not come from the PINS site".into() });
         }
@@ -181,7 +210,8 @@ async fn nonce(State(site): S, ci: ConnectInfo<SocketAddr>, h: HeaderMap, Query(
     site.limit(&peer(&site, &ci, &h), "nonce", 60, 60_000)?;
     let address = q.get("address").map(|a| a.parse::<Address>().map(|a| a.to_checksum(None)).map_err(|_| Fail::bad("bad address"))).transpose()?;
     let n = site.ob.nonce(now_ms())?;
-    Ok(Json(json!({"nonce": n, "domain": site.domain, "uri": site.origin, "address": address})))
+    let a = site.addr(&h);
+    Ok(Json(json!({"nonce": n, "domain": a.domain, "uri": a.origin, "address": address})))
 }
 
 #[derive(Deserialize)]
@@ -193,14 +223,15 @@ struct SignIn {
 async fn sign_in(State(site): S, _: SameSite, ci: ConnectInfo<SocketAddr>, h: HeaderMap, Json(b): Json<SignIn>) -> Result<Response, Fail> {
     site.limit(&peer(&site, &ci, &h), "sign_in", 30, 60_000)?;
     let now = now_ms();
-    let wallet = site.ob.sign_in(&b.message, &b.signature, &site.domain, now)?;
+    let a = site.addr(&h);
+    let wallet = site.ob.sign_in(&b.message, &b.signature, &a.domain, now)?;
     let token = site.tokens.issue(&wallet, now + TOKEN_TTL_MS);
-    let cookie = format!("{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}", TOKEN_TTL_MS / 1000, if site.secure { "; Secure" } else { "" });
+    let cookie = format!("{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}", TOKEN_TTL_MS / 1000, if a.secure { "; Secure" } else { "" });
     Ok(([(header::SET_COOKIE, cookie)], Json(site.ob.status(&wallet, now))).into_response())
 }
 
-async fn sign_out(State(site): S, _: SameSite) -> Response {
-    let cookie = format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{}", if site.secure { "; Secure" } else { "" });
+async fn sign_out(State(site): S, _: SameSite, h: HeaderMap) -> Response {
+    let cookie = format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{}", if site.addr(&h).secure { "; Secure" } else { "" });
     ([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response()
 }
 
@@ -208,11 +239,13 @@ async fn me(State(site): S, Wallet(w): Wallet) -> Json<Value> {
     Json(site.ob.status(&w, now_ms()))
 }
 
-/// Starts "Connect X": X's authorize URL for the page to open, and the flow's cookie.
-async fn x_connect(State(site): S, _: SameSite, Wallet(w): Wallet) -> Result<Response, Fail> {
+/// Starts "Connect X": X's authorize URL for the page to open, and the flow's cookie. X returns
+/// to the address the page is on.
+async fn x_connect(State(site): S, _: SameSite, h: HeaderMap, Wallet(w): Wallet) -> Result<Response, Fail> {
     site.limit(&w, "x_connect", 20, 3_600_000)?;
-    let (url, state) = site.x.start(&w, now_ms())?;
-    let flow = format!("{XFLOW_COOKIE}={state}; HttpOnly; SameSite=Lax; Path=/api/x; Max-Age=600{}", if site.secure { "; Secure" } else { "" });
+    let a = site.addr(&h);
+    let (url, state) = site.x.start(&w, &format!("{}/api/x/callback", a.origin), now_ms())?;
+    let flow = format!("{XFLOW_COOKIE}={state}; HttpOnly; SameSite=Lax; Path=/api/x; Max-Age=600{}", if a.secure { "; Secure" } else { "" });
     Ok(([(header::SET_COOKIE, flow)], Json(json!({"url": url}))).into_response())
 }
 
@@ -226,8 +259,9 @@ struct Callback {
 /// X sends the browser back here. Links the account, then returns to the page with the
 /// outcome in `?x=` (`linked`, `denied`, `not_allowed` or `failed`).
 async fn x_callback(State(site): S, ci: ConnectInfo<SocketAddr>, h: HeaderMap, Query(q): Query<Callback>) -> Response {
+    let secure = site.addr(&h).secure;
     let back = |outcome: &str| {
-        let clear = format!("{XFLOW_COOKIE}=; HttpOnly; SameSite=Lax; Path=/api/x; Max-Age=0{}", if site.secure { "; Secure" } else { "" });
+        let clear = format!("{XFLOW_COOKIE}=; HttpOnly; SameSite=Lax; Path=/api/x; Max-Age=0{}", if secure { "; Secure" } else { "" });
         ([(header::SET_COOKIE, clear), (header::LOCATION, format!("/?x={outcome}"))], StatusCode::SEE_OTHER).into_response()
     };
     if site.limit(&peer(&site, &ci, &h), "x_callback", 30, 60_000).is_err() {
@@ -316,7 +350,7 @@ async fn headers(State(site): S, mut res: Response) -> Response {
     set("x-content-type-options", "nosniff");
     set("x-frame-options", "DENY");
     set("referrer-policy", "no-referrer");
-    if site.secure {
+    if site.addrs[0].secure {
         set("strict-transport-security", "max-age=31536000");
     }
     res

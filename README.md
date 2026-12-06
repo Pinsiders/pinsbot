@@ -249,7 +249,7 @@ export BOT_ALLOW_SEND=testnet      # must equal POPDEX_NETWORK
 | `BOT_BUILDER_ADDRESS` | required with a fee | the Builder account that receives the fee (its address only) |
 | `BOT_BUILDER_FEE` | `0.001` | the fee on each fill, 0 to 0.001 (PopDEX's futures maximum, 0.1%); `0` charges none |
 | `BOT_MIN_TRADE_USD` | `15` | the smallest position, after rounding to the lot. There is no maximum of PINS's own |
-| `BOT_PUBLIC_URL` | `http://127.0.0.1:3100` | the site as users open it (https, or plain http only on 127.0.0.1 or localhost) |
+| `BOT_PUBLIC_URL` | `http://127.0.0.1:3100` | the site as users open it (https, or plain http only on 127.0.0.1 or localhost); several, comma-separated, when it answers on more than one, the main one first: each is a whole site of its own, and each needs its `/api/x/callback` registered in the X app |
 | `BOT_SESSION_SECRET` | random per start | signs the session cookies; set it so sign-ins survive a restart |
 | `BOT_AGENT_EXPIRY_DAYS` | `30` | how long an approved agent lasts; the site offers a renewal in the last 7 days |
 | `BOT_USERS_FILE` | `bot-users.redb` | the user store, an embedded database (owner-only permissions; one process at a time) |
@@ -411,8 +411,11 @@ used). `deploy/k3s/pins.yaml` is the whole setup, a template `pins-deploy` fills
 
 Settings come from the secret `pins-env` (the server's `.env`).
 
-**Domains:** PINS is `https://pinsider.bot`; `www.pinsider.bot` (a CNAME to the apex) and
-the old `bot.pinsider.org` redirect to it permanently, path kept. `app.pinsider.bot` and
+**Domains:** PINS is `https://pinsider.bot` and `https://bot.pinsider.org`, each a whole site
+of its own, with no redirect between them: the manifest's `BOT_PUBLIC_URL` lists both, so the
+wallet sign-in and Connect X work on each (both callbacks are registered in the X app).
+`www.pinsider.bot` (a CNAME to the apex) redirects to `https://pinsider.bot` permanently, path
+kept. `app.pinsider.bot` and
 `www.app.pinsider.bot` are reserved for the main app (in the certificate, not routed yet).
 Cloudflare proxies the zone in SSL mode **Full** and serves the public certificates; the
 origin serves self-signed ones like the other Pinsider sites, valid ten years:

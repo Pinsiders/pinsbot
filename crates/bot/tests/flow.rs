@@ -1556,6 +1556,72 @@ fn sign_action(key: &PrivateKeySigner, call: &Value, nonce: u64, chain: u64) -> 
     format!("0x{}", hex::encode(sig.as_bytes()))
 }
 
+/// pinsider.bot and bot.pinsider.org: one server, each address a whole site of its own. Here
+/// 127.0.0.1 is the main address and localhost the second, on the same port.
+#[tokio::test]
+async fn the_site_answers_on_each_of_its_addresses_on_its_own() {
+    let claims = temp("two-addresses");
+    let (app, s) = rig(1_000.0, &claims).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (main, other) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));
+    let base = s.lock().unwrap().base.clone();
+    let x_login = Arc::new(bot::xlogin::XLogin::new(&base, bot::xlogin::AUTHORIZE_URL, "cid", "csecret").unwrap());
+    let site = Arc::new(Site::new(app.onboarding.clone(), x_login, &[9u8; 32], &main, json!({"bot": "pinbot"})).also_at(std::slice::from_ref(&other)));
+    tokio::spawn(async move { axum::serve(listener, web::router(site).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let user = PrivateKeySigner::random();
+    let nonce_on = async |host: &str| -> Value {
+        let url = format!("{main}/api/auth/nonce?address={:#x}", user.address());
+        http.get(url).header("host", host).send().await.unwrap().json().await.unwrap()
+    };
+    let signed = |n: &Value, uri: &str| {
+        let message = format!(
+            "{} wants you to sign in with your Ethereum account:\n{}\n\nSign in to PINS.\n\nURI: {uri}\nVersion: 1\nChain ID: 1\nNonce: {}\nIssued At: {}",
+            n["domain"].as_str().unwrap(),
+            n["address"].as_str().unwrap(),
+            n["nonce"].as_str().unwrap(),
+            format_time(now_secs())
+        );
+        let signature = format!("0x{}", hex::encode(user.sign_message_sync(message.as_bytes()).unwrap().as_bytes()));
+        json!({"message": message, "signature": signature})
+    };
+
+    // the sign-in message names the address the page is on
+    let n = nonce_on(&format!("127.0.0.1:{port}")).await;
+    assert_eq!((n["domain"].as_str(), n["uri"].as_str()), (Some(format!("127.0.0.1:{port}").as_str()), Some(main.as_str())));
+    let n = nonce_on(&format!("localhost:{port}")).await;
+    assert_eq!((n["domain"].as_str(), n["uri"].as_str()), (Some(format!("localhost:{port}").as_str()), Some(other.as_str())));
+    let body = signed(&n, &other);
+
+    // a message for the second address is refused on the main one, and from anywhere else
+    let mut web = Http { base: main.clone(), cookie: None, http: http.clone() };
+    let (status, err, _) = web.post_with("/auth/sign-in", body.clone(), true, &main).await;
+    assert_eq!(status, 401, "{err}");
+    assert!(err.to_string().contains("the message is for"), "{err}");
+    assert_eq!(web.post_with("/auth/sign-in", body.clone(), true, "https://evil.example").await.0, 403);
+    // and signs in on its own
+    let (status, me, cookie) = web.post_with("/auth/sign-in", body, true, &other).await;
+    assert_eq!((status, me["wallet"].as_str()), (200, Some(format!("{:#x}", user.address()).as_str())));
+    web.cookie = Some(cookie.unwrap().split(';').next().unwrap().to_string());
+
+    // Connect X from the second address goes out and comes back there
+    let (status, start, flow) = web.post_with("/x/connect", json!({}), true, &other).await;
+    assert_eq!(status, 200);
+    let q = query_of(start["url"].as_str().unwrap());
+    assert_eq!(q["redirect_uri"], format!("{other}/api/x/callback"));
+    // the stand-in X checks that the token exchange names the same callback
+    s.lock().unwrap().oauth = Some((q["code_challenge"].clone(), q["redirect_uri"].clone()));
+    let flow = flow.unwrap().split(';').next().unwrap().to_string();
+    let back = format!("{main}/api/x/callback?state={}&code=good-code", q["state"]);
+    assert_eq!(x_return(&http, &back, Some(&flow)).await, (303, "/?x=linked".into()), "a relative return: the browser stays on its address");
+
+    // the main address still works as before
+    let (status, start, _) = web.post_with("/x/connect", json!({}), true, &main).await;
+    assert_eq!((status, query_of(start["url"].as_str().unwrap())["redirect_uri"].clone()), (200, format!("{main}/api/x/callback")));
+    let _ = std::fs::remove_file(&claims);
+}
+
 #[tokio::test]
 async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     let claims = temp("onboard");
@@ -1563,7 +1629,7 @@ async fn a_user_onboards_on_the_site_trades_their_own_account_and_leaves() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let site_url = format!("http://{}", listener.local_addr().unwrap());
     let base = s.lock().unwrap().base.clone();
-    let x_login = Arc::new(bot::xlogin::XLogin::new(&base, bot::xlogin::AUTHORIZE_URL, "cid", "csecret", &format!("{site_url}/api/x/callback")).unwrap());
+    let x_login = Arc::new(bot::xlogin::XLogin::new(&base, bot::xlogin::AUTHORIZE_URL, "cid", "csecret").unwrap());
     let site = Arc::new(Site::new(app.onboarding.clone(), x_login, &[9u8; 32], &site_url, json!({"bot": "pinbot"})));
     tokio::spawn(async move { axum::serve(listener, web::router(site).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
     let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();

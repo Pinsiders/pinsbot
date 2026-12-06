@@ -104,9 +104,13 @@ pub struct Config {
     pub master_key: Secret,
     /// PINS's Builder fee on every fill; None when no fee is charged.
     pub fee: Option<Fee>,
-    /// The site's own address, as users open it (`BOT_PUBLIC_URL`, the Next.js app in
-    /// `apps/web`): the wallet sign-in names it, and requests must come from it.
+    /// The site's main address, as users open it (`BOT_PUBLIC_URL`, the Next.js app in
+    /// `apps/web`): the wallet sign-in names the address in use, and requests must come from
+    /// one of the site's addresses.
     pub public_url: String,
+    /// More addresses the site answers on, each on its own with no redirect: the rest of a
+    /// comma-separated `BOT_PUBLIC_URL`.
+    pub also_urls: Vec<String>,
     /// Signs session cookies; random on each start when not set.
     pub session_secret: Option<Secret>,
     /// Take client addresses from the reverse proxy's headers (only where nothing but the
@@ -213,10 +217,23 @@ impl Config {
         let bind: SocketAddr = parse("BOT_BIND", get("BOT_BIND"), SocketAddr::from(([127, 0, 0, 1], 8080)))?;
         // the Next.js site (apps/web) on its port, proxying /api here. 127.0.0.1, not localhost:
         // X accepts only 127.0.0.1 as a local callback for "Connect X"
-        let public_url = get("BOT_PUBLIC_URL").unwrap_or_else(|| "http://127.0.0.1:3100".into()).trim_end_matches('/').to_string();
-        if !(public_url.starts_with("https://") || public_url.starts_with("http://127.0.0.1") || public_url.starts_with("http://localhost")) {
-            return Err("BOT_PUBLIC_URL must be https:// (plain http only on localhost)".into());
+        // several, comma-separated, when the site answers on more than one; the first is the main
+        let mut urls: Vec<String> = Vec::new();
+        for u in get("BOT_PUBLIC_URL").unwrap_or_else(|| "http://127.0.0.1:3100".into()).split(',') {
+            let u = u.trim().trim_end_matches('/').to_string();
+            if u.is_empty() || urls.contains(&u) {
+                continue;
+            }
+            if !(u.starts_with("https://") || u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost")) {
+                return Err("BOT_PUBLIC_URL must be https:// (plain http only on localhost)".into());
+            }
+            urls.push(u);
         }
+        if urls.is_empty() {
+            return Err("BOT_PUBLIC_URL is empty".into());
+        }
+        let public_url = urls.remove(0);
+        let also_urls = urls;
         let session_secret = get("BOT_SESSION_SECRET").map(Secret);
         if session_secret.as_ref().is_some_and(|s| hex::decode(s.0.trim()).map_or(true, |b| b.len() < 32)) {
             return Err("BOT_SESSION_SECRET: at least 32 bytes of hex (openssl rand -hex 32)".into());
@@ -297,6 +314,7 @@ impl Config {
             master_key,
             fee,
             public_url,
+            also_urls,
             session_secret,
             trust_proxy: switch("BOT_TRUST_PROXY", false)?,
             agent_days: parse("BOT_AGENT_EXPIRY_DAYS", get("BOT_AGENT_EXPIRY_DAYS"), 30)?,
@@ -422,6 +440,18 @@ mod tests {
         let mut v = BASE.to_vec();
         v.push(("BOT_PUBLIC_URL", "http://pin.example"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("https"));
+        let mut v = BASE.to_vec();
+        v.push(("BOT_PUBLIC_URL", "https://pinsider.bot/, https://bot.pinsider.org ,https://pinsider.bot"));
+        let c = Config::from_lookup(env(&v)).unwrap();
+        assert_eq!(
+            (c.public_url.as_str(), c.also_urls.as_slice()),
+            ("https://pinsider.bot", &["https://bot.pinsider.org".to_string()][..]),
+            "the first is the main one, no repeats"
+        );
+        assert!(Config::from_lookup(env(&BASE)).unwrap().also_urls.is_empty(), "one address by default");
+        let mut v = BASE.to_vec();
+        v.push(("BOT_PUBLIC_URL", "https://pinsider.bot,http://bot.pinsider.org"));
+        assert!(Config::from_lookup(env(&v)).unwrap_err().contains("https"), "every address is https");
         let mut v = BASE.to_vec();
         v.push(("BOT_MIN_TRADE_USD", "-1"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("BOT_MIN_TRADE_USD"));

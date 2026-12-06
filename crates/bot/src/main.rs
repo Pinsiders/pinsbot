@@ -438,10 +438,11 @@ async fn main() -> Result<(), String> {
         // what is live: this server's version, the app release it shipped in, its commit
         "version": bot::release::Release::current().json(),
     });
-    let x_login =
-        Arc::new(XLogin::new(&cfg.x_base, xlogin::AUTHORIZE_URL, &cfg.x_client_id, &cfg.x_client_secret.0, &format!("{}/api/x/callback", cfg.public_url))?);
-    tracing::info!("Connect X returns to {} (register it as a callback URL in the X app)", x_login.redirect_uri());
-    let site = Arc::new(Site::new(onboarding, x_login, &secret, &cfg.public_url, site_config).trust_proxy(cfg.trust_proxy));
+    let x_login = Arc::new(XLogin::new(&cfg.x_base, xlogin::AUTHORIZE_URL, &cfg.x_client_id, &cfg.x_client_secret.0)?);
+    for url in std::iter::once(&cfg.public_url).chain(&cfg.also_urls) {
+        tracing::info!("Connect X returns to {url}/api/x/callback on {url} (register it as a callback URL in the X app)");
+    }
+    let site = Arc::new(Site::new(onboarding, x_login, &secret, &cfg.public_url, site_config).also_at(&cfg.also_urls).trust_proxy(cfg.trust_proxy));
     let router = Router::new().route("/health", get(health)).route("/admin/unblock", post(admin_unblock)).with_state(shared).merge(web::router(site));
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.map_err(|e| e.to_string())?;
     tracing::info!("site on {} (listening on {})", cfg.public_url, cfg.bind);
