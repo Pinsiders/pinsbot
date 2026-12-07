@@ -9,7 +9,7 @@
 // the hairline fills with the clock, a figure plays while it is on screen. Nothing fades in
 // as you scroll.
 
-import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, ArrowUpRight, Download } from 'lucide-react';
 
 import { api, type Codes, type SiteConfig } from '@/lib/api';
@@ -274,6 +274,31 @@ function Points({ children }: { children: ReactNode }) {
 
 const usd = (n: number) => `$${Number.parseFloat(n.toFixed(4))}`;
 
+// -- the ways into the page ---------------------------------------------------------------------
+
+/** The menu's three ways into the page, each an address of its own with the menu's own name in it and no "#" (app/(site)/simulator, limit-orders and dmm open the landing on that section). */
+const WAYS: [path: string, section: string, name: string][] = [
+  ['/simulator', 'token', 'Simulator'],
+  ['/limit-orders', 'limits', 'Limit orders'],
+  ['/dmm', 'making', 'DMM'],
+];
+
+/** Follows a way to a section, or the brand to the top, from a click on its link: the page scrolls there and the address takes the link's place in the browser's bar. The scroll keeps the page's own rule (smooth, and still with reduced motion). A click that opens a new tab is left to the browser. */
+function follow(e: ReactMouseEvent<HTMLAnchorElement>, path: string, section: string | null) {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  if (window.location.pathname !== path) window.history.pushState(null, '', path);
+  if (section) document.getElementById(section)?.scrollIntoView();
+  else window.scrollTo(0, 0);
+}
+
+/** Where an address of the landing opens: the section its way leads to, or the top of the page. */
+function openAt(path: string) {
+  const way = WAYS.find(([way]) => way === path);
+  if (way) document.getElementById(way[1])?.scrollIntoView();
+  else window.scrollTo(0, 0);
+}
+
 // -- the page ----------------------------------------------------------------------------------
 
 export function Landing() {
@@ -282,6 +307,13 @@ export function Landing() {
     api<SiteConfig>('/config')
       .then(setCfg)
       .catch(() => setCfg(null));
+  }, []);
+
+  // back and forward move between the addresses the menu led to, as they once did between "#"-marks
+  useEffect(() => {
+    const back = () => openAt(window.location.pathname);
+    window.addEventListener('popstate', back);
+    return () => window.removeEventListener('popstate', back);
   }, []);
 
   // before the config arrives, the usual values, so nothing reflows
@@ -325,14 +357,16 @@ export function Landing() {
     <div className="lp" id="top">
       <header className="lp-mast">
         <div className="lp-wrap lp-mast__row">
-          <a className="lp-brand" href="#top" aria-label="PINS, top of the page">
+          <a className="lp-brand" href="/" aria-label="PINS, top of the page" onClick={(e) => follow(e, '/', null)}>
             <Mark />
             PINS
           </a>
           <nav className="lp-nav" aria-label="Sections">
-            <a href="#token">Simulator</a>
-            <a href="#limits">Limit orders</a>
-            <a href="#making">DMM</a>
+            {WAYS.map(([path, section, name]) => (
+              <a key={path} href={path} onClick={(e) => follow(e, path, section)}>
+                {name}
+              </a>
+            ))}
             <a href={appUrl('/guide')}>Guide</a>
           </nav>
           <div className="lp-mast__end">
@@ -371,7 +405,7 @@ export function Landing() {
                 </p>
                 <div className="lp-cta">
                   {start}
-                  <a className="lp-link" href="#token">
+                  <a className="lp-link" href="/simulator" onClick={(e) => follow(e, '/simulator', 'token')}>
                     Try a command
                   </a>
                 </div>
@@ -639,7 +673,7 @@ export function Landing() {
       <footer className="lp-foot">
         <div className="lp-wrap lp-foot__row">
           <div>
-            <a className="lp-brand" href="#top" aria-label="PINS, top of the page">
+            <a className="lp-brand" href="/" aria-label="PINS, top of the page" onClick={(e) => follow(e, '/', null)}>
               <Mark />
               PINS
             </a>

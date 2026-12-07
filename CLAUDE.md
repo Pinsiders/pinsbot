@@ -83,11 +83,16 @@ agent they approved in the app (https://app.pinsider.bot). README.md has the who
   app's pages keep the old dark look only until their own redesign, which the owner left for
   later: do not restyle them unprompted, only keep them working.
 - **The landing's names and words** (the owner's call on 2026-12-07). The first section is
-  "Simulator" (in the nav and as its label; its address is still `#token`), titled "One word.
-  Read by position." The owner calls market making DMM, "Democratizing Market Making": the nav
-  says "DMM" and the section is titled "Democratizing Market Making." Never call a command a
+  "Simulator" (in the nav and as its label), titled "One word. Read by position." The owner
+  calls market making DMM, "Democratizing Market Making": the nav says "DMM" and the section is
+  titled "Democratizing Market Making." Never call a command a
   "token" in the landing's copy, where it reads like a crypto token: "command", or "one word"
   for the turbo form.
+- **No "#" in the landing's addresses** (the owner's call on 2026-12-07). The menu's three links
+  are addresses of their own, named as the menu names them: `/simulator`, `/limit-orders` and
+  `/dmm`. Each is the landing opened on its section (`app/(site)/opened.tsx` and a folder per
+  address); a click on the landing changes the address and scrolls there (`follow` in
+  `Landing.tsx`). Write any new link to a section in that form, not as `#name`.
 - **Motion on the landing** (the owner's call on 2026-12-07). The owner finds base.org attractive
   for its animation and visual elements and wants the landing to feel like that too, but never
   with a copied element: take the spirit and draw the picture from PINS's own things. So far
