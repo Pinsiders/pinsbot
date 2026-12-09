@@ -556,8 +556,11 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, s
     let fair = fair_for(sig, &run.market, mid, now_ms);
     run.score_marks(fair.map_or(mid, |f| f.fair), now_ms);
     run.last_fair = fair.map_or(mid, |f| f.fair);
-    // the price jumped: step aside for a while
-    if s.pause_bps > 0.0 && run.last_mid > 0.0 && (mid - run.last_mid).abs() / run.last_mid * 10_000.0 > s.pause_bps {
+    // the price jumped: step aside for a while. Measured on the outside price when there is
+    // one: a thin PopDEX book (gold's top levels are a few tens of dollars) flickers by tens of
+    // basis points without the market moving at all
+    let watched = fair.map_or(mid, |f| f.fair);
+    if s.pause_bps > 0.0 && run.last_mid > 0.0 && (watched - run.last_mid).abs() / run.last_mid * 10_000.0 > s.pause_bps {
         run.paused_until_ms = now_ms + s.pause_ms;
         run.pauses += 1;
         tracing::info!(
@@ -565,11 +568,11 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, s
             run.author_id,
             run.market,
             run.last_mid,
-            mid,
+            watched,
             s.pause_ms / 1000
         );
     }
-    run.last_mid = mid;
+    run.last_mid = watched;
     let flat = run.inventory.abs() < spec.lot / 2.0;
     run.held_since_ms = if flat { None } else { run.held_since_ms.or(Some(now_ms)) };
     // held too long: closed at the market, so a turn of the price can cost no more
@@ -1170,6 +1173,36 @@ mod tests {
         sig.on_ref("BTC", 0, 59_952.0, now + 21);
         assert_eq!(step(&mut r, &paper, now + 30, &st, &sig, &push).await, Step::Continue);
         assert!(r.inventory.abs() < 1e-12 && r.fast_exits == 1, "closed ahead of the move: {r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_flickering_book_is_no_jump_when_the_outside_price_holds() {
+        use crate::command::Exchange;
+        use crate::prices::PriceBook;
+        use crate::venues::paper::Paper;
+        let prices = PriceBook::default();
+        let now = bot_popdex::ws::now_ms();
+        let paper = Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(crate::markets::tests::fixture(0.0)), prices.clone(), 1_000.0);
+        let st = Settings { on: true, check_ms: 0, ..Settings::default() };
+        let (sig, push) = (Signals::new(), Push::off());
+        let mut t = now - 30_000;
+        while t < now {
+            sig.on_book("BTC", 59_995.0, 60_005.0, t);
+            sig.on_ref("BTC", 0, 60_000.0, t + 1);
+            prices.set("BTCUSDT", 59_995.0, 60_005.0, t);
+            t += 250;
+        }
+        let mut r = Run::new("ana", "BTC", "PopDEX paper", 1, now, 1_000.0, 25.0, 0.0);
+        step(&mut r, &paper, now, &st, &sig, &push).await;
+        // a thin top level moves the book 40 bp for a moment; outside, nothing moved
+        sig.on_book("BTC", 60_235.0, 60_245.0, now + 10);
+        sig.on_ref("BTC", 0, 60_000.0, now + 11);
+        step(&mut r, &paper, now + 20, &st, &sig, &push).await;
+        assert_eq!(r.pauses, 0, "no pause for a flicker: {r:?}");
+        // a real move outside does pause
+        sig.on_ref("BTC", 0, 60_300.0, now + 30);
+        step(&mut r, &paper, now + 40, &st, &sig, &push).await;
+        assert_eq!(r.pauses, 1, "{r:?}");
     }
 
     #[test]

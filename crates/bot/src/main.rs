@@ -78,6 +78,33 @@ async fn admin_unblock(State(s): State<Arc<Shared>>, headers: HeaderMap, Json(b)
     }
 }
 
+#[derive(serde::Deserialize)]
+struct MakeStop {
+    /// The user's numeric X id.
+    x_id: String,
+}
+
+/// `POST /admin/make-stop {"x_id": "123"}` with the admin token: ends that user's market making
+/// as their own `make stop` would, and posts its reply under the post that started it. For a
+/// user who cannot post (the owner's call on 2026-12-09). Same reach as `/admin/unblock`.
+async fn admin_make_stop(State(s): State<Arc<Shared>>, headers: HeaderMap, Json(b): Json<MakeStop>) -> (StatusCode, Json<Value>) {
+    let Some(token) = s.admin_token.as_deref() else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "the admin endpoint is off: set BOT_ADMIN_TOKEN"})));
+    };
+    let given = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+    if !same_secret(given.as_bytes(), token.as_bytes()) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "wrong admin token"})));
+    }
+    match s.app.stop_run(b.x_id.trim()).await {
+        Ok(Some(text)) => {
+            tracing::info!("admin stopped the market making of {}", b.x_id);
+            (StatusCode::OK, Json(json!({"stopped": true, "reply": text})))
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error": "no market making runs for that user"}))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
+    }
+}
+
 async fn health(State(s): State<Arc<Shared>>) -> Json<Value> {
     let h: Health = s.app.health.lock().expect("health lock").clone();
     Json(json!({
@@ -499,7 +526,12 @@ async fn main() -> Result<(), String> {
         tracing::info!("Connect X returns to {url}/api/x/callback on {url} (register it as a callback URL in the X app)");
     }
     let site = Arc::new(Site::new(onboarding, x_login, &secret, &cfg.public_url, site_config).also_at(&cfg.also_urls).trust_proxy(cfg.trust_proxy));
-    let router = Router::new().route("/health", get(health)).route("/admin/unblock", post(admin_unblock)).with_state(shared).merge(web::router(site));
+    let router = Router::new()
+        .route("/health", get(health))
+        .route("/admin/unblock", post(admin_unblock))
+        .route("/admin/make-stop", post(admin_make_stop))
+        .with_state(shared)
+        .merge(web::router(site));
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.map_err(|e| e.to_string())?;
     tracing::info!("site on {} (listening on {})", cfg.public_url, cfg.bind);
     // Nothing to switch off on the way out: both streams bill what they deliver, and with no

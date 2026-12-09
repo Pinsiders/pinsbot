@@ -583,6 +583,17 @@ impl App {
         Some((first.post_id.clone(), first.exclude.clone(), maker::ended_reply(&legs, why, &closed, bot_popdex::ws::now_ms())))
     }
 
+    /// Ends `author`'s market making as their own `make stop` would: every leg's quotes
+    /// cancelled, what each holds closed, and the reply under the post that started it. For the
+    /// admin endpoint, when the user cannot post (the owner's call on 2026-12-09). Returns the
+    /// reply, or None when nothing runs.
+    pub async fn stop_run(&self, author: &str) -> Result<Option<String>, String> {
+        let venue = self.accounts.pick(author, None, bot_popdex::ws::now_ms())?;
+        let Some((post, exclude, text)) = self.end_run(author, &End::User, None, venue.as_ref()).await else { return Ok(None) };
+        self.queue_reply_to(&post, author, &exclude, text.clone());
+        Ok(Some(text))
+    }
+
     /// Before a trade of `author`'s own in one of their run's markets: that leg's quotes are
     /// pulled and it places none for a while, so their order never meets them; then it goes on,
     /// with what the account holds apart from it read again. It never stops for this.
