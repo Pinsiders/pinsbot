@@ -1,7 +1,8 @@
 # SCALE
 
 What PINS needs at 10, 100, 1,000, 10,000, 100,000 and 1,000,000 users, worked out from the
-limits in [LIMITS.md](LIMITS.md) as they stand on 2026-12-05.
+limits in [LIMITS.md](LIMITS.md) as they stand on 2026-12-05, and market making from what was
+measured on 2026-12-09.
 
 **Keep in step with LIMITS.md:** every number here comes from a value there. When LIMITS.md
 changes (a new plan with X, a higher PopDEX budget, more workers), redo the tables below in the
@@ -99,23 +100,27 @@ above while limits are a small share of trades, but both grow with them:
 
 ## Market making
 
-A run is five legs. Prices come over WebSockets at no weight. A run's PopDEX weight
-(LIMITS.md): its reads, about 20 a minute with its fills pushed (the first 10 wallets per IP,
-PopDEX's cap) and about 60 plus history reads without, and its moves, about 3 to 7 each, tens
-a minute in a fast market; call it 200 and 300 on a typical mix until the minute log
-(`PopDEX weight: at most ...`) gives the measured figure. The budget left for runs is what the
-trades do not use: background reads give way at 7/12 of the limit.
+A run is five legs. Prices come over WebSockets at no weight. **Measured on 2026-12-09: one
+run, with its fills pushed and no trades, keeps the IP at about 700 weight a minute (541 to
+806).** Its reads are about 20 of that; the rest is its quote moves (sends, and each new quote's
+receipt checks). A run whose fills are read instead (past PopDEX's 10 pushed wallets) costs
+about 50 to 100 more. Quotes give way to trades at the soft share (7/12 of the limit), so runs
+fit in that share, beside the trades.
 
-| PopDEX limit for the IP (`POPDEX_WEIGHT_LIMIT`) | Left for runs, trades quiet | Runs, fills pushed (10 at most today) | Runs, fills read |
+| PopDEX limit for the IP (`POPDEX_WEIGHT_LIMIT`) | Soft share (7/12) | Runs at about 700 each | Also needed |
 |---|---|---|---|
-| 1,200 (today) | about 550 | about 2 | about 1 |
-| 6,000 | about 3,300 | about 16 | about 5 |
-| 30,000 | about 17,000 | about 85 | about 28 |
-| 120,000 | about 70,000 | about 350 | about 115 |
+| 1,200 (today) | 700 | **1** (a second slows quotes and trades) | |
+| 6,000 | 3,500 | about 5 | |
+| 30,000 | 17,500 | about 25 | PopDEX's pushed wallets raised from 10 |
+| 120,000 | 70,000 | about 100 | the same, and more than one sending IP or a partnership |
+
+- **Tens of people at once** need about 30,000 weight a minute for the IP and pushed wallets
+  for each of them. Batched orders, when PopDEX turns them back on, halve a move's sends.
+- **The soft share** can rise for market making once the limit is high enough that trades
+  keep plenty (`budget` in `crates/popdex`, 7/12 today).
 
 - **The push:** PopDEX lets one IP follow 10 wallets on account channels. Past that, runs read
-  their orders and cost about three times the weight; asking PopDEX for more pushed wallets is
-  worth more than a higher weight limit.
+  their orders: more weight, and fills known up to 5 s later, which costs on the price.
 - **Checks at once:** 32 legs are checked at the same time at most (`maker.rs`,
   `MAX_PARALLEL`); a check that moves a quote takes about 0.3 to 1 s (the send and its
   receipt), one that does not takes microseconds. More runs need a higher `MAX_PARALLEL`.
@@ -129,7 +134,17 @@ trades do not use: background reads give way at 7/12 of the limit.
 
 ## What each size needs
 
-**10 and 100 users: nothing new.** Every limit stays at or under 10%. X costs about $24 and $240 a month.
+**10 and 100 users: nothing new for trading.** Every limit stays at or under 10%. X costs about
+$24 and $240 a month. **Market making is the exception**: each run takes about 700 weight a
+minute, so today's IP carries one; 10 runs need about 12,000 a minute and 10 pushed wallets
+(PopDEX's cap today), and more runs need both raised (see "Market making").
+
+**What to ask PopDEX for, in order (2026-12-09):**
+1. Pushed wallets on account channels for the IP: 10 now, about 100 for tens of runs.
+2. The IP's weight limit: 1,200 now, about 30,000 a minute for tens of runs.
+3. Batched orders (`batchPlaceOrders`) turned back on: one transaction a move, not two.
+4. VIP 3 maker terms for PINS's users: maker fees from 0.01% to 0, the cost per $1M from about
+   $120 in fees to $20.
 
 **1,000 users:**
 - Replies: a burst minute uses @pinsbot's whole 15-minute allowance. Re-queue replies X refuses

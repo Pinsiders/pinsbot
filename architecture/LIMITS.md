@@ -2,7 +2,8 @@
 
 Every rate limit, cap and price PINS runs into today, and what PINS uses of each. Checked on
 2026-12-05 against X's and PopDEX's docs, the X Developer Console and measurements on the
-production server (pinsider.bot, PopDEX testnet).
+production server (pinsider.bot, PopDEX testnet); PopDEX's limits and market making measured
+again on 2026-12-09.
 
 **Keep SCALE.md in step:** SCALE.md works out what each number of users needs from the values
 here. When a value in this file changes, update SCALE.md in the same commit.
@@ -78,7 +79,8 @@ and a few account reads (about $0.05), $0.87 in all. Credit left: $4.13 free (ex
 | REST and RPC reads, per IP | 1,200 weight per 60 s, sliding; the server's one IP (`POPDEX_WEIGHT_LIMIT`; background reads give way at 7/12 of it, 700 today) |
 | Burst | an upstream per-second limit may also apply (PopDEX does not give it) |
 | On 429 | stop, wait `Retry-After` (or back off), then retry |
-| WebSocket, per IP | 10 connections, 30 new a minute, 1,000 subscriptions, 10 wallets on account channels, 2,000 messages sent a minute; **market making uses two** (one for the book of its markets, one for its wallets' orders and fills, at most 10 wallets); trades use none |
+| WebSocket, per IP | 10 connections, 30 new a minute, 1,000 subscriptions, **10 wallets on account channels**, 2,000 messages sent a minute; **market making uses two** (one for the book of its markets, one for its wallets' orders and fills, at most 10 wallets); trades use none. Outside prices take three more connections, to Binance and OKX, not PopDEX's |
+| Write quota per account | see "PopDEX: orders and accounts"; counted on the account traded, not the agent or the IP |
 
 Weights of the calls PINS makes:
 
@@ -94,8 +96,8 @@ Weights of the calls PINS makes:
 | `eth_getTransactionReceipt` | 2 (measured) | one or two a transaction |
 | `eth_sendRawTransaction` | 1 by PopDEX's text, 10 by its table | each order and each leverage change |
 | Symbols and futures tiers | 1 each | once an hour |
-| Open orders, order history | 5, 20 | market making: every check of a run (5 s), the history only for quotes that left the open list; background reads |
-| A post-only quote, a cancel | 1 each by text, 10 by the table, plus their receipts | market making: when a quote moves, one transaction each, back to back (PopDEX's RPC refuses batched orders: `-32007 Method temporarily disabled`, testnet, 2026-12-05) |
+| Open orders, order history | 5, 20 | market making: one open orders read for all of an account's legs, every 15 s with its fills pushed, every 5 s without; the history (per market) only for quotes that left the open list; background reads |
+| A post-only quote, a cancel | 1 each by text, 10 by the table, plus the new quote's receipt checks (2 each) | market making: when a quote moves, one transaction each, back to back (PopDEX's RPC refuses batched orders: `-32007 Method temporarily disabled`, testnet, 2026-12-05 and still on 2026-12-09); a move's cancel receipts are not awaited |
 
 Market making, per run (five legs): prices come over WebSockets and cost no weight. Its legs
 read the account's open orders together, one read for all five (weight 5) on a shared grid:
@@ -121,7 +123,7 @@ before they fail.
 
 | Limit | Value |
 |---|---|
-| Write quota per account (place, amend, cancel) | 10,000 base, plus 1 per USD of lifetime volume, up to 500,000; never expires. Market making spends 2 a move of a quote (a cancel and a place), and each $100 fill adds 100 |
+| Write quota per account (place, amend, cancel) | 10,000 base, plus 1 per USD of lifetime volume, up to 500,000; never expires. Market making spends 2 a move of a quote (a cancel and a place), and each $25 fill adds 25 |
 | Cancel quota per account | 10,000 base, same growth; used after the write quota runs out |
 | Quota exhausted | JSON-RPC error -32001 (writes) or -32002 (cancels), `Retry-After: 10` |
 | Price band | 10% from PopDEX's price on every market (`buyLimitPriceRatio` and `sellLimitPriceRatio` 0.1); PINS sends the full 10% on market orders, and refuses a buy limit more than 10% above the price or a sell limit more than 10% below it |
@@ -130,6 +132,9 @@ before they fail.
 | Leverage | each market's first tier (100x on BTC, ETH and SOL); no cap of PINS's own |
 | Builder fee | futures at most 0.15% (testnet config), PINS charges 0.1% on trades and 0.002% on market making (`BOT_MAKER_BUILDER_FEE`); spot at most 1% |
 | Builder account | at least $1,000 of equity to collect fees; fees are withdrawn at $1 or more, by the Builder's own key (not on the server) |
+| Trading fees (VIP tiers, `GET /api/v1/config/fee-rate`) | maker 0.01% and taker 0.032% at VIP 0; maker 0 from VIP 3; a maker rebate from VIP 6. Market making pays the maker fee on every fill, so VIP 3 takes its fees from $120 to $20 per $1M (PINS's 0.002% alone) |
+| Order types that matter to a maker | post-only (PINS's quotes); BBO pricing on `placeOrder` (`Queue1`: the same-side best when it executes; not used yet); no amend; no batch (refused) |
+| Block order | oracle updates first, then post-only orders, then cancels, then limit and market orders: a cancel in the same block as a taker always runs first |
 | Call time from the server | about 0.3 s a call on a warm connection (PopDEX's servers are far from Frankfurt) |
 
 ## PINS itself
@@ -150,6 +155,16 @@ before they fail.
 | Limit watcher's backup timer | 10 min when the price is more than 5% from the limit, 90 s past 1%, 20 s nearer; at once when the price reaches it, then every 10 s while it stays there |
 | A limit order followed | 7 days at most; kept in `limits.json` beside the users store |
 | Market making | off until `BOT_MAKER=on`; one run per user, five legs at 10x (`BOT_MAKER_MARKETS`, `BOT_MAKER_LEVERAGE`); quotes of $25, or what the balance carries if less, shrinking as it runs down (`BOT_MAKER_QUOTE_USD`); each leg looks every 1 s (`BOT_MAKER_CHECK_MS`) and at once on a 1 basis point move of its fair price (`BOT_MAKER_WAKE_BPS`), 32 legs at once at most; a quote moves when 1 basis point behind (`BOT_MAKER_REQUOTE_BPS`) and at once when too keen; closes what it holds when fair is 4 basis points through the touch (`BOT_MAKER_TAKER_EXIT_BPS`); quotes pulled for 60 s after a jump over 30 basis points (`BOT_MAKER_PAUSE_BPS`); what it held 10 min is closed (`BOT_MAKER_MAX_HOLD_MIN`); never stops on its own: only `make stop` or a balance that cannot carry a quote; refusals retried up to 16 checks apart; kept in `makers.json` |
+
+## Measured (2026-12-09, testnet): market making
+
+| What | Value |
+|---|---|
+| PopDEX weight with one five-market run and no trades | **541 to 806 a minute** (the server's minute log), about 700 on a typical minute, against 1,200 |
+| What the weight goes to | quote moves above all (sends and the new quotes' receipts); the shared open orders read is about 20 a minute |
+| Effect at 1,200 | the ticker poll (optional) is skipped now and then; a second run would push the IP past the soft share and slow quote moves, and trades would wait on PopDEX's throttle |
+| Lead of outside prices over PopDEX's book | BTC: Binance about 1.4 s (PopDEX's index about 0.9 s); gold: OKX 0.1 to 0.2 s; ETH: none; S&P 500, Nasdaq 100: weak (`architecture/DMM.md`) |
+| One-second moves | BTC about 3 bps, ETH 2.7, Nasdaq 1.1, gold 0.4, S&P 500 0.3 |
 
 ## Measured (2026-12-04, testnet)
 
