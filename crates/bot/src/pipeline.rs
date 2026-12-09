@@ -26,7 +26,7 @@ use tracing::Instrument;
 use crate::accounts::Accounts;
 use crate::command::{Action, Parsed, parse};
 use crate::lanes::{Lanes, Queues};
-use crate::maker::{self, End, MARGIN_ROOM, MAX_PARALLEL, Makers, Run, Step, quote_fits};
+use crate::maker::{self, ACCOUNT_RETRY_MS, End, MARGIN_ROOM, MAX_PARALLEL, Makers, Run, Step, quote_fits};
 use crate::markets::Market;
 use crate::mentions::{MentionRef, snowflake_ms};
 use crate::onboarding::Onboarding;
@@ -528,16 +528,24 @@ impl App {
     async fn maker_check(&self, key: String) {
         let _done = Checked { makers: &self.makers, author: key.clone() };
         let turn = self.makers.turn(&key);
-        let _turn = turn.lock().await;
+        let in_turn = turn.lock().await;
         // stopped meanwhile
         let Some(mut run) = self.makers.get(&key) else { return };
         let author = run.author_id.clone();
         let now = bot_popdex::ws::now_ms();
         let venue = match self.accounts.pick(&author, None, now) {
             Ok(v) => v,
+            // kept, never dropped: its quotes are still on the book and only this account can
+            // take them off. Looked at again in a minute (an account still loading after a
+            // restart, an approval renewed in the app)
             Err(e) => {
-                tracing::warn!("market making of {author} on {} dropped: {e}", run.market);
-                self.makers.remove(&key);
+                if run.errors == 0 {
+                    tracing::warn!("market making of {author} on {}: the account cannot be used now ({e}); kept, tried again in a minute", run.market);
+                }
+                run.errors = run.errors.saturating_add(1);
+                run.last_error = Some(e);
+                run.next_check_ms = now + ACCOUNT_RETRY_MS;
+                self.makers.put(run);
                 return;
             }
         };
@@ -545,30 +553,28 @@ impl App {
             Step::Continue => self.makers.put(run),
             Step::End(why) => {
                 tracing::info!("market making of {author} ended on {}: {why:?}", run.market);
-                let text = self.end_run(&author, &why, Some(run), venue.as_ref()).await;
-                if let Some(first) = text {
-                    self.queue_reply_to(&first.0, &author, &first.1, first.2);
+                // kept as it is now and its turn let go: the run is ended in one place for the
+                // user, which takes every leg in its own turn (this one too). Two legs that end
+                // at once then give one reply, not one each with half the figures
+                self.makers.put(run);
+                drop(in_turn);
+                if let Some((post, exclude, text)) = self.end_run(&author, &why, venue.as_ref()).await {
+                    self.queue_reply_to(&post, &author, &exclude, text);
                 }
             }
         }
     }
 
-    /// Ends all of `author`'s legs: `current` is one already in its turn (a check that ended);
-    /// the others are taken in theirs. Returns (post, excluded, reply), or None when nothing ran.
-    async fn end_run(&self, author: &str, why: &End, current: Option<Run>, venue: &dyn crate::venues::Venue) -> Option<(String, Vec<String>, String)> {
-        let current_key = current.as_ref().map(Run::key);
+    /// Ends all of `author`'s legs, each in its turn, one end at a time per user: a second end
+    /// that comes meanwhile (another leg spent, a `make stop`) finds nothing left and says
+    /// nothing. Returns (post, excluded, reply), or None when nothing ran.
+    async fn end_run(&self, author: &str, why: &End, venue: &dyn crate::venues::Venue) -> Option<(String, Vec<String>, String)> {
+        let ending = self.makers.ending(author);
+        let _one_end = ending.lock().await;
         let mut legs = Vec::new();
         let mut closed = Vec::new();
-        if let Some(mut run) = current {
-            closed.push(maker::finish(&mut run, venue).await);
-            self.makers.remove(&run.key());
-            legs.push(run);
-        }
-        for other in self.makers.legs(author) {
-            let k = other.key();
-            if Some(&k) == current_key.as_ref() {
-                continue;
-            }
+        for leg in self.makers.legs(author) {
+            let k = leg.key();
             let turn = self.makers.turn(&k);
             let _turn = turn.lock().await;
             let Some(mut run) = self.makers.get(&k) else { continue };
@@ -576,10 +582,10 @@ impl App {
             self.makers.remove(&k);
             legs.push(run);
         }
+        let first = legs.first()?.clone();
         if let Some(w) = venue.account_address() {
             self.mm_push.untrack(&w);
         }
-        let first = legs.first()?.clone();
         Some((first.post_id.clone(), first.exclude.clone(), maker::ended_reply(&legs, why, &closed, bot_popdex::ws::now_ms())))
     }
 
@@ -589,7 +595,7 @@ impl App {
     /// reply, or None when nothing runs.
     pub async fn stop_run(&self, author: &str) -> Result<Option<String>, String> {
         let venue = self.accounts.pick(author, None, bot_popdex::ws::now_ms())?;
-        let Some((post, exclude, text)) = self.end_run(author, &End::User, None, venue.as_ref()).await else { return Ok(None) };
+        let Some((post, exclude, text)) = self.end_run(author, &End::User, venue.as_ref()).await else { return Ok(None) };
         self.queue_reply_to(&post, author, &exclude, text.clone());
         Ok(Some(text))
     }
@@ -638,7 +644,7 @@ impl App {
             Err(why) => return not_executed(&why, None).into(),
         };
         if p.action == Some(Action::MakeStop) {
-            let Some((_, _, text)) = self.end_run(author_id, &End::User, None, venue.as_ref()).await else {
+            let Some((_, _, text)) = self.end_run(author_id, &End::User, venue.as_ref()).await else {
                 return not_executed("market making is not running", Some("make start")).into();
             };
             t.mark("market making stopped");

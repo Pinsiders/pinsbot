@@ -859,6 +859,211 @@ async fn market_making_tries_again_shrinks_its_quotes_and_ends_only_when_the_bal
     let _ = std::fs::remove_file(&claims);
 }
 
+/// A paper venue the test can turn against market making: quotes refused, or put off for a
+/// busy weight budget, the balance it says, and position reads that take a while (on PopDEX
+/// ending a market takes seconds: cancels, receipts, reads).
+struct Gated {
+    inner: Paper,
+    balance: Mutex<Option<f64>>,
+    refuse: std::sync::atomic::AtomicBool,
+    busy: std::sync::atomic::AtomicBool,
+    slow_reads_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Gated {
+    fn new(book: &PriceBook) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(popdex_markets()), book.clone(), 1_000.0),
+            balance: Mutex::new(None),
+            refuse: Default::default(),
+            busy: Default::default(),
+            slow_reads_ms: Default::default(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Venue for Gated {
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+    fn exchange(&self) -> Exchange {
+        self.inner.exchange()
+    }
+    fn spec(&self, m: &Market) -> Result<bot::venues::Spec, String> {
+        self.inner.spec(m)
+    }
+    async fn available_usd(&self) -> Result<f64, String> {
+        let set = *self.balance.lock().unwrap();
+        match set {
+            Some(b) => Ok(b),
+            None => self.inner.available_usd().await,
+        }
+    }
+    async fn open(&self, m: &Market, side: i8, usd: f64, leverage: u32) -> Result<bot::venues::Fill, String> {
+        self.inner.open(m, side, usd, leverage).await
+    }
+    async fn close(&self, m: &Market) -> Result<bot::venues::Fill, String> {
+        self.inner.close(m).await
+    }
+    fn price(&self, m: &Market) -> Option<(f64, f64)> {
+        self.inner.price(m)
+    }
+    async fn maker_orders(&self, m: &Market, cancel: &[u128], place: &[bot::venues::MakerOrder]) -> Result<Vec<Option<u128>>, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !place.is_empty() && self.busy.load(SeqCst) {
+            return Err(bot::venues::BUDGET_BUSY.into());
+        }
+        if !place.is_empty() && self.refuse.load(SeqCst) {
+            return Err("PopDEX refused the quote (code 3010)".into());
+        }
+        self.inner.maker_orders(m, cancel, place).await
+    }
+    async fn order_states(&self, m: &Market, ids: &[u128]) -> Result<Vec<bot::venues::OrderState>, String> {
+        self.inner.order_states(m, ids).await
+    }
+    async fn position_qty(&self, m: &Market) -> Result<f64, String> {
+        let slow = self.slow_reads_ms.load(std::sync::atomic::Ordering::SeqCst);
+        if slow > 0 {
+            tokio::time::sleep(Duration::from_millis(slow)).await;
+        }
+        self.inner.position_qty(m).await
+    }
+    async fn set_leverage(&self, m: &Market, leverage: u32) -> Result<u32, String> {
+        self.inner.set_leverage(m, leverage).await
+    }
+    async fn reduce_by(&self, m: &Market, qty: f64) -> Result<bot::venues::Reduced, String> {
+        self.inner.reduce_by(m, qty).await
+    }
+    async fn others_open(&self, m: &Market, own: &[u128]) -> Result<bool, String> {
+        self.inner.others_open(m, own).await
+    }
+    async fn open_order_ids(&self) -> Result<Vec<u128>, String> {
+        self.inner.open_order_ids().await
+    }
+}
+
+#[tokio::test]
+async fn two_markets_that_end_at_once_end_the_run_with_one_reply() {
+    let claims = temp("makeboth");
+    let book = prices();
+    let v = Gated::new(&book);
+    v.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (app, s) = rig_with(Some(v.clone()), 1_000.0, &[ANA], &claims).await;
+    let started = add(&s, 1, ANA, "@pinbot make start", 1);
+    assert_eq!(app.poll_once().await, 1);
+    until(&app, "both markets refused and going on", |a| a.makers.legs(ANA).len() == 2 && a.makers.legs(ANA).iter().all(|r| r.errors >= 3)).await;
+    // the balance is spent, and ending a market takes a while: both markets end inside the
+    // same window, each in its own check
+    v.slow_reads_ms.store(1_500, std::sync::atomic::Ordering::SeqCst);
+    *v.balance.lock().unwrap() = Some(1.0);
+    for _ in 0..600 {
+        if replies(&s).len() >= 2 && app.makers.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let r = replies(&s);
+    assert_eq!(r.len(), 2, "the run ended with one reply, not one per market that ended: {r:?}");
+    assert!(app.makers.is_empty(), "every market gone");
+    assert_eq!(r[1].0, started);
+    assert!(r[1].1.starts_with("⚪ Market making ended\n📝 Your balance is spent"), "{}", r[1].1);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(replies(&s).len(), 2, "one reply for the whole run, not one per market");
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+async fn a_market_whose_account_cannot_be_used_now_is_kept_and_tried_again() {
+    let claims = temp("makenoacct");
+    let (app, _s) = rig_with(Some(paper_on(&prices())), 1_000.0, &[ANA], &claims).await;
+    // a run of an account that is not ready (still loading after a restart, say)
+    app.makers.put(bot::maker::Run::new("7770001", "BTC", "PopDEX paper", 10, 1, 1_000.0, 100.0, 0.0));
+    let at = bot_popdex::ws::now_ms();
+    app.start_workers();
+    let k = key("7770001", "BTC");
+    until(&app, "looked at once", |a| a.makers.get(&k).is_some_and(|r| r.errors == 1)).await;
+    let r = app.makers.get(&k).expect("kept, never dropped: its quotes may still be on the book");
+    assert!(r.next_check_ms >= at + bot::maker::ACCOUNT_RETRY_MS, "tried again in a minute, not every tick: {r:?}");
+    assert!(r.last_error.as_deref().is_some_and(|e| e.contains("getting your account ready")), "{r:?}");
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+async fn with_the_weight_budget_busy_a_quote_that_became_a_risk_is_still_cancelled() {
+    let claims = temp("makebusy");
+    let book = prices();
+    let v = Gated::new(&book);
+    let (app, s) = rig_with(Some(v.clone()), 1_000.0, &[ANA], &claims).await;
+    add(&s, 1, ANA, "@pinbot make start", 1);
+    assert_eq!(app.poll_once().await, 1);
+    let btc = key(ANA, "BTC");
+    until(&app, "two quotes in each market", |a| a.makers.legs(ANA).len() == 2 && a.makers.legs(ANA).iter().all(|r| r.quotes.len() == 2)).await;
+    let sell = app.makers.get(&btc).unwrap().quotes.iter().find(|q| q.side < 0).unwrap().id;
+    // the budget is busy with trades, and BTC's ask comes up to 60,015: the sell at 60,010 is
+    // now the best ask, keener than wanted. Its move waits for the budget; its cancel does not
+    v.busy.store(true, std::sync::atomic::Ordering::SeqCst);
+    book.set("BTCUSDT", 60_005.0, 60_015.0, bot_popdex::ws::now_ms());
+    until(&app, "the keen sell cancelled", |a| a.makers.get(&btc).is_some_and(|r| r.quotes.len() == 1 && r.quotes[0].side > 0)).await;
+    assert!(!v.open_order_ids().await.unwrap().contains(&sell), "off the book");
+    // the budget frees: the sell comes back where it should be
+    v.busy.store(false, std::sync::atomic::Ordering::SeqCst);
+    until(&app, "the sell back at 60,015", |a| a.makers.get(&btc).is_some_and(|r| r.quotes.iter().any(|q| q.side < 0 && q.price == 60_015.0))).await;
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+async fn make_stop_closes_what_market_making_holds_never_the_user_s_own_trade() {
+    let claims = temp("makeown");
+    let book = prices();
+    let venue = paper_on(&book);
+    let (app, s) = rig_with(Some(venue.clone()), 1_000.0, &[ANA], &claims).await;
+    add(&s, 1, ANA, "@pinbot make start", 2);
+    assert_eq!(app.poll_once().await, 1);
+    let btc = key(ANA, "BTC");
+    until(&app, "two quotes in each market", |a| a.makers.legs(ANA).len() == 2 && a.makers.legs(ANA).iter().all(|r| r.quotes.len() == 2)).await;
+    book.set("BTCUSDT", 59_990.0, 60_000.0, bot_popdex::ws::now_ms());
+    until(&app, "the buy filled", |a| a.makers.get(&btc).is_some_and(|r| (r.inventory - 0.0016).abs() < 1e-12)).await;
+    // the user buys BTC themselves, then stops market making before it has read the position
+    // again
+    add(&s, 2, ANA, "@pinbot long btc 100$", 1);
+    assert_eq!(app.poll_once().await, 1);
+    let with_theirs = venue.position_qty(&Market::new("BTC")).await.unwrap();
+    assert!(app.makers.get(&btc).unwrap().rebase, "still in the pause after their trade");
+    add(&s, 3, ANA, "@pinbot make stop", 0);
+    assert_eq!(app.poll_once().await, 1);
+    let r = replies(&s);
+    assert!(r[2].1.contains("\n🎯 Closed what it held in BTC\n"), "{}", r[2].1);
+    let left = venue.position_qty(&Market::new("BTC")).await.unwrap();
+    assert!((left - (with_theirs - 0.0016)).abs() < 1e-12 && left > 0.0, "only its own 0.0016 sold; their trade stays: {left}");
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
+async fn after_the_user_closes_the_market_themselves_it_quotes_flat_and_opens_nothing() {
+    let claims = temp("makeclose");
+    let book = prices();
+    let venue = paper_on(&book);
+    let (app, s) = rig_with(Some(venue.clone()), 1_000.0, &[ANA], &claims).await;
+    add(&s, 1, ANA, "@pinbot make start", 2);
+    assert_eq!(app.poll_once().await, 1);
+    let btc = key(ANA, "BTC");
+    until(&app, "two quotes in each market", |a| a.makers.legs(ANA).len() == 2 && a.makers.legs(ANA).iter().all(|r| r.quotes.len() == 2)).await;
+    book.set("BTCUSDT", 59_990.0, 60_000.0, bot_popdex::ws::now_ms());
+    until(&app, "the buy filled", |a| a.makers.get(&btc).is_some_and(|r| (r.inventory - 0.0016).abs() < 1e-12)).await;
+    // their close takes the whole position, market making's part with it
+    add(&s, 2, ANA, "@pinbot close btc", 1);
+    assert_eq!(app.poll_once().await, 1);
+    assert!(replies(&s)[1].1.starts_with("✅ Closed BTC long"), "{:?}", replies(&s));
+    // after the pause it holds nothing, so it quotes both sides; it never sells to "get flat"
+    until(&app, "flat, both sides", |a| {
+        a.makers.get(&btc).is_some_and(|r| !r.rebase && r.inventory == 0.0 && r.quotes.len() == 2 && r.quotes.iter().any(|q| q.side > 0))
+    })
+    .await;
+    assert_eq!(venue.position_qty(&Market::new("BTC")).await.unwrap(), 0.0, "no position opened");
+    let _ = std::fs::remove_file(&claims);
+}
+
 #[tokio::test]
 async fn market_making_refusals_say_why() {
     let claims = temp("makerefuse");

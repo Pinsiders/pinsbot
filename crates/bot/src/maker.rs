@@ -41,7 +41,14 @@
 //!   `yield_ms` and goes on. Neither a close nor a stop's close trades into the user's own
 //!   open orders.
 //! - **When it ends**, every leg's quotes are cancelled, what each holds is closed with a
-//!   reduce-only market order, and one reply says what the run did.
+//!   reduce-only market order, and one reply says what the run did, however many legs end at
+//!   once. A leg closes only what its own fills hold, never more than the account holds on that
+//!   side: the user's own trades in the market stay theirs, and a close of theirs that took the
+//!   leg's part leaves the leg flat. A leg whose account cannot be used for a while is kept and
+//!   tried again, never dropped with its quotes on the book.
+//! - **The weight budget**: when trades need PopDEX's weight, new quotes wait; a quote that has
+//!   become a risk (keener than wanted, on a side no longer wanted, a way back past flat) is
+//!   cancelled anyway.
 //!
 //! Legs are kept in a JSON file beside the users store, so a restart or a deploy loses none.
 
@@ -66,6 +73,9 @@ pub const MARGIN_ROOM: f64 = 2.2;
 pub const MAX_BACKOFF: u32 = 4;
 /// Legs checked at the same time at most.
 pub const MAX_PARALLEL: usize = 32;
+/// A leg whose account cannot be used now (still loading after a restart, an approval that
+/// lapsed) is looked at again after this long; it is kept, never dropped.
+pub const ACCOUNT_RETRY_MS: i64 = 60_000;
 /// Reads a cancelled quote may stay unseen (PopDEX's history keeps an account's last 50 orders
 /// in a market) before it is let go.
 pub const UNSEEN_CHECKS: u8 = 12;
@@ -492,6 +502,33 @@ impl Run {
         }
         (cancel, left)
     }
+
+    /// Of the quotes `plan` cancels, those that may not wait for the weight budget: on a side
+    /// no longer wanted (a pause, a trade of the user's own, the side it holds), keener than
+    /// wanted (the one a taker picks off), or, holding, larger than the way back (past flat).
+    /// One that is only behind, or of another size while flat, waits with the places.
+    pub fn urgent(&self, wanted: &[MakerOrder], cancel: &[u128], lot: f64) -> Vec<u128> {
+        let flat = self.inventory.abs() < lot / 2.0;
+        self.quotes
+            .iter()
+            .filter(|q| cancel.contains(&q.id))
+            .filter(|q| {
+                let open = q.qty - q.filled;
+                !wanted.iter().any(|w| {
+                    let behind = if w.side > 0 { (w.price - q.price) / w.price } else { (q.price - w.price) / w.price };
+                    w.side == q.side && behind >= -1e-9 && (flat || open <= w.qty + lot / 2.0)
+                })
+            })
+            .map(|q| q.id)
+            .collect()
+    }
+}
+
+/// What of `inventory` (a leg's own, signed) the account still holds at position `pos`: no more
+/// than the position on the same side, nothing when it is flat or the other way. The position
+/// may carry the user's own trades too, and may have lost the leg's part to a close of theirs.
+pub fn own_part(inventory: f64, pos: f64) -> f64 {
+    if inventory * pos > 0.0 { inventory.signum() * inventory.abs().min(pos.abs()) } else { 0.0 }
 }
 
 /// The fair price to use for `market`, when it is fresh and sane next to PopDEX's mid.
@@ -538,6 +575,20 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, s
     if run.rebase && now_ms >= run.yield_until_ms {
         match venue.position_qty(&m).await {
             Ok(pos) => {
+                // their trade may have taken what the leg held (a close closes the whole
+                // position): it holds no more than the position does on its side, so it never
+                // "goes back to flat" by opening a position nothing follows
+                let kept = own_part(run.inventory, pos);
+                if (kept - run.inventory).abs() > 1e-12 {
+                    tracing::info!(
+                        "market making of {} on {}: their own trade took {} of the {} it held",
+                        run.author_id,
+                        run.market,
+                        run.inventory - kept,
+                        run.inventory
+                    );
+                    run.inventory = kept;
+                }
                 run.base_qty = pos - run.inventory;
                 run.rebase = false;
             }
@@ -617,7 +668,22 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, s
             run.errors = 0;
             Step::Continue
         }
-        Err(e) if e == BUDGET_BUSY => Step::Continue,
+        // the places wait for the budget; a cancel never does (one that is a risk now goes alone)
+        Err(e) if e == BUDGET_BUSY => {
+            let urgent = run.urgent(&wanted, &cancel, spec.lot);
+            if urgent.is_empty() {
+                return Step::Continue;
+            }
+            match venue.maker_orders(&m, &urgent, &[]).await {
+                Ok(_) => {
+                    let (gone, kept): (Vec<Quote>, Vec<Quote>) = run.quotes.iter().partition(|q| urgent.contains(&q.id));
+                    run.quotes = kept;
+                    run.leaving.extend(gone);
+                    Step::Continue
+                }
+                Err(e) => refused(run, venue, e, now_ms, s).await,
+            }
+        }
         Err(e) => refused(run, venue, e, now_ms, s).await,
     }
 }
@@ -702,6 +768,8 @@ async fn refused(run: &mut Run, venue: &dyn Venue, e: String, now_ms: i64, s: &S
 pub struct Closed {
     pub closed: Option<Reduced>,
     pub left: Option<f64>,
+    /// Its quotes could not be cancelled: they may still be on the book.
+    pub uncancelled: bool,
 }
 
 /// Ends a leg: its quotes cancelled, their last fills read, what it holds closed with a
@@ -709,12 +777,15 @@ pub struct Closed {
 pub async fn finish(run: &mut Run, venue: &dyn Venue) -> Closed {
     let m = Market::new(&run.market);
     let ids: Vec<u128> = run.quotes.iter().map(|q| q.id).collect();
+    let mut out = Closed::default();
     if !ids.is_empty() {
         // a cancel is never put off for the budget; one more try if it fails
         if let Err(e) = venue.maker_orders(&m, &ids, &[]).await {
             tracing::warn!("market making of {}: cancel failed ({e}); trying again", run.author_id);
             if let Err(e) = venue.maker_orders(&m, &ids, &[]).await {
                 tracing::error!("market making of {}: could not cancel its quotes on {}: {e}", run.author_id, run.market);
+                // the reply says so, and how to take them off
+                out.uncancelled = true;
             }
         }
         run.leaving.append(&mut run.quotes);
@@ -725,13 +796,15 @@ pub async fn finish(run: &mut Run, venue: &dyn Venue) -> Closed {
     {
         run.absorb(&states);
     }
-    // what it holds, from the position when it can be read (that catches a fill it missed)
+    // what it holds by its own fills (the last of them just read), never more than the
+    // account holds on that side: the position may carry the user's own trades too (made on
+    // PopDEX itself, or through PINS before the leg read the position again), and a stop never
+    // closes those
     let held = match venue.position_qty(&m).await {
-        Ok(pos) => pos - run.base_qty,
+        Ok(pos) => own_part(run.inventory, pos),
         Err(_) => run.inventory,
     };
     let lot = venue.spec(&m).map_or(0.0, |s| s.lot);
-    let mut out = Closed::default();
     if held.abs() < lot / 2.0 || held == 0.0 {
         return out;
     }
@@ -820,6 +893,9 @@ pub fn ended_reply(legs: &[Run], why: &End, closed: &[Closed], now_ms: i64) -> S
         if let Some(q) = c.left {
             r.push_str(&format!("\n⚠️ {} {} from it is still open; close {} closes it", qty_words(q), l.market, l.market.to_lowercase()));
         }
+        if c.uncancelled {
+            r.push_str(&format!("\n⚠️ Its {} quotes could not be cancelled; cancel {} cancels them", l.market, l.market.to_lowercase()));
+        }
     }
     let net: f64 = legs.iter().map(Run::net_pnl).sum();
     let fees: f64 = legs.iter().map(|l| l.fees_usd).sum();
@@ -838,6 +914,8 @@ pub struct Makers {
     pub settings: Settings,
     /// One turn per leg: a check, `make stop` and a trade in its market never overlap.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// One end at a time per user: their legs end together, with one reply.
+    endings: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Legs being checked now.
     inflight: Mutex<HashSet<String>>,
     /// Shutting down: no new checks.
@@ -847,7 +925,15 @@ pub struct Makers {
 impl Makers {
     /// No file: nothing kept (tests).
     pub fn new(settings: Settings) -> Self {
-        Self { runs: Mutex::default(), file: None, settings, turns: Mutex::default(), inflight: Mutex::default(), stopping: AtomicBool::new(false) }
+        Self {
+            runs: Mutex::default(),
+            file: None,
+            settings,
+            turns: Mutex::default(),
+            endings: Mutex::default(),
+            inflight: Mutex::default(),
+            stopping: AtomicBool::new(false),
+        }
     }
 
     /// The legs kept in `file`, if any (a missing file is none).
@@ -909,6 +995,12 @@ impl Makers {
     /// A leg's turn: held by a check, a stop, and a trade in its market.
     pub fn turn(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.turns.lock().expect("turns lock").entry(key.to_string()).or_default().clone()
+    }
+
+    /// A user's end: held while their legs end, so the run ends once. Never taken while a leg's
+    /// turn is held (a turn is taken inside it), so nothing waits in a circle.
+    pub fn ending(&self, author_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.endings.lock().expect("endings lock").entry(author_id.to_string()).or_default().clone()
     }
 
     /// Up to `max` legs due now and not being checked, earliest first, marked as being
@@ -1077,6 +1169,51 @@ mod tests {
     }
 
     #[test]
+    fn with_the_budget_busy_only_the_quotes_that_are_a_risk_are_cancelled() {
+        let mut r = run();
+        r.quotes = vec![
+            Quote { id: 1, side: 1, qty: 0.0075, price: 60_000.0, filled: 0.0, unseen: 0 },
+            Quote { id: 2, side: -1, qty: 0.0074, price: 60_010.0, filled: 0.0, unseen: 0 },
+        ];
+        let urgent = |r: &Run, bid: f64, ask: f64, f: Option<Fair>| {
+            let w = r.wanted(bid, ask, f, &spec(), &s());
+            let (cancel, _) = r.plan(&w, spec().lot, 1.0);
+            r.urgent(&w, &cancel, spec().lot)
+        };
+        // the bid came up 8: the buy is behind by more than the requote and is to move, but it
+        // is no risk, so it waits for the budget
+        let w = r.wanted(60_008.0, 60_010.0, None, &spec(), &s());
+        let (cancel, _) = r.plan(&w, spec().lot, 1.0);
+        assert_eq!(cancel, vec![1]);
+        assert!(r.urgent(&w, &cancel, spec().lot).is_empty());
+        // up 10: the old sell now sits on the bid, where it would be hit
+        assert_eq!(urgent(&r, 60_010.0, 60_020.0, None), vec![2]);
+        // the sell is now keener than wanted (under the ask): it goes at once; the buy waits
+        assert_eq!(urgent(&r, 60_005.0, 60_015.0, None), vec![2]);
+        // the outside price fell: the buy would be hit
+        assert_eq!(urgent(&r, 60_000.0, 60_010.0, fair(59_975.0)), vec![1]);
+        // a pause or a trade of the user's own wants no quotes: every quote goes
+        let (cancel, _) = r.plan(&[], spec().lot, 1.0);
+        assert_eq!(r.urgent(&[], &cancel, spec().lot), vec![1, 2]);
+        // holding: the buy (it would add to the position) goes, and a way back larger than what
+        // it holds would carry it past flat
+        r.inventory = 0.0030;
+        assert_eq!(urgent(&r, 60_000.0, 60_010.0, None), vec![1, 2], "the sell of 0.0074 is more than the 0.0030 held");
+        r.quotes[1].qty = 0.0020;
+        assert_eq!(urgent(&r, 60_000.0, 60_010.0, None), vec![1], "a smaller way back can wait");
+    }
+
+    #[test]
+    fn a_leg_never_counts_more_than_the_account_holds_on_its_side() {
+        assert_eq!(own_part(0.002, 0.012), 0.002, "the user's own trade on the same side stays theirs");
+        assert_eq!(own_part(0.002, 0.001), 0.001, "their trade took part of it");
+        assert_eq!(own_part(0.002, 0.0), 0.0, "their close took all of it");
+        assert_eq!(own_part(0.002, -0.01), 0.0, "the account is the other way now");
+        assert_eq!(own_part(-0.002, -0.0005), -0.0005);
+        assert_eq!(own_part(0.0, 0.01), 0.0, "flat stays flat");
+    }
+
+    #[test]
     fn what_the_venue_says_is_taken_in_once() {
         let mut r = run();
         r.quotes = vec![Quote { id: 1, side: 1, qty: 0.0075, price: 60_000.0, filled: 0.0, unseen: 0 }];
@@ -1104,10 +1241,13 @@ mod tests {
         gold.traded_usd = 12.4;
         gold.fees_usd = 0.1;
         gold.price_pnl = -0.39;
-        let closed = [Closed { closed: Some(Reduced { qty: -0.0005, px: 61_240.0, fee: 0.0 }), left: None }, Closed { closed: None, left: Some(0.004) }];
+        let closed = [
+            Closed { closed: Some(Reduced { qty: -0.0005, px: 61_240.0, fee: 0.0 }), left: None, uncancelled: false },
+            Closed { closed: None, left: Some(0.004), uncancelled: true },
+        ];
         assert_eq!(
             ended_reply(&[btc.clone(), gold.clone()], &End::User, &closed, 2 * 3_600_000 + 14 * 60_000),
-            "⏹ Market making stopped\n⏱ Ran 2 h 14 min\n🔄 412 fills · $10,012.40 traded\n🎯 Closed what it held in BTC\n⚠️ 0.004 XAU from it is still open; close xau closes it\n📉 PnL: -$0.99 after $2.10 in fees\n🏦 PopDEX"
+            "⏹ Market making stopped\n⏱ Ran 2 h 14 min\n🔄 412 fills · $10,012.40 traded\n🎯 Closed what it held in BTC\n⚠️ 0.004 XAU from it is still open; close xau closes it\n⚠️ Its XAU quotes could not be cancelled; cancel xau cancels them\n📉 PnL: -$0.99 after $2.10 in fees\n🏦 PopDEX"
         );
         let text = ended_reply(&[btc], &End::Spent, &[Closed::default()], 90_000);
         assert!(text.starts_with("⚪ Market making ended\n📝 Your balance is spent: it can no longer carry the smallest quote\n⏱ Ran 1 min 30 s"), "{text}");
