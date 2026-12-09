@@ -110,7 +110,7 @@ export function Commands({ bot, min, codes }: { bot: string; min: number; codes:
     { text: `@${bot} cb`, what: 'Closes your whole BTC position' },
     { text: `@${bot} long btc 500$ 25`, what: 'The long form: a $500 BTC long at 25x' },
     { text: `@${bot} long btc 500$ limit 44k`, what: 'A limit order: long BTC with $500 when the price comes down to 44,000' },
-    { text: `@${bot} make start btc 10x`, what: 'Market making on BTC: small orders on both sides, from your balance' },
+    { text: `@${bot} make start`, what: 'Market making on five markets at 10x: small orders on both sides, from your balance' },
     { text: `@${bot} make stop`, what: 'Ends market making and closes what it holds' },
   ];
   const groups = codes ? [...new Set(codes.ttc.map(([, , g]) => g))] : [];
@@ -176,19 +176,16 @@ export function Commands({ bot, min, codes }: { bot: string; min: number; codes:
         </ul>
       </Panel>
 
-      <Panel title="Market making" id="making" lead="Small orders on both sides of a market, again and again, on your own account. It takes no amount: it quotes with your balance.">
+      <Panel title="Market making" id="making" lead="Small orders on both sides of five markets, again and again, on your own account. It takes no amount: it quotes with your balance.">
         <ul className="mt-4">
-          <Form command="make start" what="Starts it on BTC at 1x" />
-          <Form command="make start btc 10x" what="Starts it on a market, at a leverage">
-            The words go in any order: <Code>make start 10x btc</Code> and <Code>make start btc</Code> work too.
+          <Form command="make start" what="Starts it on BTC, ETH, gold, the S&amp;P 500 and the Nasdaq 100, at 10x">
+            It takes nothing after it: no market, no leverage, no amount.
           </Form>
-          <Form command="make stop" what="Ends it, and closes what it holds">
-            <Code>make stop btc</Code> names the market.
-          </Form>
+          <Form command="make stop" what="Ends it on every market, and closes what it holds" />
         </ul>
         <ul className="mt-5 grid gap-2 text-[14px] text-muted sm:grid-cols-2">
-          <li className="rounded-xl border border-white/[0.07] bg-ink/50 px-3 py-2">Quotes of $100 each, or what your balance carries when that is less. As the balance runs down, they shrink to fit.</li>
-          <li className="rounded-xl border border-white/[0.07] bg-ink/50 px-3 py-2">Maker orders only: a buy at the bid and a sell at the ask. It holds one quote at most, for 10 minutes at most.</li>
+          <li className="rounded-xl border border-white/[0.07] bg-ink/50 px-3 py-2">Quotes of $25 each, in each market, or what your balance carries when that is less. As the balance runs down, they shrink to fit.</li>
+          <li className="rounded-xl border border-white/[0.07] bg-ink/50 px-3 py-2">Maker orders only, priced from live outside prices. It holds one quote per market at most, for 10 minutes at most.</li>
           <li className="rounded-xl border border-white/[0.07] bg-ink/50 px-3 py-2">
             It pauses when the price jumps, and pulls its quotes aside when one of your own orders comes, so the two never meet.
           </li>

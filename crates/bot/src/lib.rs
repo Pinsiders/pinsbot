@@ -38,6 +38,7 @@ pub mod push;
 pub mod release;
 pub mod reply;
 pub mod resolve;
+pub mod signals;
 pub mod siwe;
 pub mod stages;
 pub mod state;

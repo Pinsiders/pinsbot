@@ -186,7 +186,7 @@ export function LimitFigure({ bot, codes }: { bot: string; codes: Codes | null }
 
 // -- market making -------------------------------------------------------------------------------
 
-const MAKE_POST = 'make start btc 10x';
+const MAKE_POST = 'make start';
 /** One round: someone sells into the buy, someone buys the sell, then both sides are quoted again. */
 const CYCLE_MS = 6_000;
 const AT = { buy: 1_300, bid: 2_000, sell: 4_300, ask: 5_000 };

@@ -78,7 +78,7 @@ and a few account reads (about $0.05), $0.87 in all. Credit left: $4.13 free (ex
 | REST and RPC reads, per IP | 1,200 weight per 60 s, sliding; the server's one IP (`POPDEX_WEIGHT_LIMIT`; background reads give way at 7/12 of it, 700 today) |
 | Burst | an upstream per-second limit may also apply (PopDEX does not give it) |
 | On 429 | stop, wait `Retry-After` (or back off), then retry |
-| WebSocket, per IP | 10 connections, 30 new a minute, 1,000 subscriptions; **PINS uses none** |
+| WebSocket, per IP | 10 connections, 30 new a minute, 1,000 subscriptions, 10 wallets on account channels, 2,000 messages sent a minute; **market making uses two** (one for the book of its markets, one for its wallets' orders and fills, at most 10 wallets); trades use none |
 
 Weights of the calls PINS makes:
 
@@ -97,10 +97,17 @@ Weights of the calls PINS makes:
 | Open orders, order history | 5, 20 | market making: every check of a run (5 s), the history only for quotes that left the open list; background reads |
 | A post-only quote, a cancel | 1 each by text, 10 by the table, plus their receipts | market making: when a quote moves, one transaction each, back to back (PopDEX's RPC refuses batched orders: `-32007 Method temporarily disabled`, testnet, 2026-12-05) |
 
-Market making, per run: about 60 weight a minute while its quotes sit (one open orders read
-every 5 s), up to about 400 when the price moves fast (a history read and a cancel and place
-on most checks). Today's budget carries only a handful of runs beside the trades; SCALE.md has
-the arithmetic.
+Market making, per run (five legs): prices come over WebSockets and cost no weight. With its
+fills pushed (the first 10 wallets), each leg reads its orders every 15 s as a backstop: about
+5 x 4 x 5 = 100 weight a minute, plus a send (1) and its receipt (2) for each move of a quote.
+Without the push, each leg reads every 5 s: about 300 a minute, up to about 1,000 while
+prices move fast (history reads). Today's budget carries only a few runs beside the trades;
+SCALE.md has the arithmetic.
+
+Outside prices (`signals.rs`, market making): Binance spot (`btcusdt`, `ethusdt`
+`@bookTicker`), Binance futures (`xauusdt`, `spyusdt`, `qqqusdt`) and OKX (`bbo-tbt` on
+`XAU-USDT-SWAP`, `US500-USDT-SWAP`, `US100-USDT-SWAP`, `BTC-USDT`, `ETH-USDT`): public
+WebSockets, one connection each, no key.
 
 A trade costs about 9 to 13 weight (18 to 30 if a send weighs 10). With the ticker poll's 60 a
 minute, that is about **100 trades a minute per IP** (about 50 at the higher send weight). PINS
@@ -139,7 +146,7 @@ before they fail.
 | Limit watcher | looks at the prices every 2 s; checks one account per tick at most (30 a minute: about 150 weight a minute, plus 20 per order that ends); background reads only |
 | Limit watcher's backup timer | 10 min when the price is more than 5% from the limit, 90 s past 1%, 20 s nearer; at once when the price reaches it, then every 10 s while it stays there |
 | A limit order followed | 7 days at most; kept in `limits.json` beside the users store |
-| Market making | off until `BOT_MAKER=on`; one run per user; quotes of $100, or what the balance carries if less, shrinking as it runs down (`BOT_MAKER_QUOTE_USD`); checks every 5 s (`BOT_MAKER_CHECK_MS`), 16 runs at once at most; a quote moves when 5 basis points behind (`BOT_MAKER_REQUOTE_BPS`); quotes pulled for 60 s after a jump over 30 basis points (`BOT_MAKER_PAUSE_BPS`); what it held 10 min is closed (`BOT_MAKER_MAX_HOLD_MIN`); never stops on its own: only `make stop` or a balance that cannot carry a quote; refusals retried up to 16 checks apart; kept in `makers.json` |
+| Market making | off until `BOT_MAKER=on`; one run per user, five legs at 10x (`BOT_MAKER_MARKETS`, `BOT_MAKER_LEVERAGE`); quotes of $25, or what the balance carries if less, shrinking as it runs down (`BOT_MAKER_QUOTE_USD`); each leg looks every 1 s (`BOT_MAKER_CHECK_MS`) and at once on a 1 basis point move of its fair price (`BOT_MAKER_WAKE_BPS`), 32 legs at once at most; a quote moves when 1 basis point behind (`BOT_MAKER_REQUOTE_BPS`) and at once when too keen; closes what it holds when fair is 4 basis points through the touch (`BOT_MAKER_TAKER_EXIT_BPS`); quotes pulled for 60 s after a jump over 30 basis points (`BOT_MAKER_PAUSE_BPS`); what it held 10 min is closed (`BOT_MAKER_MAX_HOLD_MIN`); never stops on its own: only `make stop` or a balance that cannot carry a quote; refusals retried up to 16 checks apart; kept in `makers.json` |
 
 ## Measured (2026-12-04, testnet)
 

@@ -12,7 +12,7 @@
 import { type CSSProperties, useEffect, useRef, useState } from 'react';
 
 /** What the replies carry: commands from the page, the short ones first, as a picture reads them at a glance. */
-const COMMANDS = ['l10b50', 'lb', 's5na250', 'cb', '50p', 'l10b30', 'long btc 500$', 'long btc 500$ limit 44k', 'cancel btc', 'make start btc 10x'];
+const COMMANDS = ['l10b50', 'lb', 's5na250', 'cb', '50p', 'l10b30', 'long btc 500$', 'long btc 500$ limit 44k', 'cancel btc', 'make start'];
 
 /** Only the short commands, for the threads that stand beside another one: a long one would run into it. */
 const SHORT = ['l10b50', 'lb', 'cb', '50p', 'l10b30', 's5na250'];

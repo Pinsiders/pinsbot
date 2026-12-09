@@ -334,7 +334,7 @@ export function Landing() {
     ['cb', 'Close your whole BTC position'],
     ['long btc 500$ 25', 'The long form: $500 of BTC at 25x'],
     ['long btc 500$ limit 44k', 'A limit order: long BTC with $500 when the price comes down to 44,000'],
-    ['make start btc 10x', 'Market making: small orders on both sides, from your balance'],
+    ['make start', 'Market making: small orders on both sides of five markets, from your balance'],
   ];
   // written against BTC near $46.5k: the buy rests about 5% under the price, the close about 3% over it
   const limits: [string, string][] = [
@@ -343,7 +343,7 @@ export function Landing() {
     ['cancel btc', 'Cancel every open order you have on BTC'],
   ];
   const making: [string, string][] = [
-    ['make start btc 10x', 'Market making on BTC at 10x'],
+    ['make start', 'Market making on BTC, ETH, gold, the S&P 500 and the Nasdaq 100, at 10x'],
     ['make stop', 'Ends it, and closes what it holds'],
   ];
 
@@ -550,8 +550,8 @@ export function Landing() {
           }
           lead={
             <>
-              <span className="lp-token">make start btc 10x</span> and PINS quotes BTC on both sides of your own account: small orders that wait on the book, filled by other people&apos;s
-              trades, again and again until <span className="lp-token">make stop</span>.
+              <span className="lp-token">make start</span> and PINS quotes five markets on both sides of your own account: small orders that wait on the book, filled by other
+              people&apos;s trades, again and again until <span className="lp-token">make stop</span>.
             </>
           }
         >
@@ -560,11 +560,13 @@ export function Landing() {
           <Points>
             <div>
               <dt>Maker orders only</dt>
-              <dd>Buys at the bid, sells at the ask. Each quote rests on the book and fills when someone else trades into it. It never trades into anyone.</dd>
+              <dd>
+                Each quote rests on the book and fills when someone else trades into it, priced from live outside prices so it stays off the side about to be run over.
+              </dd>
             </div>
             <div>
               <dt>One quote&apos;s worth at most</dt>
-              <dd>About $100 a side, or what the balance carries as it runs down. Flat, it quotes both sides; holding, only the way back.</dd>
+              <dd>$25 a side in each market, at 10x, or what the balance carries as it runs down. Flat, it quotes both sides; holding, only the way back.</dd>
             </div>
             <div>
               <dt>It never stops on its own</dt>

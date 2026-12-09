@@ -8,7 +8,8 @@ PINS's Builder fee on each fill. The bot is `@pinsbot`.
 PopDEX is the only venue.
 
 Everything on X goes through the official X API v2 and nothing else: no third-party
-readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
+readers or scrapers. PopDEX is reached over REST and RPC for trades; market making also reads
+PopDEX's book and its wallets' fills over PopDEX's WebSocket (`signals.rs`).
 
 0. **Onboarding (the app, `https://app.pinsider.bot`):** everything happens there; see Security.
    - Sign in with the wallet (Sign-In with Ethereum).
@@ -67,28 +68,38 @@ readers or scrapers. PopDEX is reached over REST and RPC only: no WebSocket.
      account per 2 s with reads that give way to trades. The fill (or the end) gets a second
      reply under the same post. Orders are kept in `limits.json` beside the users store and
      followed for 7 days; after that they stay on PopDEX unfollowed.
-   - **Market making**, the long form only: `make start` (BTC at 1x), `make start btc 10x`
-     (or `make start 10x btc`, `make start btc`), and `make stop` (or `make stop btc`). It
-     takes no amount: it places small quotes, $100 each (`BOT_MAKER_QUOTE_USD`), or what the
-     balance carries when that is less (the balance times the leverage over 2.2, both sides at
-     once), again and again; as the balance runs down the quotes shrink to fit, down to the
-     market's smallest. The whole balance may
-     be spent over time on fees and small losses, never all at once. Its Builder fee is 0.002%
-     of each fill (`BOT_MAKER_BUILDER_FEE`), not the trades' 0.1%. A service of its own
-     (`maker.rs`), beside the queues and the limit watcher, quotes post-only orders on the
-     user's own account: flat, a buy at the bid and a sell at the ask; holding something, only
-     the side back to flat, so it never holds more than one quote. A quote moves only when the
-     price leaves it behind by more than 5 basis points, and the run looks at its quotes every
-     5 s with reads that give way to trades. For the least risk it pulls its quotes for 60 s
-     when the price jumps more than 0.3% between two checks, and closes what it has held for
-     10 minutes at the market (never into the user's own open orders), then goes on.
-     **It never stops on its own:** one run per user, until `make stop`, or until the balance
-     can no longer carry one quote. A refusal is tried again, later each time. A trade of the
-     user's own in that market pulls the quotes for 15 s, so their order never meets them,
-     and the run goes on. When it ends, its quotes are cancelled, what it holds is closed with
-     a reduce-only market order, and the reply gives how long it ran, its fills, and its PnL
-     after fees. Runs are kept in `makers.json` beside the users store. Off until
-     `BOT_MAKER=on`; `make stop` always works.
+   - **Market making (DMM)**: `make start` and `make stop`, nothing after them (the owner's
+     call on 2026-12-09; `make start btc 10x` is refused with the reason). A run quotes five
+     markets at 10x (`BOT_MAKER_MARKETS`, `BOT_MAKER_LEVERAGE`): BTC, ETH, gold, the S&P 500
+     and the Nasdaq 100 (Vesper's four and gold), with small quotes, $25 each
+     (`BOT_MAKER_QUOTE_USD`), or what the balance carries across the markets when that is
+     less; with a small balance it takes as many markets as the balance carries. The whole
+     balance may be spent over time on fees and small losses, never all at once. Its Builder
+     fee is 0.002% of each fill (`BOT_MAKER_BUILDER_FEE`), not the trades' 0.1%. A service of
+     its own (`maker.rs`), one leg per market, quotes post-only orders on the user's own
+     account: flat, both sides; holding something, only the way back to flat, so a leg never
+     holds more than one quote. **Priced from outside prices** (`signals.rs`): PopDEX's book
+     follows Binance and OKX with a lag (about 1.4 s on BTC, measured 2026-12-09), and a quote
+     left at the old price is what takers pick off. So a quote joins the touch only when the
+     touch is on the safe side of a fair price (the outside price times a 30 s average of
+     PopDEX's book over it), stands behind at fair otherwise, and is cancelled at once when it
+     becomes too keen; the way back never sells under fair or buys over it; and when fair is
+     more than 4 basis points through the touch on what a leg holds, it closes at once with a
+     reduce-only market order. Each side's fills are scored 5 s later, and a side whose fills
+     keep losing stands further back. Each leg looks every second at prices pushed over
+     WebSockets, and at once when its fair price moves 1 basis point; its fills come pushed by
+     PopDEX's account channel (up to 10 wallets per IP), else it reads its orders every 5 s
+     (every 15 s besides, as a backstop). Without an outside price it quotes at the touch. For
+     the least risk it pulls its quotes for 60 s when the price jumps more than 0.3% between
+     two checks, and closes what it has held for 10 minutes at the market (never into the
+     user's own open orders), then goes on. **It never stops on its own:** one run per user,
+     until `make stop`, or until the balance can no longer carry one quote. A refusal is tried
+     again, later each time. A trade of the user's own in one of its markets pulls that leg's
+     quotes for 15 s, and the run goes on. When it ends, every quote is cancelled, what each
+     leg holds is closed with a reduce-only market order, and one reply gives how long it ran,
+     its fills, what it traded and its PnL after fees. Legs are kept in `makers.json` beside
+     the users store. Off until `BOT_MAKER=on`; `make stop` always works. The research behind
+     it is in `architecture/DMM.md`.
      A code or ticker that is also an everyday word or a single letter (`near`, `pump`, `u`)
      counts only when the post names no stronger market word; `a`, `an` and `at` are English
      words here.
@@ -178,8 +189,10 @@ commodities); 59 have a code. See `docs/market-codes.md`.
 | Budget | PopDEX allows 1,200 weight a minute per IP, shared by REST and RPC: the ticker poll uses about 60, and a trade about 10 |
 | Many mentions | Different authors run in parallel; one author's commands keep their order |
 
-No WebSocket: PopDEX allows 10 connections and 10 account wallets per IP, which would stop
-the bot at a handful of users.
+Trades use no WebSocket: PopDEX allows 10 connections and 10 account wallets per IP, which
+would stop the bot at a handful of users. Market making uses two of the ten (PopDEX's book of its
+markets, and its wallets' fills) plus Binance and OKX for the outside prices; a wallet past
+the tenth reads its orders instead.
 
 Run it on a server near these services, not a home connection, and always with `--release`.
 
@@ -275,11 +288,15 @@ export BOT_ALLOW_SEND=testnet      # must equal POPDEX_NETWORK
 | `BOT_ADMIN_TOKEN` | unset (off) | turns on `POST /admin/unblock` on the server's own port |
 | `BOT_ADMIN_HANDLE` | `pinsiderorg` | the X account blocked users are told to message |
 | `BOT_MAKER` | `off` | `on` lets users start market making (`make start`); `make stop` always works |
-| `BOT_MAKER_MARKET` | `BTC` | the market `make start` uses when the post names none |
+| `BOT_MAKER_MARKETS` | `BTC,ETH,XAU,US500,TECH100` | the markets a run quotes (PopDEX's names) |
+| `BOT_MAKER_LEVERAGE` | `10` | every leg's leverage (a market's maximum when lower) |
+| `BOT_MAKER_EDGE_BPS` | `0` | how far on the safe side of the fair price a quote must be to join the touch |
+| `BOT_MAKER_WAKE_BPS` | `1` | a move of the fair price this large checks a leg at once |
+| `BOT_MAKER_TAKER_EXIT_BPS` | `4` | holding, when the fair price is this far through the touch, close at once; `0` never |
 | `BOT_MAKER_BUILDER_FEE` | `0.00002` (0.002%) | the Builder fee on market making orders, 0 to 0.001; `0` charges none |
-| `BOT_MAKER_CHECK_MS` | `5000` | how often a run reads its quotes (at least 1000) |
-| `BOT_MAKER_REQUOTE_BPS` | `5` | how far behind the price a quote may fall before it moves, in basis points |
-| `BOT_MAKER_QUOTE_USD` | `100` | each quote's size in USD, or what the balance carries when that is less (raised to the market's minimum) |
+| `BOT_MAKER_CHECK_MS` | `1000` | how often a leg looks at its quotes (at least 200) |
+| `BOT_MAKER_REQUOTE_BPS` | `1` | how far behind where it should be a quote may fall before it moves, in basis points |
+| `BOT_MAKER_QUOTE_USD` | `25` | each quote's size in USD, or what the balance carries when that is less (raised to the market's minimum) |
 | `BOT_MAKER_PAUSE_BPS` | `30` | a price jump between two checks larger than this (basis points) pulls the quotes for 60 s; `0` never |
 | `BOT_MAKER_MAX_HOLD_MIN` | `10` | what a run has held this long is closed at the market; `0` never |
 | `POPDEX_WEIGHT_LIMIT` | `1200` | PopDEX's request weight a minute for this server's IP; background reads give way at 7/12 of it. Set it when PopDEX raises the limit |
@@ -517,7 +534,7 @@ a receipt.
 
 | Disabled or limited | How |
 |---|---|
-| PopDEX WebSocket feeds | Kept as library code in `crates/popdex`; the bot reads REST and RPC only |
+| PopDEX WebSocket feeds | Used by market making only (`signals.rs`): the book of its markets and its wallets' fills; trades read REST and RPC |
 | Trade caps (`BOT_MAX_TRADE_USD`, `BOT_MAX_LEVERAGE`) | Removed on the owner's decision; each market's own maximum applies |
 
 | Kept on purpose | Why |

@@ -26,6 +26,7 @@ use bot::command::Exchange;
 use bot::config::{ExecMode, ReplyMode};
 use bot::crypto::{MasterKey, agent_aad};
 use bot::filtered::{self, RuleBook};
+use bot::maker::key;
 use bot::markets::{Market, MarketInfo, Markets};
 use bot::mentions::{MentionRef, SNOWFLAKE_EPOCH_MS, format_time, parse_time, snowflake_secs};
 use bot::oauth1::{self, Credentials};
@@ -524,7 +525,18 @@ async fn rig_full(mode: ExecMode, venue: Option<Arc<dyn Venue>>, balance: f64, a
         resume_at_ms: Mutex::new(0),
         lanes: Default::default(),
         watch: bot::watch::Watch::default().with_tick(Duration::from_millis(50)),
-        makers: bot::maker::Makers::new(bot::maker::Settings { on: true, check_ms: 50, yield_ms: 500, tick: Duration::from_millis(20), ..Default::default() }),
+        makers: bot::maker::Makers::new(bot::maker::Settings {
+            on: true,
+            markets: vec!["BTC".into(), "ETH".into()],
+            quote_usd: 100.0,
+            check_ms: 50,
+            read_ms: 50,
+            yield_ms: 500,
+            tick: Duration::from_millis(20),
+            ..Default::default()
+        }),
+        signals: Arc::new(bot::signals::Signals::new()),
+        mm_push: Arc::new(bot::signals::Push::off()),
     });
     (app, s)
 }
@@ -675,62 +687,67 @@ async fn until(app: &App, what: &str, ok: impl Fn(&App) -> bool) {
 }
 
 #[tokio::test]
-async fn market_making_quotes_both_sides_then_stops_and_closes_what_it_holds() {
+async fn market_making_quotes_every_market_then_stops_and_closes_what_it_holds() {
     let claims = temp("makestop");
     let book = prices();
     let (app, s) = rig_with(Some(paper_on(&book)), 1_000.0, &[ANA], &claims).await;
-    add(&s, 1, ANA, "@pinbot make start btc 10x", 1);
+    add(&s, 1, ANA, "@pinbot make start", 1);
     assert_eq!(app.poll_once().await, 1);
     assert_eq!(
         replies(&s)[0].1,
-        "🤖 Market making: BTC · 10x\n💵 Quotes: $100.00 a side, from your $1,000.00 balance\n🧾 Maker orders only: buys at the bid, sells at the ask\n🛡 Holds one quote at most, 10 min at most, pauses on jumps\n🛑 make stop ends it\n🏦 PopDEX paper",
-        "small quotes of a set size, whatever the balance and the leverage"
+        "🤖 Market making: BTC, ETH · 10x\n💵 Quotes: $100.00 a side, from your $1,000.00 balance\n🧾 Maker orders only, priced from live outside prices\n🛡 Holds one quote per market at most, 10 min at most, pauses on jumps\n🛑 make stop ends it\n🏦 PopDEX paper",
+        "every market, at 10x, small quotes of a set size"
     );
-    // a buy at the bid and a sell at the ask
-    until(&app, "two quotes", |a| a.makers.get(ANA).is_some_and(|r| r.quotes.len() == 2)).await;
-    let quotes = app.makers.get(ANA).unwrap().quotes;
+    let btc = key(ANA, "BTC");
+    // a buy at the bid and a sell at the ask, in each market (no outside price here: the touch)
+    until(&app, "two quotes in each market", |a| a.makers.legs(ANA).len() == 2 && a.makers.legs(ANA).iter().all(|r| r.quotes.len() == 2)).await;
+    let quotes = app.makers.get(&btc).unwrap().quotes;
     assert_eq!((quotes[0].side, quotes[0].price, quotes[1].side, quotes[1].price), (1, 60_000.0, -1, 60_010.0));
     assert!((quotes[0].qty - 0.0016).abs() < 1e-12, "$100 at 60,000 is 0.0016 BTC on the lot: {quotes:?}");
-    // someone sells into the bid: it holds 0.0016 BTC and quotes only the sell back
+    assert!(app.makers.legs(ANA).iter().all(|r| r.leverage == 10));
+    // someone sells into the BTC bid: it holds 0.0016 BTC and quotes only the sell back
     book.set("BTCUSDT", 59_990.0, 60_000.0, bot_popdex::ws::now_ms());
-    until(&app, "the buy filled", |a| a.makers.get(ANA).is_some_and(|r| (r.inventory - 0.0016).abs() < 1e-12 && r.quotes.iter().all(|q| q.side < 0))).await;
-    // the price falls away; the user stops it: the quotes go, and what it holds is sold
+    until(&app, "the buy filled", |a| a.makers.get(&btc).is_some_and(|r| (r.inventory - 0.0016).abs() < 1e-12 && r.quotes.iter().all(|q| q.side < 0))).await;
+    // the price falls away; the user stops it: every quote goes, and what it holds is sold
     book.set("BTCUSDT", 59_900.0, 59_910.0, bot_popdex::ws::now_ms());
     add(&s, 2, ANA, "@pinbot make stop", 0);
     assert_eq!(app.poll_once().await, 1);
     let r = replies(&s);
     assert_eq!(
         steady(&r[1].1),
-        "⏹ Market making stopped: BTC\n🔄 2 fills · $191.84 traded\n🎯 Sold the 0.0016 BTC it held at 59,900.00\n📉 PnL: -$0.16 after $0.00 in fees\n🏦 PopDEX paper"
+        "⏹ Market making stopped\n🔄 2 fills · $191.84 traded\n🎯 Closed what it held in BTC\n📉 PnL: -$0.16 after $0.00 in fees\n🏦 PopDEX paper"
     );
     assert!(r[1].1.contains("\n⏱ Ran "), "{}", r[1].1);
     assert!(app.makers.is_empty());
-    // nothing is left on the book or in the position
+    // nothing is left on the book or in a position
     let venue = app.accounts.pick(ANA, None, bot_popdex::ws::now_ms()).unwrap();
-    assert_eq!(venue.position_qty(&Market::new("BTC")).await.unwrap(), 0.0);
+    for m in ["BTC", "ETH"] {
+        assert_eq!(venue.position_qty(&Market::new(m)).await.unwrap(), 0.0, "{m}");
+    }
     assert!(venue.open_order_ids().await.unwrap().is_empty());
     let _ = std::fs::remove_file(&claims);
 }
 
 #[tokio::test]
-async fn a_trade_in_its_market_pulls_the_quotes_and_market_making_goes_on() {
+async fn a_trade_in_one_of_its_markets_pulls_that_market_s_quotes_and_market_making_goes_on() {
     let claims = temp("maketrade");
     let book = prices();
     let (app, s) = rig_with(Some(paper_on(&book)), 1_000.0, &[ANA], &claims).await;
-    add(&s, 1, ANA, "@pinbot make start eth", 1);
+    add(&s, 1, ANA, "@pinbot make start", 1);
     assert_eq!(app.poll_once().await, 1);
-    assert!(replies(&s)[0].1.starts_with("🤖 Market making: ETH · 1x\n💵 Quotes: $100.00 a side"), "{}", replies(&s)[0].1);
-    until(&app, "two quotes", |a| a.makers.get(ANA).is_some_and(|r| r.quotes.len() == 2)).await;
+    let (eth, btc) = (key(ANA, "ETH"), key(ANA, "BTC"));
+    until(&app, "two quotes in each market", |a| a.makers.legs(ANA).len() == 2 && a.makers.legs(ANA).iter().all(|r| r.quotes.len() == 2)).await;
     add(&s, 2, ANA, "@pinbot long eth 100$", 0);
     assert_eq!(app.poll_once().await, 1);
-    // the trade went through; the run pulled its quotes for it, and did not stop
+    // the trade went through; the ETH leg pulled its quotes for it and did not stop
     let r = replies(&s);
     assert!(r[1].1.starts_with("🟢 Long ETH · 1x\n💵 Size: $100.00"), "{r:?}");
-    let run = app.makers.get(ANA).expect("still running");
+    let run = app.makers.get(&eth).expect("still running");
     assert!(run.quotes.is_empty() && run.rebase, "no quotes while the user trades: {run:?}");
+    assert_eq!(app.makers.get(&btc).unwrap().quotes.len(), 2, "BTC is left alone");
     // then it quotes again, with the user's own position set apart from its own
-    until(&app, "quotes again", |a| a.makers.get(ANA).is_some_and(|r| r.quotes.len() == 2 && !r.rebase)).await;
-    let run = app.makers.get(ANA).unwrap();
+    until(&app, "quotes again", |a| a.makers.get(&eth).is_some_and(|r| r.quotes.len() == 2 && !r.rebase)).await;
+    let run = app.makers.get(&eth).unwrap();
     assert!((run.base_qty - 0.033).abs() < 1e-9 && run.inventory == 0.0, "{run:?}");
     assert_eq!(replies(&s).len(), 2, "never stopped, so nothing more was said");
     let _ = std::fs::remove_file(&claims);
@@ -796,47 +813,56 @@ async fn market_making_tries_again_shrinks_its_quotes_and_ends_only_when_the_bal
     let v =
         Arc::new(Refuses { inner: Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(popdex_markets()), book.clone(), 1_000.0), balance: Mutex::new(None) });
     let (app, s) = rig_with(Some(v.clone()), 1_000.0, &[ANA], &claims).await;
-    let started = add(&s, 1, ANA, "@pinbot make start btc", 1);
+    let started = add(&s, 1, ANA, "@pinbot make start", 1);
     assert_eq!(app.poll_once().await, 1);
+    let btc = key(ANA, "BTC");
     // refused again and again, with money left: it never stops and says nothing
-    until(&app, "five refusals and still going", |a| a.makers.get(ANA).is_some_and(|r| r.errors >= 5)).await;
+    until(&app, "five refusals and still going", |a| a.makers.get(&btc).is_some_and(|r| r.errors >= 5)).await;
     assert_eq!(replies(&s).len(), 1);
-    // the balance runs down to $50: the quotes shrink to what it carries, and it goes on
-    *v.balance.lock().unwrap() = Some(50.0);
-    until(&app, "smaller quotes", |a| a.makers.get(ANA).is_some_and(|r| (r.quote_usd - 22.72).abs() < 1e-9)).await;
+    // the balance runs down to $10: at 10x the quotes shrink to what it carries, and it goes on
+    *v.balance.lock().unwrap() = Some(10.0);
+    until(&app, "smaller quotes", |a| a.makers.get(&btc).is_some_and(|r| (r.quote_usd - 45.45).abs() < 1e-9)).await;
     assert_eq!(replies(&s).len(), 1);
-    // spent: under the smallest quote, now it ends, under the post that started it
+    // spent: under the smallest quote, now the whole run ends, once, under the post that started it
     *v.balance.lock().unwrap() = Some(1.0);
     let r = replies_reach(&s, 2).await;
-    assert!(app.makers.is_empty());
+    until(&app, "every leg gone", |a| a.makers.is_empty()).await;
     assert_eq!(r[1].0, started);
-    assert!(r[1].1.starts_with("⚪ Market making ended: BTC\n📝 Your balance is spent: it can no longer carry the smallest quote\n⏱ Ran "), "{}", r[1].1);
+    assert!(r[1].1.starts_with("⚪ Market making ended\n📝 Your balance is spent: it can no longer carry the smallest quote\n⏱ Ran "), "{}", r[1].1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(replies(&s).len(), 2, "one reply for the whole run");
     let _ = std::fs::remove_file(&claims);
 }
 
 #[tokio::test]
 async fn market_making_refusals_say_why() {
     let claims = temp("makerefuse");
-    let poor: Arc<dyn Venue> = Arc::new(Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(popdex_markets()), prices(), 10.0));
-    let (app, s) = rig_with(Some(poor), 10.0, &[ANA], &claims).await;
+    let poor: Arc<dyn Venue> = Arc::new(Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(popdex_markets()), prices(), 2.0));
+    let (app, s) = rig_with(Some(poor), 2.0, &[ANA], &claims).await;
     add(&s, 1, ANA, "@pinbot make stop", 4);
-    add(&s, 2, ANA, "@pinbot make start btc", 3);
-    add(&s, 3, ANA, "@pinbot make start btc 500$", 2);
-    add(&s, 4, ANA, "@pinbot make start btc 200x", 1);
+    add(&s, 2, ANA, "@pinbot make start", 3);
+    add(&s, 3, ANA, "@pinbot make start 500$", 2);
+    add(&s, 4, ANA, "@pinbot make start btc 10x", 1);
     assert_eq!(app.poll_once().await, 4);
     let r: Vec<String> = replies(&s).into_iter().map(|(_, t)| t).collect();
-    assert_eq!(r[0], "⛔ Not executed\n📝 Market making is not running\n💡 Try: make start btc 10x");
-    assert_eq!(r[1], "⛔ Not executed\n📝 Market making on BTC at 1x needs $33.00 available for $15.00 quotes");
+    assert_eq!(r[0], "⛔ Not executed\n📝 Market making is not running\n💡 Try: make start");
+    assert_eq!(r[1], "⛔ Not executed\n📝 Market making at 10x needs $3.30 available for $15.00 quotes on BTC");
     assert!(r[2].starts_with("⛔ Not executed\n📝 I found market making quotes with your balance, so it takes no amount"), "{}", r[2]);
-    assert_eq!(r[3], "⛔ Not executed\n📝 BTC takes at most 100x");
+    assert!(
+        r[3].starts_with(
+            "⛔ Not executed\n📝 I found make start takes no market and no leverage: it quotes BTC, ETH, gold, the S&P 500 and the Nasdaq 100 at 10x"
+        ),
+        "{}",
+        r[3]
+    );
     assert!(app.makers.is_empty());
     // one run at a time
     let claims2 = temp("maketwice");
     let (app, s) = rig_with(Some(paper_on(&prices())), 1_000.0, &[ANA], &claims2).await;
-    add(&s, 1, ANA, "@pinbot make start btc", 2);
-    add(&s, 2, ANA, "@pinbot make start eth 5x", 1);
+    add(&s, 1, ANA, "@pinbot make start", 2);
+    add(&s, 2, ANA, "@pinbot make start", 1);
     assert_eq!(app.poll_once().await, 2);
-    assert_eq!(replies(&s)[1].1, "⛔ Not executed\n📝 Market making already runs on BTC; make stop ends it first");
+    assert_eq!(replies(&s)[1].1, "⛔ Not executed\n📝 Market making already runs; make stop ends it first");
     let _ = std::fs::remove_file(&claims);
     let _ = std::fs::remove_file(&claims2);
 }

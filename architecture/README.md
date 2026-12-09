@@ -9,3 +9,5 @@ restarts anything.
   value in LIMITS.md changes, update SCALE.md in the same commit.
 - [x-provider-architecture.md](x-provider-architecture.md): the review of X data providers
   (2026-11-27).
+- [DMM.md](DMM.md): market making, what the research found and how PINS uses it
+  (2026-12-09).

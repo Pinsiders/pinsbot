@@ -35,12 +35,15 @@ agent they approved in the app (https://app.pinsider.bot). README.md has the who
   order is followed by the limit watcher (`watch.rs`), a service beside the two queues: price
   reached (from prices polled anyway) or a backup timer by distance, one account per tick,
   background reads only; a second reply when it fills or ends; followed for 7 days.
-- **Market making, never "volume".** `make start [market] [leverage]` and `make stop` (the
-  owner's call on 2026-12-05): no turbo form, no target amount, no "volume" wording anywhere
-  (it reads like wash trading). The least risk: small post-only quotes, $100 each or what the
-  balance carries if less (`BOT_MAKER_QUOTE_USD`), again and again on the user's own account,
-  shrinking as the balance runs down; the whole balance may be
-  spent over time on fees, never used at once. BTC and 1x by default, one run per user.
+- **Market making (DMM), never "volume".** Only `make start` and `make stop`, nothing after
+  them (the owner's call on 2026-12-09): no turbo form, no market, no leverage, no amount, no
+  "volume" wording anywhere (it reads like wash trading). One run per user quotes five markets
+  at 10x: BTC, ETH, gold, the S&P 500 and the Nasdaq 100 (Vesper's four and gold;
+  `BOT_MAKER_MARKETS`), small post-only quotes, $25 each or what the balance carries if less
+  (`BOT_MAKER_QUOTE_USD`), again and again on the user's own account, shrinking as the balance
+  runs down; the whole balance may be spent over time on fees, never used at once. Its goal is
+  fast fills at the lowest cost per $1M near Vesper's: quotes are priced from outside prices
+  that lead PopDEX's book (Binance, OKX; `signals.rs`, research in `architecture/DMM.md`).
   **It never stops on its own:** only `make stop`, or a balance that can no longer carry one
   quote; no loss stop, refusals are retried, a trade of the user's own in that market only
   pulls the quotes for a moment. It pauses on price jumps and closes what it held 10 minutes;
@@ -68,8 +71,10 @@ agent they approved in the app (https://app.pinsider.bot). README.md has the who
   on a corpus of posts (parse and sizing): they must not differ. The limit examples on the
   site are written against BTC near $46.5k (a buy limit at 44k rests, a close limit at 48k
   takes profit): move them when the price moves far.
-- **PopDEX over REST and RPC only**, no WebSocket (PopDEX allows 10 per IP). Orders are sized
-  in USD; reads happen only when a trade needs them, within 1,200 weight a minute per IP.
+- **PopDEX over REST and RPC for trades.** Market making reads PopDEX's book and its wallets'
+  fills over PopDEX's WebSocket (the owner's call on 2026-12-09; 10 connections and 10 pushed
+  wallets per IP), and outside prices from Binance's and OKX's public WebSockets. Orders are
+  sized in USD; reads happen only when a trade needs them, within 1,200 weight a minute per IP.
 - **X:** official API v2 only. The Filtered Stream rule has no keywords (`@bot` plus `from:`
   ids); the parser decides what is a trade. Only trades get a reply. A reply never mentions
   anyone (`xapi::reply_text`) and excludes everyone else in the thread.
@@ -108,7 +113,7 @@ agent they approved in the app (https://app.pinsider.bot). README.md has the who
   `command.rs` + `codes.rs` (parse) -> `resolve.rs` (intent, sizing) ->
   `accounts.rs` -> `venues/popdex.rs` (live) or `venues/paper.rs` -> `reply.rs`/`xapi.rs`;
   resting limit orders -> `watch.rs` (the limit watcher) -> the reply queue; market making ->
-  `maker.rs` (its own service) -> the reply queue.
+  `maker.rs` (its own service, prices and fills from `signals.rs`) -> the reply queue.
   Users in `users.rs` (redb), onboarding in `onboarding.rs`, `web.rs`, `siwe.rs`, `xlogin.rs`.
 - `crates/popdex`: PopDEX client (calls, signing, REST, RPC, receipts).
 - `architecture/`: the architecture and infrastructure docs. `LIMITS.md`: every rate limit,

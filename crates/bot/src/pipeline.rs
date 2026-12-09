@@ -32,6 +32,7 @@ use crate::mentions::{MentionRef, snowflake_ms};
 use crate::onboarding::Onboarding;
 use crate::reply::Replier;
 use crate::resolve::{Resolver, Size, sizing};
+use crate::signals::{Push, Signals};
 use crate::stages::Stages;
 use crate::state::ClaimLog;
 use crate::venues::{Fill, LimitState, Placed, Pnl, Resting};
@@ -101,13 +102,13 @@ pub struct Executed {
     pub text: String,
     /// (the order, its market, the venue's label)
     pub resting: Option<(Resting, String, &'static str)>,
-    /// A market making run to hand to its service (`maker.rs`), without its post yet.
-    pub maker: Option<Box<Run>>,
+    /// Market making legs to hand to their service (`maker.rs`), without their post yet.
+    pub maker: Vec<Run>,
 }
 
 impl From<String> for Executed {
     fn from(text: String) -> Self {
-        Self { text, resting: None, maker: None }
+        Self { text, resting: None, maker: Vec::new() }
     }
 }
 
@@ -179,6 +180,10 @@ pub struct App {
     pub watch: Watch,
     /// The market making runs (`maker.rs`).
     pub makers: Makers,
+    /// Live prices for market making, pushed over WebSockets (`signals.rs`).
+    pub signals: Arc<Signals>,
+    /// Orders and fills of the market making wallets, pushed by PopDEX.
+    pub mm_push: Arc<Push>,
 }
 
 pub(crate) fn qty_words(q: f64) -> String {
@@ -413,10 +418,19 @@ impl App {
         });
     }
 
-    /// The market making service (`maker.rs`): each tick, the runs due for a check, each in a
-    /// task of its own (at most [`MAX_PARALLEL`] at once). It never takes a trade worker; its
-    /// replies go to the reply queue.
+    /// The market making service (`maker.rs`): each tick, the legs due for a check (at their
+    /// time, or at once when their fair price moved), each in a task of its own (at most
+    /// [`MAX_PARALLEL`] at once). It never takes a trade worker; its replies go to the reply
+    /// queue.
     async fn maker_service(self: Arc<Self>) {
+        // runs kept from before: their fills come pushed again
+        for author in self.makers.users() {
+            if let Ok(v) = self.accounts.pick(&author, None, bot_popdex::ws::now_ms())
+                && let Some(w) = v.account_address()
+            {
+                self.mm_push.track(&w);
+            }
+        }
         let mut tick = tokio::time::interval(self.makers.settings.tick);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -424,51 +438,84 @@ impl App {
             if self.makers.is_empty() {
                 continue;
             }
-            for author in self.makers.due(bot_popdex::ws::now_ms(), MAX_PARALLEL) {
+            for key in self.makers.due(bot_popdex::ws::now_ms(), MAX_PARALLEL, &self.signals) {
                 let app = self.clone();
-                tokio::spawn(async move { app.maker_check(author).await });
+                tokio::spawn(async move { app.maker_check(key).await });
             }
         }
     }
 
-    /// One check of `author`'s run, in their turn: it goes on, or it ends with a reply under
+    /// One check of a leg, in its turn: it goes on, or the whole run ends with a reply under
     /// the post that started it.
-    async fn maker_check(&self, author: String) {
-        let _done = Checked { makers: &self.makers, author: author.clone() };
-        let turn = self.makers.turn(&author);
+    async fn maker_check(&self, key: String) {
+        let _done = Checked { makers: &self.makers, author: key.clone() };
+        let turn = self.makers.turn(&key);
         let _turn = turn.lock().await;
         // stopped meanwhile
-        let Some(mut run) = self.makers.get(&author) else { return };
+        let Some(mut run) = self.makers.get(&key) else { return };
+        let author = run.author_id.clone();
         let now = bot_popdex::ws::now_ms();
         let venue = match self.accounts.pick(&author, None, now) {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!("market making of {author} on {} dropped: {e}", run.market);
-                self.makers.remove(&author);
+                self.makers.remove(&key);
                 return;
             }
         };
-        match maker::step(&mut run, venue.as_ref(), now, &self.makers.settings).await {
+        match maker::step(&mut run, venue.as_ref(), now, &self.makers.settings, &self.signals, &self.mm_push).await {
             Step::Continue => self.makers.put(run),
             Step::End(why) => {
-                let text = maker::finish(&mut run, venue.as_ref(), &why, bot_popdex::ws::now_ms()).await;
-                tracing::info!("market making of {author} on {} ended: {why:?}", run.market);
-                self.makers.remove(&author);
-                self.queue_reply_to(&run.post_id, &author, &run.exclude, text);
+                tracing::info!("market making of {author} ended on {}: {why:?}", run.market);
+                let text = self.end_run(&author, &why, Some(run), venue.as_ref()).await;
+                if let Some(first) = text {
+                    self.queue_reply_to(&first.0, &author, &first.1, first.2);
+                }
             }
         }
     }
 
-    /// Before a trade of `author`'s own in their run's market: the run's quotes are pulled and
-    /// it places none for a while, so their order never meets them; then it goes on, with what
-    /// the account holds apart from it read again. It never stops for this.
+    /// Ends all of `author`'s legs: `current` is one already in its turn (a check that ended);
+    /// the others are taken in theirs. Returns (post, excluded, reply), or None when nothing ran.
+    async fn end_run(&self, author: &str, why: &End, current: Option<Run>, venue: &dyn crate::venues::Venue) -> Option<(String, Vec<String>, String)> {
+        let current_key = current.as_ref().map(Run::key);
+        let mut legs = Vec::new();
+        let mut closed = Vec::new();
+        if let Some(mut run) = current {
+            closed.push(maker::finish(&mut run, venue).await);
+            self.makers.remove(&run.key());
+            legs.push(run);
+        }
+        for other in self.makers.legs(author) {
+            let k = other.key();
+            if Some(&k) == current_key.as_ref() {
+                continue;
+            }
+            let turn = self.makers.turn(&k);
+            let _turn = turn.lock().await;
+            let Some(mut run) = self.makers.get(&k) else { continue };
+            closed.push(maker::finish(&mut run, venue).await);
+            self.makers.remove(&k);
+            legs.push(run);
+        }
+        if let Some(w) = venue.account_address() {
+            self.mm_push.untrack(&w);
+        }
+        let first = legs.first()?.clone();
+        Some((first.post_id.clone(), first.exclude.clone(), maker::ended_reply(&legs, why, &closed, bot_popdex::ws::now_ms())))
+    }
+
+    /// Before a trade of `author`'s own in one of their run's markets: that leg's quotes are
+    /// pulled and it places none for a while, so their order never meets them; then it goes on,
+    /// with what the account holds apart from it read again. It never stops for this.
     async fn maker_yield(&self, author: &str, market: &str) {
-        if self.makers.get(author).is_none_or(|r| r.market != market) {
+        let key = maker::key(author, market);
+        if self.makers.get(&key).is_none() {
             return;
         }
-        let turn = self.makers.turn(author);
+        let turn = self.makers.turn(&key);
         let _turn = turn.lock().await;
-        let Some(mut run) = self.makers.get(author).filter(|r| r.market == market) else { return };
+        let Some(mut run) = self.makers.get(&key) else { return };
         let Ok(venue) = self.accounts.pick(author, None, bot_popdex::ws::now_ms()) else { return };
         let ids: Vec<u128> = run.quotes.iter().map(|q| q.id).collect();
         if !ids.is_empty() {
@@ -485,10 +532,11 @@ impl App {
         self.makers.put(run);
     }
 
-    /// `make start` and `make stop`.
+    /// `make start` and `make stop`: no market and no leverage after them; a run quotes every
+    /// market of `BOT_MAKER_MARKETS` at `BOT_MAKER_LEVERAGE`.
     async fn make_command(&self, author_id: &str, p: Parsed, t: &mut Stages) -> Executed {
         if let Some(problem) = p.problems.first() {
-            return not_executed(&format!("I found {problem}"), Some("make start btc 10x")).into();
+            return not_executed(&format!("I found {problem}"), Some("make start")).into();
         }
         let s = &self.makers.settings;
         // a run kept from before can always be stopped
@@ -501,62 +549,98 @@ impl App {
             Err(why) => return not_executed(&why, None).into(),
         };
         if p.action == Some(Action::MakeStop) {
-            let turn = self.makers.turn(author_id);
-            let _turn = turn.lock().await;
-            let Some(mut run) = self.makers.get(author_id) else {
-                return not_executed("market making is not running", Some("make start btc 10x")).into();
+            let Some((_, _, text)) = self.end_run(author_id, &End::User, None, venue.as_ref()).await else {
+                return not_executed("market making is not running", Some("make start")).into();
             };
-            if let Some(m) = &p.market
-                && m.name() != run.market
-            {
-                return not_executed(&format!("market making runs on {}, not {}", run.market, m.name()), Some("make stop")).into();
-            }
-            let text = maker::finish(&mut run, venue.as_ref(), &End::User, bot_popdex::ws::now_ms()).await;
             t.mark("market making stopped");
-            self.makers.remove(author_id);
             return text.into();
         }
-        if let Some(run) = self.makers.get(author_id) {
-            return not_executed(&format!("market making already runs on {}; make stop ends it first", run.market), None).into();
+        if !self.makers.legs(author_id).is_empty() {
+            return not_executed("market making already runs; make stop ends it first", None).into();
         }
-        let market = p.market.clone().unwrap_or_else(|| Market::new(&s.market));
-        let spec = match venue.spec(&market) {
-            Ok(s) => s,
-            Err(why) => return not_executed(&why, None).into(),
-        };
-        let name = market.name();
-        let asked = p.leverage.unwrap_or(1);
-        if asked > spec.max_leverage {
-            return not_executed(&format!("{name} takes at most {}x", spec.max_leverage), None).into();
+        // the markets PopDEX lists now, each with its spec
+        let listed: Vec<(Market, crate::venues::Spec)> =
+            s.markets.iter().filter_map(|m| venue.spec(&Market::new(m)).ok().map(|sp| (Market::new(m), sp))).collect();
+        if listed.is_empty() {
+            return not_executed("none of the market making markets is listed right now", None).into();
         }
-        let (balance, held) = tokio::join!(venue.available_usd(), venue.position_qty(&market));
-        t.mark("balance and position read");
-        let (balance, held) = match (balance, held) {
-            (Ok(b), Ok(h)) => (b, h),
-            (Err(e), _) | (_, Err(e)) => return not_executed(&format!("could not read your account ({e})"), None).into(),
+        let balance = match venue.available_usd().await {
+            Ok(b) => b,
+            Err(e) => return not_executed(&format!("could not read your account ({e})"), None).into(),
         };
-        let leverage = match venue.set_leverage(&market, asked).await {
-            Ok(l) => l,
-            Err(e) => return refused(author_id, &e).into(),
-        };
-        t.mark("leverage set");
-        // quotes of the set size, or what the balance carries when that is less
-        let quote_usd = s.quote_usd.max(spec.min_notional).min(quote_fits(balance, leverage));
-        if quote_usd < spec.min_notional {
-            let need = spec.min_notional * MARGIN_ROOM / f64::from(leverage);
+        t.mark("balance read");
+        // as many markets as the balance carries a quote in, in the order set
+        let lev_of = |sp: &crate::venues::Spec| s.leverage.min(sp.max_leverage).max(1);
+        let mut n = listed.len();
+        let per_leg = |n: usize, sp: &crate::venues::Spec| s.quote_usd.max(sp.min_notional).min(quote_fits(balance / n as f64, lev_of(sp)));
+        while n > 1 && listed[..n].iter().any(|(_, sp)| per_leg(n, sp) < sp.min_notional) {
+            n -= 1;
+        }
+        let (first_market, first_spec) = &listed[0];
+        if per_leg(n, first_spec) < first_spec.min_notional {
+            let need = first_spec.min_notional * MARGIN_ROOM / f64::from(lev_of(first_spec));
             return not_executed(
-                &format!("market making on {name} at {leverage}x needs ${} available for ${} quotes", with_commas(need, 2), with_commas(spec.min_notional, 2)),
+                &format!(
+                    "market making at {}x needs ${} available for ${} quotes on {}",
+                    lev_of(first_spec),
+                    with_commas(need, 2),
+                    with_commas(first_spec.min_notional, 2),
+                    maker::market_name(first_market.name())
+                ),
                 None,
             )
             .into();
         }
-        let mut notes = Vec::new();
-        if leverage != asked {
-            notes.push(format!("Kept {leverage}x: you hold an open {name} position"));
+        let chosen = &listed[..n];
+        // each market's position read and leverage set, all at once
+        let mut set = tokio::task::JoinSet::new();
+        for (i, (m, sp)) in chosen.iter().enumerate() {
+            let (venue, m, lev) = (venue.clone(), m.clone(), lev_of(sp));
+            set.spawn(async move {
+                let got = async {
+                    let held = venue.position_qty(&m).await?;
+                    let lev = venue.set_leverage(&m, lev).await?;
+                    Ok::<(f64, u32), String>((held, lev))
+                }
+                .await;
+                (i, got)
+            });
         }
-        let mut run = Run::new(author_id, name, venue.label(), leverage, now, balance, quote_usd, held);
-        run.min_quote = spec.min_notional;
-        Executed { text: maker::started_reply(&run, &notes, s), resting: None, maker: Some(Box::new(run)) }
+        let mut reads: Vec<Result<(f64, u32), String>> = vec![Err("not read".into()); chosen.len()];
+        while let Some(joined) = set.join_next().await {
+            if let Ok((i, got)) = joined {
+                reads[i] = got;
+            }
+        }
+        t.mark("positions read and leverage set");
+        let mut legs = Vec::new();
+        let mut notes = Vec::new();
+        for ((m, sp), got) in chosen.iter().zip(reads) {
+            let (held, lev) = match got {
+                Ok(x) => x,
+                Err(e) => {
+                    tracing::warn!("market making of {author_id}: {} left out: {e}", m.name());
+                    notes.push(format!("{} left out for now: {e}", maker::market_name(m.name())));
+                    continue;
+                }
+            };
+            if lev != lev_of(sp) {
+                notes.push(format!("{}: kept {lev}x, you hold an open position", maker::market_name(m.name())));
+            }
+            let mut run = Run::new(author_id, m.name(), venue.label(), lev, now, balance, per_leg(n, sp), held);
+            run.min_quote = sp.min_notional;
+            legs.push(run);
+        }
+        if legs.is_empty() {
+            return refused(author_id, notes.first().map_or("PopDEX refused", String::as_str)).into();
+        }
+        if n < listed.len() {
+            notes.push(format!("Your balance carries {n} of the {} markets", listed.len()));
+        }
+        if let Some(w) = venue.account_address() {
+            self.mm_push.track(&w);
+        }
+        Executed { text: maker::started_reply(&legs, &notes, s), resting: None, maker: legs }
     }
 
     /// The limit watcher (`watch.rs`): each tick, the orders the price reached or whose timer
@@ -987,11 +1071,11 @@ impl App {
             })
         });
         // market making started: its service takes it from here, before the author's next post
-        if let Some(mut run) = done.maker {
+        for mut run in done.maker {
             run.post_id = m.id.clone();
             run.exclude = exclude.clone();
             tracing::info!("market making of {} on {} at {}x: {} quotes", m.author_id, run.market, run.leverage, run.quote_usd);
-            self.makers.put(*run);
+            self.makers.put(run);
         }
         Traded::Done { text: done.text, exclude, checks, execute, fast, watch }
     }
@@ -1087,7 +1171,7 @@ impl App {
                         Ok(Placed::Filled(f)) => closed_reply(&f, label, name, posted_ms).into(),
                         Ok(Placed::Resting(r)) => {
                             let text = limit_placed_reply(&r, label, name, None, &[], posted_ms);
-                            Executed { text, resting: Some((r, name.to_string(), label)), maker: None }
+                            Executed { text, resting: Some((r, name.to_string(), label)), maker: Vec::new() }
                         }
                         Err(e) => refused(author_id, &e).into(),
                     }
@@ -1126,7 +1210,7 @@ impl App {
                     return match placed {
                         Ok(Placed::Resting(r)) => {
                             let text = limit_placed_reply(&r, label, name, Some(s.usd), &notes, posted_ms);
-                            Executed { text, resting: Some((r, name.to_string(), label)), maker: None }
+                            Executed { text, resting: Some((r, name.to_string(), label)), maker: Vec::new() }
                         }
                         Ok(Placed::Filled(f)) => {
                             notes.push(format!("Limit {} was through the price: filled at once", price_words(price)));

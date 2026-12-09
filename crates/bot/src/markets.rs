@@ -171,6 +171,7 @@ impl Specs for Markets {
             min_qty: i.min_qty,
             min_notional: i.min_notional.max(self.min_trade_usd),
             max_leverage: i.max_leverage,
+            tick: i.tick,
         })
     }
 }

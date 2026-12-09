@@ -137,6 +137,8 @@ pub struct Spec {
     /// Smallest position in USD: the venue's own minimum raised to `BOT_MIN_TRADE_USD`.
     pub min_notional: f64,
     pub max_leverage: u32,
+    /// Price step; 0 when the venue does not say.
+    pub tick: f64,
 }
 
 /// A venue's markets.
@@ -150,6 +152,10 @@ pub trait Venue: Send + Sync {
     /// "PopDEX", or "PopDEX paper".
     fn label(&self) -> &'static str;
     fn exchange(&self) -> Exchange;
+    /// The account's address, where its orders can come pushed (PopDEX live); None otherwise.
+    fn account_address(&self) -> Option<String> {
+        None
+    }
     /// The market's spec here, or why it cannot be traded here.
     fn spec(&self, m: &Market) -> Result<Spec, String>;
     /// USD available to open a position with.
@@ -261,14 +267,14 @@ mod tests {
 
     #[test]
     fn the_minimum_names_the_smallest_amount_that_works() {
-        let spec = Spec { quote_key: "BTC".into(), lot: 0.0001, min_qty: 0.0001, min_notional: 15.0, max_leverage: 40 };
+        let spec = Spec { quote_key: "BTC".into(), lot: 0.0001, min_qty: 0.0001, min_notional: 15.0, max_leverage: 40, tick: 1.0 };
         let e = check_notional(12.0, &spec, 60_000.0, "BTC").unwrap_err();
         assert_eq!(e, "the smallest BTC trade is $15; BTC trades in steps of $6.00 at this price, so use $18.00 or more");
         assert!(check_notional(18.0, &spec, 60_000.0, "BTC").is_ok());
         let e = check_notional(12.0, &spec, 60_010.0, "BTC").unwrap_err();
         assert!(e.ends_with("so use $18.01 or more"), "$18.00 would floor to 0.0002 BTC: {e}");
         // a minimum size worth more than the minimum value sets the floor
-        let pepe = Spec { quote_key: "kPEPEUSDT".into(), lot: 1.0, min_qty: 1000.0, min_notional: 15.0, max_leverage: 20 };
+        let pepe = Spec { quote_key: "kPEPEUSDT".into(), lot: 1.0, min_qty: 1000.0, min_notional: 15.0, max_leverage: 20, tick: 0.000001 };
         let e = check_notional(16.0, &pepe, 0.02, "KPEPE").unwrap_err();
         assert_eq!(e, "the smallest KPEPE trade is $20; KPEPE trades in steps of $0.02 at this price, so use $20.00 or more");
     }

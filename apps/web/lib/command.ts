@@ -447,8 +447,11 @@ export function parse(text: string, codes: Codes): Parsed {
     if (action.v === null) {
       action.v = stop ? 'make-stop' : 'make-start';
       p.written.action = stop ? 'make stop' : 'make start';
-      if (usd.v !== null || pct.v !== null || limit.v !== null) p.problems.push('market making quotes with your balance, so it takes no amount; write the leverage as 10x');
-      if (action.v === 'make-stop' && leverage.v !== null) p.problems.push('make stop takes a market at most');
+      if (usd.v !== null || pct.v !== null || limit.v !== null) p.problems.push('market making quotes with your balance, so it takes no amount');
+      // DMM is the two commands alone (the owner's call on 2026-12-09)
+      if (action.v === 'make-stop' && (p.market !== null || leverage.v !== null)) p.problems.push('make stop takes nothing after it: it stops every market');
+      else if (p.market !== null || leverage.v !== null)
+        p.problems.push('make start takes no market and no leverage: it quotes BTC, ETH, gold, the S&P 500 and the Nasdaq 100 at 10x');
     } else {
       // beside another command they are only words, as they always were
       p.extraWords = true;
@@ -519,7 +522,10 @@ const CLOSE_MS = 5_300;
 /** How long the demo waits before a resting limit fills and its second reply comes. */
 export const REST_MS = 3_200;
 /** Market making as the server runs it by default (`maker.rs`, Settings): each quote's size, and the room both sides need. */
-export const QUOTE_USD = 100;
+export const QUOTE_USD = 25;
+/** DMM's markets (`BOT_MAKER_MARKETS`), as a reply names them, and its leverage. */
+export const MAKER_MARKETS = ['BTC', 'ETH', 'Gold', 'S&P 500', 'Nasdaq 100'];
+export const MAKER_LEVERAGE = 10;
 const MARGIN_ROOM = 2.2;
 const VENUE = 'PopDEX';
 
@@ -654,10 +660,10 @@ const quoteFits = (balance: number, leverage: number) => Math.floor(((balance * 
 
 /** The reply to `make start` (`started_reply`), with the server's default guards. */
 const startedReply = (run: Run): string[] => [
-  `🤖 Market making: ${run.market} · ${run.leverage}x`,
+  `🤖 Market making: ${MAKER_MARKETS.join(', ')} · ${run.leverage}x`,
   `💵 Quotes: $${withCommas(run.quoteUsd, 2)} a side, from your $${withCommas(run.balanceUsd, 2)} balance`,
-  '🧾 Maker orders only: buys at the bid, sells at the ask',
-  '🛡 Holds one quote at most, 10 min at most, pauses on jumps',
+  '🧾 Maker orders only, priced from live outside prices',
+  '🛡 Holds one quote per market at most, 10 min at most, pauses on jumps',
   '🛑 make stop ends it',
   `🏦 ${VENUE}`,
 ];
@@ -676,10 +682,10 @@ const endedReply = (run: Run, now: number): string[] => {
   const traded = fills * run.quoteUsd;
   const net = trips * run.quoteUsd * ((m?.tick ?? 0) / (m?.px ?? 1)) - traded * 0.00004;
   return [
-    `⏹ Market making stopped: ${run.market}`,
+    '⏹ Market making stopped',
     `⏱ Ran ${durationWords(ran)}`,
     `🔄 ${fills} ${fills === 1 ? 'fill' : 'fills'} · $${withCommas(traded, 2)} traded`,
-    ...(holding && m ? [`🎯 Sold the ${qtyWords(run.quoteUsd / m.px)} ${run.market} it held at ${priceWords(m.px)}`] : []),
+    ...(holding && m ? [`🎯 Closed what it held in ${run.market}`] : []),
     `${net < 0 ? '📉' : '📈'} PnL: ${signedUsd(net)} after $${withCommas(traded * 0.00004, 2)} in fees`,
     `🏦 ${VENUE}`,
   ];
@@ -687,23 +693,19 @@ const endedReply = (run: Run, now: number): string[] => {
 
 /** `make start` and `make stop` (`make_command`), on a server that has market making switched on. */
 function makeCommand(p: Parsed, demo: Demo, now: number): Reply {
-  if (p.problems.length > 0) return notExecuted(`I found ${p.problems[0]!}`, 'make start btc 10x');
+  if (p.problems.length > 0) return notExecuted(`I found ${p.problems[0]!}`, 'make start');
   if (p.action === 'make-stop') {
     const run = demo.run;
     // a run kept from before can always be stopped
-    if (!run) return notExecuted('market making is not running', 'make start btc 10x');
-    if (p.market !== null && p.market !== run.market) return notExecuted(`market making runs on ${run.market}, not ${p.market}`, 'make stop');
+    if (!run) return notExecuted('market making is not running', 'make start');
     demo.run = null;
     return { lines: endedReply(run, now) };
   }
-  if (demo.run) return notExecuted(`market making already runs on ${demo.run.market}; make stop ends it first`, null);
-  const market = p.market ?? 'BTC';
-  const m = MARKETS[market];
-  if (!m) return notExecuted(`${market} is not traded on PopDEX`, null);
-  const leverage = p.leverage ?? 1;
-  if (leverage > m.max) return notExecuted(`${market} takes at most ${m.max}x`, null);
-  // quotes of the set size, or what the balance carries when that is less
-  const run: Run = { market, leverage, quoteUsd: Math.min(Math.max(QUOTE_USD, Math.max(m.min, MIN_TRADE_USD)), quoteFits(DEMO_BALANCE, leverage)), balanceUsd: DEMO_BALANCE, startedAt: now };
+  if (demo.run) return notExecuted('market making already runs; make stop ends it first', null);
+  // every market at 10x; the demo's figures follow its BTC leg
+  const leverage = MAKER_LEVERAGE;
+  const share = DEMO_BALANCE / MAKER_MARKETS.length;
+  const run: Run = { market: 'BTC', leverage, quoteUsd: Math.min(QUOTE_USD, quoteFits(share, leverage)), balanceUsd: DEMO_BALANCE, startedAt: now };
   demo.run = run;
   return { lines: startedReply(run) };
 }

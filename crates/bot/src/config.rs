@@ -252,21 +252,33 @@ impl Config {
         };
         let maker = crate::maker::Settings {
             on: switch("BOT_MAKER", false)?,
-            market: get("BOT_MAKER_MARKET").unwrap_or_else(|| "BTC".into()).trim().to_uppercase(),
-            quote_usd: parse("BOT_MAKER_QUOTE_USD", get("BOT_MAKER_QUOTE_USD"), 100.0)?,
-            check_ms: parse("BOT_MAKER_CHECK_MS", get("BOT_MAKER_CHECK_MS"), 5_000)?,
-            requote_bps: parse("BOT_MAKER_REQUOTE_BPS", get("BOT_MAKER_REQUOTE_BPS"), 5.0)?,
+            markets: match get("BOT_MAKER_MARKETS") {
+                Some(list) => list.split(',').map(|m| m.trim().to_uppercase()).filter(|m| !m.is_empty()).collect(),
+                None => crate::maker::default_markets(),
+            },
+            leverage: parse("BOT_MAKER_LEVERAGE", get("BOT_MAKER_LEVERAGE"), 10)?,
+            quote_usd: parse("BOT_MAKER_QUOTE_USD", get("BOT_MAKER_QUOTE_USD"), 25.0)?,
+            check_ms: parse("BOT_MAKER_CHECK_MS", get("BOT_MAKER_CHECK_MS"), 1_000)?,
+            requote_bps: parse("BOT_MAKER_REQUOTE_BPS", get("BOT_MAKER_REQUOTE_BPS"), 1.0)?,
+            edge_bps: parse("BOT_MAKER_EDGE_BPS", get("BOT_MAKER_EDGE_BPS"), 0.0)?,
+            wake_bps: parse("BOT_MAKER_WAKE_BPS", get("BOT_MAKER_WAKE_BPS"), 1.0)?,
+            taker_exit_bps: parse("BOT_MAKER_TAKER_EXIT_BPS", get("BOT_MAKER_TAKER_EXIT_BPS"), 4.0)?,
             pause_bps: parse("BOT_MAKER_PAUSE_BPS", get("BOT_MAKER_PAUSE_BPS"), 30.0)?,
             max_hold_ms: parse::<i64>("BOT_MAKER_MAX_HOLD_MIN", get("BOT_MAKER_MAX_HOLD_MIN"), 10)? * 60_000,
             ..crate::maker::Settings::default()
         };
-        if maker.check_ms < 1_000
+        if maker.check_ms < 200
             || !(0.0..f64::INFINITY).contains(&maker.requote_bps)
             || !(0.0..f64::INFINITY).contains(&maker.pause_bps)
             || maker.max_hold_ms < 0
             || !(1.0..f64::INFINITY).contains(&maker.quote_usd)
+            || maker.markets.is_empty()
+            || maker.leverage == 0
+            || maker.edge_bps < 0.0
+            || maker.wake_bps < 0.0
+            || maker.taker_exit_bps < 0.0
         {
-            return Err("BOT_MAKER_CHECK_MS must be at least 1000; BOT_MAKER_REQUOTE_BPS, BOT_MAKER_PAUSE_BPS and BOT_MAKER_MAX_HOLD_MIN 0 or more; BOT_MAKER_QUOTE_USD 1 or more".into());
+            return Err("BOT_MAKER_CHECK_MS must be at least 200; BOT_MAKER_REQUOTE_BPS, BOT_MAKER_PAUSE_BPS, BOT_MAKER_EDGE_BPS, BOT_MAKER_WAKE_BPS, BOT_MAKER_TAKER_EXIT_BPS and BOT_MAKER_MAX_HOLD_MIN 0 or more; BOT_MAKER_QUOTE_USD and BOT_MAKER_LEVERAGE 1 or more; BOT_MAKER_MARKETS at least one market".into());
         }
         let maker_set = get("BOT_MAKER_BUILDER_FEE");
         let raw = maker_set.clone().unwrap_or_else(|| DEFAULT_MAKER_FEE.into()).trim().to_string();

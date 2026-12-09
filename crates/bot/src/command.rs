@@ -485,10 +485,13 @@ pub fn parse(text: &str, cat: &dyn Catalog) -> Parsed {
             None => {
                 p.action = Some(if stop_word { Action::MakeStop } else { Action::MakeStart });
                 if p.usd.is_some() || p.pct.is_some() || p.limit.is_some() {
-                    p.problems.push("market making quotes with your balance, so it takes no amount; write the leverage as 10x".into());
+                    p.problems.push("market making quotes with your balance, so it takes no amount".into());
                 }
-                if p.action == Some(Action::MakeStop) && p.leverage.is_some() {
-                    p.problems.push("make stop takes a market at most".into());
+                // DMM is the two commands alone (the owner's call on 2026-12-09)
+                if p.action == Some(Action::MakeStop) && (p.market.is_some() || p.leverage.is_some()) {
+                    p.problems.push("make stop takes nothing after it: it stops every market".into());
+                } else if p.market.is_some() || p.leverage.is_some() {
+                    p.problems.push("make start takes no market and no leverage: it quotes BTC, ETH, gold, the S&P 500 and the Nasdaq 100 at 10x".into());
                 }
             }
             // beside another command they are only words, as they always were
@@ -733,13 +736,10 @@ mod tests {
             assert!(x.problems.is_empty() && x.complete() && x.is_trade() && !x.opinion(), "{t}: {x:?}");
             (x.action, x.market.clone(), x.leverage)
         };
-        assert_eq!(read("@pinsbot make start"), (Some(Action::MakeStart), None, None), "the default market, 1x");
-        assert_eq!(read("make start 10x btc"), (Some(Action::MakeStart), m("BTC"), Some(10)));
-        assert_eq!(read("make start btc 10x"), (Some(Action::MakeStart), m("BTC"), Some(10)));
-        assert_eq!(read("make start btc"), (Some(Action::MakeStart), m("BTC"), None));
-        assert_eq!(read("Make Start ETH lev 5 pd"), (Some(Action::MakeStart), m("ETH"), Some(5)));
+        assert_eq!(read("@pinsbot make start"), (Some(Action::MakeStart), None, None));
+        assert_eq!(read("Make Start pd"), (Some(Action::MakeStart), None, None));
+        assert_eq!(read("start make"), (Some(Action::MakeStart), None, None));
         assert_eq!(read("@pinsbot make stop"), (Some(Action::MakeStop), None, None));
-        assert_eq!(read("make stop btc"), (Some(Action::MakeStop), m("BTC"), None));
         // talk, never a command and never a strike
         for t in ["@pinsbot make sure you stop", "make it stop lol", "gonna make start btc tonight", "start btc", "stop", "make btc 10x"] {
             let x = p(t);
@@ -747,13 +747,15 @@ mod tests {
         }
         // what it cannot take, with the reason
         let refused = |t: &str| p(t).problems.join("; ");
-        assert!(refused("make start btc 500$").contains("takes no amount; write the leverage as 10x"));
-        assert!(refused("make start btc 10").contains("takes no amount"), "a bare number is not a leverage here");
+        assert!(refused("make start 500$").contains("takes no amount"));
+        for t in ["make start btc", "make start 10x", "make start btc 10x", "make start 10x btc", "Make Start ETH lev 5"] {
+            assert!(refused(t).contains("make start takes no market and no leverage: it quotes BTC, ETH, gold, the S&P 500 and the Nasdaq 100 at 10x"), "{t}");
+        }
         assert!(refused("make start stop").contains("not both"));
         assert!(!p("long btc make start").is_trade(), "beside another command, make and start are words: talk");
         assert_eq!(p("long btc 50$ make it stop").usd, Some(50.0), "a trade with them in it trades as before");
         assert!(p("long btc 50$ make it stop").complete());
-        assert!(refused("make stop btc 10x").contains("make stop takes a market at most"));
+        assert!(refused("make stop btc").contains("make stop takes nothing after it"));
         // no short form: these are plain words
         for t in ["v10k", "vb10k", "v0", "mb"] {
             assert!(!p(t).is_trade() && p(t).mistake.is_none(), "{t}");

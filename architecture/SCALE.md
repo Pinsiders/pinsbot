@@ -99,25 +99,29 @@ above while limits are a small share of trades, but both grow with them:
 
 ## Market making
 
-A run's PopDEX weight (LIMITS.md): about 60 a minute while its quotes sit, up to about 400
-while the price moves fast; call it 150 on a typical mix. The budget left for runs is what
-the trades do not use: background reads give way at 7/12 of the limit.
+A run is five legs. Prices come over WebSockets at no weight. A run's PopDEX weight
+(LIMITS.md): about 100 a minute plus its moves with its fills pushed (the first 10 wallets per
+IP, PopDEX's cap), about 300 to 1,000 without; call it 200 and 600 on a typical mix. The budget
+left for runs is what the trades do not use: background reads give way at 7/12 of the limit.
 
-| PopDEX limit for the IP (`POPDEX_WEIGHT_LIMIT`) | Left for runs, trades quiet | Runs at a typical pace |
-|---|---|---|
-| 1,200 (today) | about 550 | about 3 |
-| 6,000 | about 3,300 | about 22 |
-| 30,000 | about 17,000 | about 115 |
-| 120,000 | about 70,000 | about 460 |
+| PopDEX limit for the IP (`POPDEX_WEIGHT_LIMIT`) | Left for runs, trades quiet | Runs, fills pushed (10 at most today) | Runs, fills read |
+|---|---|---|---|
+| 1,200 (today) | about 550 | about 2 | about 1 |
+| 6,000 | about 3,300 | about 16 | about 5 |
+| 30,000 | about 17,000 | about 85 | about 28 |
+| 120,000 | about 70,000 | about 350 | about 115 |
 
-- **Checks at once:** 16 runs are checked at the same time at most (`maker.rs`,
-  `MAX_PARALLEL`); a check takes about 0.3 to 1 s, so one process checks about 1,000 to 3,000
-  runs a minute, about 80 to 250 runs at a 5 s check. More runs need a higher `MAX_PARALLEL`.
+- **The push:** PopDEX lets one IP follow 10 wallets on account channels. Past that, runs read
+  their orders and cost about three times the weight; asking PopDEX for more pushed wallets is
+  worth more than a higher weight limit.
+- **Checks at once:** 32 legs are checked at the same time at most (`maker.rs`,
+  `MAX_PARALLEL`); a check that moves a quote takes about 0.3 to 1 s (the send and its
+  receipt), one that does not takes microseconds. More runs need a higher `MAX_PARALLEL`.
 - **Writes:** each move of a quote costs 2 of the account's PopDEX writes (a cancel and a
-  place), and each $100 fill earns 100 back. A run whose quotes move more than about 50 times
-  a fill spends from the account's base 10,000: about 5,000 moves, a few hours of a fast
-  market with few fills. When the quota is out, PopDEX refuses the quotes and the run waits,
-  retrying; a larger `BOT_MAKER_REQUOTE_BPS` moves them less.
+  place), and each $25 fill earns 25 back. A leg's quotes move more often now (1 basis point,
+  and whenever the fair price says so), so a run whose quotes move more than about 12 times a
+  fill spends from the account's base 10,000. When the quota is out, PopDEX refuses the
+  quotes and the run waits, retrying; a larger `BOT_MAKER_REQUOTE_BPS` moves them less.
 - **X:** two replies a run (start and end), whatever it trades.
 - **Raising the limit:** set `POPDEX_WEIGHT_LIMIT` to what PopDEX grants; nothing else changes.
 

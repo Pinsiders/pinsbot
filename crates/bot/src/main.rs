@@ -335,6 +335,24 @@ async fn main() -> Result<(), String> {
     if !cfg.maker.on && !makers.is_empty() {
         tracing::warn!("BOT_MAKER is off, but {} market making run(s) are kept: they go on; make start is refused", makers.len());
     }
+    // live prices for market making over WebSockets, and the fills of its wallets (`signals.rs`)
+    let signals = Arc::new(bot::signals::Signals::new());
+    let mm_push = if cfg.maker.on || !makers.is_empty() {
+        bot_popdex::ws::init_tls();
+        let mut markets: Vec<String> = cfg.maker.markets.clone();
+        for user in makers.users() {
+            for leg in makers.legs(&user) {
+                if !markets.contains(&leg.market) {
+                    markets.push(leg.market);
+                }
+            }
+        }
+        bot::signals::spawn(signals.clone(), cfg.network, &markets);
+        tracing::info!("market making prices: PopDEX's book and outside references for {}", markets.join(", "));
+        if cfg.exec_mode == ExecMode::Live { bot::signals::Push::spawn(cfg.network) } else { Arc::new(bot::signals::Push::off()) }
+    } else {
+        Arc::new(bot::signals::Push::off())
+    };
     let app = Arc::new(App {
         bot_handle: cfg.bot_handle.clone(),
         bot_user_id: bot_user_id.clone(),
@@ -353,6 +371,8 @@ async fn main() -> Result<(), String> {
         lanes: Default::default(),
         watch,
         makers,
+        signals,
+        mm_push,
     });
     // the workers and the limit watcher, now: orders kept from before a restart are followed
     // before any new post arrives
@@ -360,7 +380,24 @@ async fn main() -> Result<(), String> {
         tracing::info!("following {} limit order(s) kept from before", app.watch.len());
     }
     if !app.makers.is_empty() {
-        tracing::info!("market making for {} user(s) kept from before", app.makers.len());
+        tracing::info!("market making for {} user(s) kept from before", app.makers.users().len());
+        // each kept leg's figures as this process takes it over: the baseline to measure from
+        for user in app.makers.users() {
+            for r in app.makers.legs(&user) {
+                tracing::info!(
+                    "kept leg {}: fills {} traded {:.2} fees {:.4} price_pnl {:.4} inventory {} avg_entry {} last_mid {} quote {}",
+                    r.key(),
+                    r.fills,
+                    r.traded_usd,
+                    r.fees_usd,
+                    r.price_pnl,
+                    r.inventory,
+                    r.avg_entry,
+                    r.last_mid,
+                    r.quote_usd
+                );
+            }
+        }
     }
     app.start_workers();
     let shared = Arc::new(Shared {

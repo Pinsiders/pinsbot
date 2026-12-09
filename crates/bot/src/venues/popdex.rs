@@ -533,6 +533,10 @@ impl Venue for PopdexLive {
         "PopDEX"
     }
 
+    fn account_address(&self) -> Option<String> {
+        Some(format!("{:#x}", self.account))
+    }
+
     fn exchange(&self) -> Exchange {
         Exchange::PopDex
     }
