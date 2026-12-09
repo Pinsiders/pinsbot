@@ -190,7 +190,7 @@ export function Commands({ bot, min, codes }: { bot: string; min: number; codes:
             It pauses when the price jumps, and pulls its quotes aside when one of your own orders comes, so the two never meet.
           </li>
           <li className="rounded-xl border border-white/[0.07] bg-ink/50 px-3 py-2">It never stops on its own: only make stop ends it, or a balance that can no longer carry one quote.</li>
-          <li className="rounded-xl border border-white/[0.07] bg-ink/50 px-3 py-2">Its fee is 0.002% of each fill, not the 0.1% of a trade. Over time the balance may be spent on fees and small losses, never all at once.</li>
+          <li className="rounded-xl border border-white/[0.07] bg-ink/50 px-3 py-2">Its fee is 0.002% of each fill, not the 0.005% of a trade. Over time the balance may be spent on fees and small losses, never all at once.</li>
           <li className="rounded-xl border border-white/[0.07] bg-ink/50 px-3 py-2">One run at a time. When it ends, the reply says how long it ran, its fills and its PnL after fees.</li>
         </ul>
         <p className="mt-4 text-[14px] text-muted">It is switched on per server. Where it is off, <Code>make start</Code> is answered "Market making is not switched on yet"; <Code>make stop</Code> always works.</p>

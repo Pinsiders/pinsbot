@@ -21,8 +21,8 @@ export function Guide() {
 
   const bot = cfg?.bot ?? 'pinsbot';
   const min = cfg?.min_trade_usd ?? 15;
-  // before the config arrives, the usual 0.1%, so the text never reflows
-  const feeRate = cfg ? (cfg.fee?.rate ?? null) : '0.001';
+  // before the config arrives, the usual 0.005%, so the text never reflows
+  const feeRate = cfg ? (cfg.fee?.rate ?? null) : '0.00005';
   const fee = feeRate ? `${Number.parseFloat((Number.parseFloat(feeRate) * 100).toFixed(4))}%` : null;
 
   return (

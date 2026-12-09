@@ -50,7 +50,7 @@ and two block the account.
 |---|---|
 | Market order sized in USD, the self-trade byte | the bot's log: order sent, the `OrderCreate` event `succeeded` |
 | The order event and details | Get Order Details for the order id; the fill price and size match the reply |
-| The Builder fee | the Builder account's balance or fee history after the fill (0.1% of $15 is $0.015) |
+| The Builder fee | the Builder account's balance or fee history after the fill (0.005% of $15 is $0.00075; 0.1% when this sheet was written) |
 | The agent's name | PopDEX's agent list for the owner's wallet reads `PINS` |
 | One real reply | the reply comes from @pinsbot, and its "Replying to" names only the owner (`exclude_reply_user_ids`) |
 | X rules | the stream rule reads `@pinsbot ... (from:<the owner's id>)`, the stream connects, and the push delay is logged |

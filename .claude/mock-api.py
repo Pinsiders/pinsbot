@@ -31,7 +31,7 @@ CONFIG = {
     "network": "testnet",
     "chain_id": 1,
     "rpc": "https://testnet-api.popdex.xyz/api/v1/web3/rpc",
-    "fee": {"rate": "0.001", "builder": "0x0000000000000000000000000000000000000000"},
+    "fee": {"rate": "0.00005", "builder": "0x0000000000000000000000000000000000000000"},
     "min_trade_usd": 15,
     "agent_days": 30,
     "exec": "paper",

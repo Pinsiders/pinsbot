@@ -130,7 +130,7 @@ before they fail.
 | Cancel all in a market | 1 write quota, whatever the number of orders |
 | Smallest order | $10 notional on PopDEX's markets; PINS's own minimum is $15 (`BOT_MIN_TRADE_USD`) |
 | Leverage | each market's first tier (100x on BTC, ETH and SOL); no cap of PINS's own |
-| Builder fee | futures at most 0.15% (testnet config), PINS charges 0.1% on trades and 0.002% on market making (`BOT_MAKER_BUILDER_FEE`); spot at most 1% |
+| Builder fee | futures at most 0.15% (testnet config), PINS charges 0.005% on trades (0.1% until 2026-12-09) and 0.002% on market making (`BOT_MAKER_BUILDER_FEE`); spot at most 1% |
 | Builder account | at least $1,000 of equity to collect fees; fees are withdrawn at $1 or more, by the Builder's own key (not on the server) |
 | Trading fees (VIP tiers, `GET /api/v1/config/fee-rate`) | maker 0.01% and taker 0.032% at VIP 0; maker 0 from VIP 3; a maker rebate from VIP 6. Market making pays the maker fee on every fill, so VIP 3 takes its fees from $120 to $20 per $1M (PINS's 0.002% alone) |
 | Order types that matter to a maker | post-only (PINS's quotes); BBO pricing on `placeOrder` (`Queue1`: the same-side best when it executes; not used yet); no amend; no batch (refused) |

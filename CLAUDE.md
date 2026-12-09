@@ -21,6 +21,8 @@ agent they approved in the app (https://app.pinsider.bot). README.md has the who
 ## Product decisions (do not undo without the owner)
 
 - **PopDEX only.** `pd`, `popdex`, `*` are accepted no-ops; `p` is PEPE.
+- **The trade fee is 0.005%** of each fill (`BOT_BUILDER_FEE`, the team's call on 2026-12-09;
+  it was 0.1%), and 0.002% on market making.
 - **No caps of PINS's own** (no max size, no max leverage). Only `BOT_MIN_TRADE_USD` ($15,
   the break-even with X's cost) and `BOT_MAX_AGE_SECS` stay. Leverage left out: 1x when the
   size fits the balance; above it the largest whole multiple of the balance, capped by the
@@ -48,7 +50,7 @@ agent they approved in the app (https://app.pinsider.bot). README.md has the who
   quote; no loss stop, refusals are retried, a trade of the user's own in that market only
   pulls the quotes for a moment. It pauses on price jumps and closes what it held 10 minutes;
   it ends by closing what it holds. Builder fee 0.002% (`BOT_MAKER_BUILDER_FEE`), not the
-  trades' 0.1%. `maker.rs`, a service beside the queues; off until `BOT_MAKER=on`.
+  trades' 0.005%. `maker.rs`, a service beside the queues; off until `BOT_MAKER=on`.
 - **No amount = the whole available balance** (`lb`, `l10b`, `long btc 10x`; in the long form
   only when every word is a command word, so an opinion is never a trade; a close follows the
   same rule); a trailing `p`

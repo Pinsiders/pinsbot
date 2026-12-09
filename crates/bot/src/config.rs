@@ -31,6 +31,9 @@ impl std::fmt::Debug for Secret {
     }
 }
 
+/// The Builder fee on every trade's fill unless `BOT_BUILDER_FEE` sets another: 0.005% (the
+/// team's call on 2026-12-09; it was 0.1%).
+pub const DEFAULT_TRADE_FEE: &str = "0.00005";
 /// PopDEX's highest futures Builder fee (0.1%), from its Builder guide.
 pub const MAX_BUILDER_FEE: f64 = 0.001;
 /// The Builder fee on market making orders unless `BOT_MAKER_BUILDER_FEE` sets another:
@@ -120,8 +123,8 @@ pub struct Config {
     pub users_file: PathBuf,
     pub audit_file: PathBuf,
     pub paper_balance_usd: f64,
-    /// The smallest position (after rounding to the lot): at the 0.1% Builder fee, $15 pays
-    /// for X's $0.015 per command.
+    /// The smallest position (after rounding to the lot), $15: set as the break-even with X's
+    /// $0.015 per command when the trade fee was 0.1%.
     pub min_trade_usd: f64,
     pub model_url: Option<String>,
     pub model_min_confidence: f64,
@@ -198,7 +201,7 @@ impl Config {
         }
         let master_key = Secret(need("BOT_MASTER_KEY").map_err(|e| format!("{e} (64 hex characters: openssl rand -hex 32)"))?);
         crate::crypto::MasterKey::from_hex(&master_key.0).map_err(|e| format!("BOT_MASTER_KEY: {e}"))?;
-        let fee_rate = get("BOT_BUILDER_FEE").unwrap_or_else(|| "0.001".into()).trim().to_string();
+        let fee_rate = get("BOT_BUILDER_FEE").unwrap_or_else(|| DEFAULT_TRADE_FEE.into()).trim().to_string();
         let rate: f64 = fee_rate.parse().map_err(|_| format!("BOT_BUILDER_FEE: cannot read {fee_rate:?}"))?;
         if !(0.0..=MAX_BUILDER_FEE).contains(&rate) {
             return Err(format!("BOT_BUILDER_FEE must be 0 to {MAX_BUILDER_FEE} (PopDEX's futures maximum, 0.1%)"));
@@ -391,7 +394,7 @@ mod tests {
         assert_eq!((c.exec_mode, c.reply_mode, c.network), (ExecMode::Paper, ReplyMode::Log, Network::Testnet));
         assert_eq!(c.bot_handle, "pinbot");
         assert!(matches!(&c.linkers, Linkers::Only(ids) if ids.len() == 2));
-        assert_eq!(c.fee.as_ref().map(|f| f.rate.as_str()), Some("0.001"), "0.1% by default");
+        assert_eq!(c.fee.as_ref().map(|f| f.rate.as_str()), Some("0.00005"), "0.005% by default");
         assert_eq!((c.min_trade_usd, c.agent_days, c.trust_proxy), (15.0, 30, false), "proxy headers are not trusted unless asked");
         assert!(!format!("{c:?}").contains(MASTER) && !format!("{c:?}").contains("csecret"), "secrets never show in Debug");
         assert_eq!(c.public_url, "http://127.0.0.1:3100", "X takes 127.0.0.1, not localhost, as a local callback");

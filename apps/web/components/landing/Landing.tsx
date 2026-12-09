@@ -319,7 +319,7 @@ export function Landing() {
   // before the config arrives, the usual values, so nothing reflows
   const bot = cfg?.bot ?? 'pinsbot';
   const min = cfg?.min_trade_usd ?? 15;
-  const feeRate = cfg ? (cfg.fee?.rate ?? null) : '0.001';
+  const feeRate = cfg ? (cfg.fee?.rate ?? null) : '0.00005';
   const fee = feeRate ? `${Number.parseFloat((Number.parseFloat(feeRate) * 100).toFixed(4))}%` : null;
   const days = cfg?.agent_days ?? 30;
   const strikes = cfg?.strikes_to_block ?? 2;
@@ -615,7 +615,7 @@ export function Landing() {
                 <b>02</b>
                 <h3>Approve</h3>
                 <p>
-                  Two signatures on PopDEX: a key that can trade and cancel for {days} days, and the {fee ?? '0.1%'} fee. It can never withdraw or move funds.
+                  Two signatures on PopDEX: a key that can trade and cancel for {days} days, and the {fee ?? '0.005%'} fee. It can never withdraw or move funds.
                 </p>
               </li>
               <li>

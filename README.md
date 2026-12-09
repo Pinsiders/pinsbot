@@ -18,7 +18,7 @@ PopDEX's book and its wallets' fills over PopDEX's WebSocket (`signals.rs`).
      post, and the bot plays no part.
    - Two approvals signed by the wallet and sent by the page to PopDEX's RPC: a trading agent
      (`approveAgent`, this account only, 30 days) and the Builder fee (`authorizeBuilder`,
-     exactly 0.1% on futures, 0 on spot). The agent can trade and cancel; it cannot withdraw
+     exactly 0.005% on futures, 0 on spot). The agent can trade and cancel; it cannot withdraw
      or move funds.
    - Leave at any time: remove the agent and the fee from the same page.
 1. **Mentions:** X's Filtered Stream, in real time. X filters by *who*, the bot by *what*.
@@ -75,7 +75,7 @@ PopDEX's book and its wallets' fills over PopDEX's WebSocket (`signals.rs`).
      (`BOT_MAKER_QUOTE_USD`), or what the balance carries across the markets when that is
      less; with a small balance it takes as many markets as the balance carries. The whole
      balance may be spent over time on fees and small losses, never all at once. Its Builder
-     fee is 0.002% of each fill (`BOT_MAKER_BUILDER_FEE`), not the trades' 0.1%. A service of
+     fee is 0.002% of each fill (`BOT_MAKER_BUILDER_FEE`), not the trades' 0.005%. A service of
      its own (`maker.rs`), one leg per market, quotes post-only orders on the user's own
      account: flat, both sides; holding something, only the way back to flat, so a leg never
      holds more than one quote. **Priced from outside prices** (`signals.rs`): PopDEX's book
@@ -138,7 +138,7 @@ PopDEX's book and its wallets' fills over PopDEX's WebSocket (`signals.rs`).
      (`succeeded`, `code`) decides. The fill price and size come from PopDEX's order details
      (weight 5), so the reply shows the real fill.
    - The smallest trade is `BOT_MIN_TRADE_USD` ($15), checked after rounding to the market's
-     lot at the polled price. At the 0.1% fee, $15 pays for X's $0.015 per command.
+     lot at the polled price. The $15 was set as the break-even with X's $0.015 per command when the fee was 0.1%; at 0.005% it pays about $0.00075.
 7. **Reply** to the original post through the X API (`POST /2/tweets`, the bot account's own
    keys). The text never mentions anyone: every `@` (and the full-width `＠`) is dropped, and
    anything that looks like a link is removed (a reply with a link is billed $0.20). The reply
@@ -264,7 +264,7 @@ export BOT_ALLOW_SEND=testnet      # must equal POPDEX_NETWORK
 | `BOT_ALLOWED_AUTHORS` | required | X user ids who may use PINS (a closed beta), or `*` for anyone. Checked when linking and on every trade |
 | `BOT_MASTER_KEY` | required | 64 hex characters; seals the agent keys (`openssl rand -hex 32`) |
 | `BOT_BUILDER_ADDRESS` | required with a fee | the Builder account that receives the fee (its address only) |
-| `BOT_BUILDER_FEE` | `0.001` | the fee on each fill, 0 to 0.001 (PopDEX's futures maximum, 0.1%); `0` charges none |
+| `BOT_BUILDER_FEE` | `0.00005` | the fee on each trade's fill (0.005%), 0 to 0.001 (PopDEX's futures maximum, 0.1%); `0` charges none |
 | `BOT_MIN_TRADE_USD` | `15` | the smallest position, after rounding to the lot. There is no maximum of PINS's own |
 | `BOT_PUBLIC_URL` | `http://127.0.0.1:3100` | the site as users open it (https, or plain http only on 127.0.0.1 or localhost); several, comma-separated, when it answers on more than one (the landing's and the app's), the main one first: each address serves the whole site, and each needs its `/api/x/callback` registered in the X app |
 | `BOT_SESSION_SECRET` | random per start | signs the session cookies; set it so sign-ins survive a restart |
@@ -348,8 +348,9 @@ X pay-per-use prices, from X's pricing page (checked 2026-12-02; X can change th
 
 X bills a post once per UTC day, so a post seen by both a stream and a search is billed once.
 
-PINS's income is the Builder fee: 0.1% of each fill, so $0.015 on a $15 trade (the cost of its
-command), at open and again at close.
+PINS's income is the Builder fee: 0.005% of each trade's fill (the team's call on 2026-12-09;
+it was 0.1%), so $0.00075 on a $15 trade and $0.05 on $1,000, at open and again at close, and
+0.002% on market making.
 
 ### Needs a live test
 
