@@ -753,6 +753,31 @@ async fn a_trade_in_one_of_its_markets_pulls_that_market_s_quotes_and_market_mak
     let _ = std::fs::remove_file(&claims);
 }
 
+#[tokio::test]
+async fn a_run_kept_from_before_gains_the_markets_it_lacks_without_stopping() {
+    let claims = temp("makecomplete");
+    let book = prices();
+    let (app, s) = rig_with(Some(paper_on(&book)), 1_000.0, &[ANA], &claims).await;
+    // a run from when it quoted BTC alone, with what it did then
+    let mut old = bot::maker::Run::new(ANA, "BTC", "PopDEX paper", 10, 1, 1_000.0, 100.0, 0.0);
+    old.post_id = "1111".into();
+    old.fills = 7_934;
+    old.traded_usd = 742_423.27;
+    app.makers.put(old);
+    assert!(app.complete_runs().await, "nothing lacking any more");
+    let legs = app.makers.legs(ANA);
+    assert_eq!(legs.iter().map(|r| r.market.as_str()).collect::<Vec<_>>(), vec!["BTC", "ETH"]);
+    let (btc, eth) = (&legs[0], &legs[1]);
+    assert_eq!((btc.fills, btc.traded_usd, btc.started_ms), (7_934, 742_423.27, 1), "the BTC leg goes on as it was");
+    assert_eq!((eth.post_id.as_str(), eth.leverage, eth.fills), ("1111", 10, 0), "the new leg answers under the same post, at 10x, from zero");
+    assert!(eth.started_ms > 1);
+    // and it quotes like any other leg
+    app.start_workers();
+    until(&app, "ETH quoting", |a| a.makers.get(&key(ANA, "ETH")).is_some_and(|r| r.quotes.len() == 2)).await;
+    assert!(replies(&s).is_empty(), "nothing said: the run never stopped");
+    let _ = std::fs::remove_file(&claims);
+}
+
 /// A venue that refuses every quote, with the balance the test sets (None: the paper one).
 struct Refuses {
     inner: Paper,

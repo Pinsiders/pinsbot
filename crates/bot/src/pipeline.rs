@@ -431,6 +431,16 @@ impl App {
                 self.mm_push.track(&w);
             }
         }
+        // and they gain the markets they lack, once PopDEX's markets are loaded
+        let app = self.clone();
+        tokio::spawn(async move {
+            for _ in 0..60 {
+                if app.complete_runs().await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
         let mut tick = tokio::time::interval(self.makers.settings.tick);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -443,6 +453,74 @@ impl App {
                 tokio::spawn(async move { app.maker_check(key).await });
             }
         }
+    }
+
+    /// Runs kept from before that lack some of `BOT_MAKER_MARKETS` (a run started when it
+    /// quoted one market) gain a leg in each, without stopping: the legs they have go on as
+    /// they are, and the new ones start now, under the same post. True when none lacks one
+    /// any more, or none can gain one (market making off).
+    pub async fn complete_runs(&self) -> bool {
+        let s = &self.makers.settings;
+        if !s.on {
+            return true;
+        }
+        let mut done = true;
+        for author in self.makers.users() {
+            let legs = self.makers.legs(&author);
+            let Some(first) = legs.first().cloned() else { continue };
+            let missing: Vec<&String> = s.markets.iter().filter(|m| !legs.iter().any(|l| &l.market == *m)).collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let now = bot_popdex::ws::now_ms();
+            let Ok(venue) = self.accounts.pick(&author, None, now) else { continue };
+            let balance = match venue.available_usd().await {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::info!("market making of {author}: markets not added yet ({e})");
+                    done = false;
+                    continue;
+                }
+            };
+            for m in missing {
+                let market = Market::new(m);
+                let sp = match venue.spec(&market) {
+                    Ok(sp) => sp,
+                    Err(e) => {
+                        tracing::info!("market making of {author}: {m} not added yet ({e})");
+                        done = false;
+                        continue;
+                    }
+                };
+                let lev = s.leverage.min(sp.max_leverage).max(1);
+                let quote = s.quote_usd.max(sp.min_notional).min(quote_fits(balance / s.markets.len() as f64, lev));
+                if quote < sp.min_notional {
+                    tracing::info!("market making of {author}: the balance does not carry {m} too");
+                    continue;
+                }
+                let got = async {
+                    let held = venue.position_qty(&market).await?;
+                    let lev = venue.set_leverage(&market, lev).await?;
+                    Ok::<(f64, u32), String>((held, lev))
+                }
+                .await;
+                let (held, lev) = match got {
+                    Ok(x) => x,
+                    Err(e) => {
+                        tracing::warn!("market making of {author}: {m} not added yet ({e})");
+                        done = false;
+                        continue;
+                    }
+                };
+                let mut run = Run::new(&author, market.name(), venue.label(), lev, now, balance, quote, held);
+                run.min_quote = sp.min_notional;
+                run.post_id = first.post_id.clone();
+                run.exclude = first.exclude.clone();
+                tracing::info!("market making of {author}: {m} added to the run kept from before, at {lev}x, ${quote} quotes");
+                self.makers.put(run);
+            }
+        }
+        done
     }
 
     /// One check of a leg, in its turn: it goes on, or the whole run ends with a reply under

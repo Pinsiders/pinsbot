@@ -655,10 +655,15 @@ impl Venue for PopdexLive {
                 }
             }
         }
-        for (id, hash) in cancels {
-            // an order that filled meanwhile cannot be cancelled: its state says what happened
-            if let Err(e) = self.receipt_of(hash).await {
-                tracing::info!("PopDEX market making cancel of {id} on {}: {e}", m.symbol);
+        // a move (cancels beside new quotes) does not wait for its cancels' receipts, which only
+        // said what the order's state says anyway (pushed, or read) and cost two weight a poll;
+        // cancels alone (a stop, a close, a pause) wait, so nothing fills behind what follows
+        if quotes.is_empty() {
+            for (id, hash) in cancels {
+                // an order that filled meanwhile cannot be cancelled: its state says what happened
+                if let Err(e) = self.receipt_of(hash).await {
+                    tracing::info!("PopDEX market making cancel of {id} on {}: {e}", m.symbol);
+                }
             }
         }
         let mut ids = Vec::new();
