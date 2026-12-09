@@ -90,7 +90,15 @@ pub struct PopdexLive {
     maker_fee: Option<BuilderFee>,
     /// Numbers market making's client order ids (`mm-<n>`), unique on this account.
     next_quote: AtomicU64,
+    /// The account's open orders as last read, and when: one read serves all of its market
+    /// making legs for [`OPEN_SHARED_MS`]; dropped whenever a quote is placed or cancelled.
+    open_shared: Mutex<Option<(i64, Value)>>,
+    /// Moves made so far: a read that a move overtook is not kept for the others.
+    moves: AtomicU64,
 }
+
+/// How long one read of an account's open orders serves its other market making legs.
+const OPEN_SHARED_MS: i64 = 1_500;
 
 /// How long a leverage read ahead by `prepare` stays good for `open`, which follows within
 /// milliseconds (sizing is all that lies between). Short, so a value read for a trade that
@@ -190,6 +198,8 @@ impl PopdexLive {
             prepared: Mutex::new(None),
             maker_fee: fee,
             next_quote: AtomicU64::new(now_ms() as u64),
+            open_shared: Mutex::new(None),
+            moves: AtomicU64::new(0),
         })
     }
 
@@ -213,6 +223,24 @@ impl PopdexLive {
             }
         }
         Ok(None)
+    }
+
+    /// The account's open orders (weight 5, a background read), read once for all of its
+    /// market making legs: a read younger than [`OPEN_SHARED_MS`] serves the next leg that asks.
+    async fn open_orders_shared(&self) -> Result<Value, String> {
+        let asked = now_ms();
+        if let Some((at, open)) = self.open_shared.lock().expect("open orders lock").as_ref()
+            && asked - at <= OPEN_SHARED_MS
+        {
+            return Ok(open.clone());
+        }
+        let before = self.moves.load(Ordering::SeqCst);
+        let open = self.rest.open_orders_quiet(self.account).await.map_err(|e| e.to_string())?;
+        // kept for the others only when no move came while it was read
+        if self.moves.load(Ordering::SeqCst) == before {
+            *self.open_shared.lock().expect("open orders lock") = Some((asked, open.clone()));
+        }
+        Ok(open)
     }
 
     /// Takes back a quote whose id is not known (its receipt was late): cancelled by the client
@@ -635,8 +663,11 @@ impl Venue for PopdexLive {
             })
             .collect::<Result<Vec<_>, String>>()?;
         let mut t = Stages::start();
-        let _one_at_a_time = self.ops.lock().await;
+        let one_at_a_time = self.ops.lock().await;
         t.mark("turn");
+        // what it reads next is after this move
+        self.moves.fetch_add(1, Ordering::SeqCst);
+        *self.open_shared.lock().expect("open orders lock") = None;
         // the cancels first; a cancel that cannot be sent stops the quotes, so no quote is
         // ever placed beside one that should have gone
         let mut cancels = Vec::new();
@@ -655,6 +686,9 @@ impl Venue for PopdexLive {
                 }
             }
         }
+        // sent: the account's other markets may send now, while these receipts are awaited (the
+        // nonce has its own lock)
+        drop(one_at_a_time);
         // a move (cancels beside new quotes) does not wait for its cancels' receipts, which only
         // said what the order's state says anyway (pushed, or read) and cost two weight a poll;
         // cancels alone (a stop, a close, a pause) wait, so nothing fills behind what follows
@@ -712,7 +746,7 @@ impl Venue for PopdexLive {
             return Ok(Vec::new());
         }
         let m = self.markets.get(market)?;
-        let open = self.rest.open_orders_quiet(self.account).await.map_err(|e| e.to_string())?;
+        let open = self.open_orders_shared().await?;
         let rows: Vec<&Value> = open.as_array().into_iter().flatten().collect();
         let mut out = Vec::new();
         let mut gone = Vec::new();

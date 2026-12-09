@@ -100,9 +100,11 @@ above while limits are a small share of trades, but both grow with them:
 ## Market making
 
 A run is five legs. Prices come over WebSockets at no weight. A run's PopDEX weight
-(LIMITS.md): about 100 a minute plus its moves with its fills pushed (the first 10 wallets per
-IP, PopDEX's cap), about 300 to 1,000 without; call it 200 and 600 on a typical mix. The budget
-left for runs is what the trades do not use: background reads give way at 7/12 of the limit.
+(LIMITS.md): its reads, about 20 a minute with its fills pushed (the first 10 wallets per IP,
+PopDEX's cap) and about 60 plus history reads without, and its moves, about 3 to 7 each, tens
+a minute in a fast market; call it 200 and 300 on a typical mix until the minute log
+(`PopDEX weight: at most ...`) gives the measured figure. The budget left for runs is what the
+trades do not use: background reads give way at 7/12 of the limit.
 
 | PopDEX limit for the IP (`POPDEX_WEIGHT_LIMIT`) | Left for runs, trades quiet | Runs, fills pushed (10 at most today) | Runs, fills read |
 |---|---|---|---|

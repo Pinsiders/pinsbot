@@ -521,7 +521,9 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, s
             Ok(states) => {
                 new_fills.extend(run.absorb(&states));
                 run.forget_unseen(&states);
-                run.next_read_ms = now_ms + if pushed.is_some() { 3 * s.read_ms } else { s.read_ms };
+                // on a grid, so an account's legs read in the same second and share one read
+                let every = if pushed.is_some() { 3 * s.read_ms } else { s.read_ms }.max(1);
+                run.next_read_ms = (now_ms / every + 1) * every;
             }
             Err(e) => tracing::debug!("market making of {} on {}: orders not read yet ({e})", run.author_id, run.market),
         }

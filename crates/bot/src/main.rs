@@ -312,6 +312,25 @@ async fn main() -> Result<(), String> {
     // background reads (the ticker poll, the limit watcher, market making) give way at 7/12 of
     // it (700 of PopDEX's usual 1,200)
     let budget = shared_budget(cfg.popdex_weight_limit * 7 / 12);
+    // PopDEX's weight in use, once a minute: the most it reported in that minute, for capacity
+    {
+        let budget = budget.clone();
+        let limit = cfg.popdex_weight_limit;
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let (last, max) = {
+                    let mut b = budget.lock().expect("budget lock");
+                    let seen = (b.last_used, b.max_used);
+                    b.max_used = 0;
+                    seen
+                };
+                tracing::info!("PopDEX weight: at most {max} of {limit} in the last minute (last read {})", last.map_or("none".into(), |l| l.to_string()));
+            }
+        });
+    }
     // and one HTTP/2 client for all of PopDEX: the ticker poll every 2 s keeps its connection
     // warm for every user's trades
     let popdex_http = bot_popdex::rest::http_client().map_err(|e| e.to_string())?;

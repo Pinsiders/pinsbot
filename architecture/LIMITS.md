@@ -97,12 +97,15 @@ Weights of the calls PINS makes:
 | Open orders, order history | 5, 20 | market making: every check of a run (5 s), the history only for quotes that left the open list; background reads |
 | A post-only quote, a cancel | 1 each by text, 10 by the table, plus their receipts | market making: when a quote moves, one transaction each, back to back (PopDEX's RPC refuses batched orders: `-32007 Method temporarily disabled`, testnet, 2026-12-05) |
 
-Market making, per run (five legs): prices come over WebSockets and cost no weight. With its
-fills pushed (the first 10 wallets), each leg reads its orders every 15 s as a backstop: about
-5 x 4 x 5 = 100 weight a minute, plus a send (1) and its receipt (2) for each move of a quote.
-Without the push, each leg reads every 5 s: about 300 a minute, up to about 1,000 while
-prices move fast (history reads). Today's budget carries only a few runs beside the trades;
-SCALE.md has the arithmetic.
+Market making, per run (five legs): prices come over WebSockets and cost no weight. Its legs
+read the account's open orders together, one read for all five (weight 5) on a shared grid:
+every 15 s as a backstop with its fills pushed (the first 10 wallets), about 20 weight a
+minute; every 5 s without, about 60, plus history reads (20, per market) for quotes that left.
+Each move of a quote costs its sends (1 each) and the new quote's receipt checks (2 each, one
+to three of them); a move's cancel receipts are not awaited. In a fast market the moves are
+most of a run's weight. The server logs, once a minute, the most weight PopDEX reported in
+that minute (`PopDEX weight: at most ...`): the measure to size runs by. Today's budget carries
+only a few runs beside the trades; SCALE.md has the arithmetic.
 
 Outside prices (`signals.rs`, market making): Binance spot (`btcusdt`, `ethusdt`
 `@bookTicker`), Binance futures (`xauusdt`, `spyusdt`, `qqqusdt`) and OKX (`bbo-tbt` on
