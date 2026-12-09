@@ -1065,6 +1065,36 @@ async fn after_the_user_closes_the_market_themselves_it_quotes_flat_and_opens_no
 }
 
 #[tokio::test]
+async fn a_trade_of_the_user_s_own_the_other_way_leaves_market_making_s_part_its_own() {
+    let claims = temp("makeother");
+    let book = prices();
+    let venue = paper_on(&book);
+    let (app, s) = rig_with(Some(venue.clone()), 1_000.0, &[ANA], &claims).await;
+    add(&s, 1, ANA, "@pinbot make start", 2);
+    assert_eq!(app.poll_once().await, 1);
+    let btc = key(ANA, "BTC");
+    until(&app, "two quotes in each market", |a| a.makers.legs(ANA).len() == 2 && a.makers.legs(ANA).iter().all(|r| r.quotes.len() == 2)).await;
+    book.set("BTCUSDT", 59_990.0, 60_000.0, bot_popdex::ws::now_ms());
+    until(&app, "the buy filled", |a| a.makers.get(&btc).is_some_and(|r| (r.inventory - 0.0016).abs() < 1e-12)).await;
+    // the user shorts BTC: on PopDEX it nets against market making's long
+    add(&s, 2, ANA, "@pinbot short btc 100$", 1);
+    assert_eq!(app.poll_once().await, 1);
+    assert!(replies(&s)[1].1.starts_with("🔴 Short BTC"), "{:?}", replies(&s));
+    let pos = venue.position_qty(&Market::new("BTC")).await.unwrap();
+    let theirs = pos - 0.0016;
+    assert!(theirs < 0.0, "their short: {theirs}");
+    // after the pause the leg still holds its long and sells it back; the user's short stays theirs
+    until(&app, "read again", |a| a.makers.get(&btc).is_some_and(|r| !r.rebase)).await;
+    let run = app.makers.get(&btc).unwrap();
+    assert!((run.inventory - 0.0016).abs() < 1e-12 && (run.base_qty - theirs).abs() < 1e-12, "{run:?}");
+    book.set("BTCUSDT", 60_010.0, 60_020.0, bot_popdex::ws::now_ms());
+    until(&app, "its way back filled", |a| a.makers.get(&btc).is_some_and(|r| r.inventory.abs() < 1e-12)).await;
+    let left = venue.position_qty(&Market::new("BTC")).await.unwrap();
+    assert!((left - theirs).abs() < 1e-12, "the account holds the user's short, all of it: {left} vs {theirs}");
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
 async fn market_making_refusals_say_why() {
     let claims = temp("makerefuse");
     let poor: Arc<dyn Venue> = Arc::new(Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(popdex_markets()), prices(), 2.0));

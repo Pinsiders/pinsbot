@@ -603,7 +603,8 @@ impl App {
     /// Before a trade of `author`'s own in one of their run's markets: that leg's quotes are
     /// pulled and it places none for a while, so their order never meets them; then it goes on,
     /// with what the account holds apart from it read again. It never stops for this.
-    async fn maker_yield(&self, author: &str, market: &str) {
+    /// `closes`: their trade is a close, which takes the whole position, the leg's part with it.
+    async fn maker_yield(&self, author: &str, market: &str, closes: bool) {
         let key = maker::key(author, market);
         if self.makers.get(&key).is_none() {
             return;
@@ -623,6 +624,7 @@ impl App {
         run.yield_until_ms = now + self.makers.settings.yield_ms;
         run.next_check_ms = run.yield_until_ms;
         run.rebase = true;
+        run.user_closed |= closes;
         tracing::info!("market making of {author} on {market}: quotes pulled for their own trade there; it goes on after");
         self.makers.put(run);
     }
@@ -1234,7 +1236,7 @@ impl App {
         let label = venue.label();
         let name = intent.market.name();
         // market making on this market stops first: the user's order never meets its quotes
-        self.maker_yield(author_id, name).await;
+        self.maker_yield(author_id, name, intent.action == Action::Close).await;
         match intent.action {
             Action::MakeStart | Action::MakeStop => not_executed("market making is its own command, such as make start btc 10x", None).into(),
             Action::Cancel => {

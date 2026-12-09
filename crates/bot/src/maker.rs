@@ -44,7 +44,9 @@
 //!   reduce-only market order, and one reply says what the run did, however many legs end at
 //!   once. A leg closes only what its own fills hold, never more than the account holds on that
 //!   side: the user's own trades in the market stay theirs, and a close of theirs that took the
-//!   leg's part leaves the leg flat. A leg whose account cannot be used for a while is kept and
+//!   leg's part leaves the leg flat, while a trade of theirs that opens leaves the leg's part
+//!   its own (on PopDEX it only nets). Beside a position of theirs the other way, what a
+//!   reduce-only order cannot close is left to the way back. A leg whose account cannot be used for a while is kept and
 //!   tried again, never dropped with its quotes on the book.
 //! - **The weight budget**: when trades need PopDEX's weight, new quotes wait; a quote that has
 //!   become a risk (keener than wanted, on a side no longer wanted, a way back past flat) is
@@ -73,6 +75,9 @@ pub const MARGIN_ROOM: f64 = 2.2;
 pub const MAX_BACKOFF: u32 = 4;
 /// Legs checked at the same time at most.
 pub const MAX_PARALLEL: usize = 32;
+/// A fast exit the user's own open orders kept from closing (or a read of them that failed) is
+/// looked at again after this long, not on every check: each look is a read of the open orders.
+pub const EXIT_RETRY_MS: i64 = 5_000;
 /// A leg whose account cannot be used now (still loading after a restart, an approval that
 /// lapsed) is looked at again after this long; it is kept, never dropped.
 pub const ACCOUNT_RETRY_MS: i64 = 60_000;
@@ -263,6 +268,12 @@ pub struct Run {
     /// again before it quotes.
     #[serde(default)]
     pub rebase: bool,
+    /// One of those trades was a close, which takes the whole position, the leg's part with it.
+    #[serde(default)]
+    pub user_closed: bool,
+    /// No fast exit before this time: the user's own orders were in the market.
+    #[serde(default)]
+    pub exit_after_ms: i64,
     /// Fills waiting to be scored, and each side's score so far (bps, buy then sell; below 0
     /// loses) with its count.
     #[serde(default)]
@@ -330,6 +341,8 @@ impl Run {
             fast_exits: 0,
             yield_until_ms: 0,
             rebase: false,
+            user_closed: false,
+            exit_after_ms: 0,
             marks: Vec::new(),
             toxic: [0.0; 2],
             toxic_n: [0; 2],
@@ -531,6 +544,13 @@ pub fn own_part(inventory: f64, pos: f64) -> f64 {
     if inventory * pos > 0.0 { inventory.signum() * inventory.abs().min(pos.abs()) } else { 0.0 }
 }
 
+/// What of a leg's holding a reduce-only order can close: what the account holds on the leg's
+/// side, by the leg's own count of the rest (`base_qty`, read at the start and after each trade
+/// of the user's own in the market).
+fn closable(run: &Run) -> f64 {
+    own_part(run.inventory, run.base_qty + run.inventory)
+}
+
 /// The fair price to use for `market`, when it is fresh and sane next to PopDEX's mid.
 fn fair_for(sig: &Signals, market: &str, mid: f64, now_ms: i64) -> Option<Fair> {
     sig.fair(market, now_ms).filter(|f| mid > 0.0 && ((f.fair - mid) / mid).abs() * 10_000.0 <= FAIR_SANE_BPS)
@@ -575,20 +595,16 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, s
     if run.rebase && now_ms >= run.yield_until_ms {
         match venue.position_qty(&m).await {
             Ok(pos) => {
-                // their trade may have taken what the leg held (a close closes the whole
-                // position): it holds no more than the position does on its side, so it never
-                // "goes back to flat" by opening a position nothing follows
-                let kept = own_part(run.inventory, pos);
-                if (kept - run.inventory).abs() > 1e-12 {
-                    tracing::info!(
-                        "market making of {} on {}: their own trade took {} of the {} it held",
-                        run.author_id,
-                        run.market,
-                        run.inventory - kept,
-                        run.inventory
-                    );
-                    run.inventory = kept;
+                // a close of theirs took the whole position, what the leg held with it (fills it
+                // read only now included: none can come after its quotes were pulled), so it
+                // never "goes back to flat" by opening a position nothing follows. A trade of
+                // theirs that opened, either way, leaves the leg's part its own: on PopDEX it only
+                // nets, and the leg's way back makes the user's position what they asked for
+                if run.user_closed && run.inventory != 0.0 {
+                    tracing::info!("market making of {} on {}: their close took the {} it held", run.author_id, run.market, run.inventory);
+                    run.inventory = 0.0;
                 }
+                run.user_closed = false;
                 run.base_qty = pos - run.inventory;
                 run.rebase = false;
             }
@@ -626,12 +642,21 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, s
     run.last_mid = watched;
     let flat = run.inventory.abs() < spec.lot / 2.0;
     run.held_since_ms = if flat { None } else { run.held_since_ms.or(Some(now_ms)) };
+    // what of it a reduce-only order can close: beside a position of the user's own the other
+    // way, the account holds the leg's part inside theirs, and only the way back (a quote) can
+    let can_close = closable(run).abs() >= spec.lot / 2.0;
     // held too long: closed at the market, so a turn of the price can cost no more
     if s.max_hold_ms > 0 && run.held_since_ms.is_some_and(|since| now_ms - since >= s.max_hold_ms) {
-        return close_held(run, venue, &m, now_ms, s, false).await;
+        if can_close {
+            return close_held(run, venue, &m, now_ms, s, false).await;
+        }
+        // nothing to close at the market: the way back stays on the book, looked at again later
+        run.held_since_ms = Some(now_ms);
     }
     // the outside price says the touch is about to run through what it holds: out now
     if !flat
+        && can_close
+        && now_ms >= run.exit_after_ms
         && s.taker_exit_bps > 0.0
         && let Some(f) = fair
     {
@@ -697,13 +722,18 @@ async fn close_held(run: &mut Run, venue: &dyn Venue, m: &Market, now_ms: i64, s
         Ok(false) => {}
         Ok(true) => {
             tracing::info!("market making of {} on {}: not closed, the user has open orders there", run.author_id, run.market);
-            if !fast {
+            if fast {
+                run.exit_after_ms = now_ms + EXIT_RETRY_MS;
+            } else {
                 run.held_since_ms = Some(now_ms);
             }
             return Step::Continue;
         }
         Err(e) => {
             tracing::debug!("market making of {}: open orders not read ({e}); close put off", run.author_id);
+            if fast {
+                run.exit_after_ms = now_ms + EXIT_RETRY_MS;
+            }
             return Step::Continue;
         }
     }
@@ -714,9 +744,10 @@ async fn close_held(run: &mut Run, venue: &dyn Venue, m: &Market, now_ms: i64, s
         }
         run.leaving.append(&mut run.quotes);
     }
-    match venue.reduce_by(m, -run.inventory).await {
+    let qty = closable(run);
+    match venue.reduce_by(m, -qty).await {
         Ok(r) => {
-            tracing::info!("market making of {} on {}: closed {} at {}", run.author_id, run.market, run.inventory, r.px);
+            tracing::info!("market making of {} on {}: closed {qty} of the {} it holds at {}", run.author_id, run.market, run.inventory, r.px);
             run.apply_fill(if r.qty > 0.0 { 1 } else { -1 }, r.qty.abs(), r.px);
             run.fees_usd += r.fee;
             run.fills += 1;
@@ -800,6 +831,10 @@ pub async fn finish(run: &mut Run, venue: &dyn Venue) -> Closed {
     // account holds on that side: the position may carry the user's own trades too (made on
     // PopDEX itself, or through PINS before the leg read the position again), and a stop never
     // closes those
+    // a close of the user's own that the leg has not taken in yet took its part already
+    if run.user_closed {
+        run.inventory = 0.0;
+    }
     let held = match venue.position_qty(&m).await {
         Ok(pos) => own_part(run.inventory, pos),
         Err(_) => run.inventory,
@@ -1313,6 +1348,109 @@ mod tests {
         sig.on_ref("BTC", 0, 59_952.0, now + 21);
         assert_eq!(step(&mut r, &paper, now + 30, &st, &sig, &push).await, Step::Continue);
         assert!(r.inventory.abs() < 1e-12 && r.fast_exits == 1, "closed ahead of the move: {r:?}");
+    }
+
+    #[tokio::test]
+    async fn beside_a_position_of_the_user_s_own_the_way_back_stays_a_quote_and_never_sticks() {
+        use crate::command::Exchange;
+        use crate::prices::PriceBook;
+        use crate::venues::paper::Paper;
+        let prices = PriceBook::default();
+        let now = bot_popdex::ws::now_ms();
+        prices.set("BTCUSDT", 60_000.0, 60_010.0, now);
+        let paper = Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(crate::markets::tests::fixture(0.0)), prices.clone(), 1_000.0);
+        let st = Settings { on: true, check_ms: 0, max_hold_ms: 1_000, ..Settings::default() };
+        let (sig, push) = (Signals::new(), Push::off());
+        let btc = Market::new("BTC");
+        // the user holds a long of their own; market making starts beside it
+        paper.open(&btc, 1, 600.0, 1).await.unwrap();
+        let theirs = paper.position_qty(&btc).await.unwrap();
+        let mut r = Run::new("ana", "BTC", "PopDEX paper", 1, now, 1_000.0, 25.0, theirs);
+        step(&mut r, &paper, now, &st, &sig, &push).await;
+        assert_eq!(r.quotes.len(), 2, "{r:?}");
+        // someone buys its ask: the leg is short 0.0004, inside the user's long
+        prices.set("BTCUSDT", 60_010.0, 60_020.0, now);
+        step(&mut r, &paper, now + 10, &st, &sig, &push).await;
+        assert!((r.inventory + 0.0004).abs() < 1e-12, "{r:?}");
+        // held too long: a reduce-only buy cannot close a short the account does not hold (it is
+        // long), so its way back (a buy quote) stays, and stays on the book check after check
+        for t in [2_000, 2_010, 2_020, 4_000] {
+            assert_eq!(step(&mut r, &paper, now + t, &st, &sig, &push).await, Step::Continue);
+            assert!(r.quotes.len() == 1 && r.quotes[0].side > 0 && r.errors == 0, "at +{t}: {r:?}");
+        }
+        assert_eq!(r.hold_closes, 0);
+        // and the way back fills (seen on the next read, every 5 s): flat, and the user's long
+        // is as it was
+        prices.set("BTCUSDT", 59_990.0, 60_000.0, now);
+        step(&mut r, &paper, now + 10_000, &st, &sig, &push).await;
+        assert!(r.inventory.abs() < 1e-12, "{r:?}");
+        assert!((paper.position_qty(&btc).await.unwrap() - theirs).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn a_fast_exit_beside_the_user_s_own_orders_asks_again_only_every_few_seconds() {
+        use crate::command::Exchange;
+        use crate::prices::PriceBook;
+        use crate::venues::paper::Paper;
+        let prices = PriceBook::default();
+        let now = bot_popdex::ws::now_ms();
+        let paper = Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(crate::markets::tests::fixture(0.0)), prices.clone(), 1_000.0);
+        let st = Settings { on: true, check_ms: 0, ..Settings::default() };
+        let (sig, push) = (Signals::new(), Push::off());
+        let mut t = now - 30_000;
+        while t < now {
+            sig.on_book("BTC", 59_995.0, 60_005.0, t);
+            sig.on_ref("BTC", 0, 60_000.0, t + 1);
+            prices.set("BTCUSDT", 59_995.0, 60_005.0, t);
+            t += 250;
+        }
+        let btc = Market::new("BTC");
+        let mut r = Run::new("ana", "BTC", "PopDEX paper", 1, now, 1_000.0, 25.0, 0.0);
+        step(&mut r, &paper, now, &st, &sig, &push).await;
+        prices.set("BTCUSDT", 59_985.0, 59_995.0, now);
+        step(&mut r, &paper, now + 10, &st, &sig, &push).await;
+        assert!(r.inventory > 0.0, "it bought: {r:?}");
+        // the user has an order of their own in BTC; the outside price drops 8 bp
+        let Ok(crate::venues::Placed::Resting(mine)) = paper.open_limit(&btc, -1, 50.0, 1, 61_000.0).await else { panic!("a resting limit") };
+        let fair_at = |t: i64| {
+            sig.on_book("BTC", 59_985.0, 59_995.0, t);
+            sig.on_ref("BTC", 0, 59_952.0, t + 1);
+        };
+        fair_at(now + 20);
+        step(&mut r, &paper, now + 30, &st, &sig, &push).await;
+        assert!(r.fast_exits == 0 && r.exit_after_ms == now + 30 + EXIT_RETRY_MS, "never into their orders, asked again later: {r:?}");
+        // their order goes; within the wait it does not ask (no read every check)
+        paper.maker_orders(&btc, &[mine.order_id], &[]).await.unwrap();
+        fair_at(now + 1_000);
+        step(&mut r, &paper, now + 1_010, &st, &sig, &push).await;
+        assert_eq!(r.fast_exits, 0, "{r:?}");
+        // after it, it asks, finds none, and closes
+        fair_at(now + 5_100);
+        step(&mut r, &paper, now + 5_110, &st, &sig, &push).await;
+        assert!(r.inventory.abs() < 1e-12 && r.fast_exits == 1, "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stop_right_after_the_user_s_close_and_a_new_trade_leaves_their_trade_alone() {
+        use crate::command::Exchange;
+        use crate::prices::PriceBook;
+        use crate::venues::paper::Paper;
+        let prices = PriceBook::default();
+        let now = bot_popdex::ws::now_ms();
+        prices.set("BTCUSDT", 60_000.0, 60_010.0, now);
+        let paper = Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(crate::markets::tests::fixture(0.0)), prices.clone(), 1_000.0);
+        let btc = Market::new("BTC");
+        // the leg held 0.0004; the user closed BTC (taking it) and bought again, all before the leg
+        // read the position again
+        let mut r = Run::new("ana", "BTC", "PopDEX paper", 1, now, 1_000.0, 25.0, 0.0);
+        r.apply_fill(1, 0.0004, 60_000.0);
+        r.rebase = true;
+        r.user_closed = true;
+        paper.open(&btc, 1, 600.0, 1).await.unwrap();
+        let theirs = paper.position_qty(&btc).await.unwrap();
+        let c = finish(&mut r, &paper).await;
+        assert!(c.closed.is_none() && c.left.is_none(), "{c:?}");
+        assert_eq!(paper.position_qty(&btc).await.unwrap(), theirs, "their new trade is theirs");
     }
 
     #[tokio::test]
