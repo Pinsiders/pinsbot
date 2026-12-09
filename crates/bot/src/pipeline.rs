@@ -603,6 +603,24 @@ impl App {
     /// Before a trade of `author`'s own in one of their run's markets: that leg's quotes are
     /// pulled and it places none for a while, so their order never meets them; then it goes on,
     /// with what the account holds apart from it read again. It never stops for this.
+    /// A limit of the user's own filled in one of their run's markets, after the pause its
+    /// placing gave: that leg reads the position again before its next quote, so it counts the
+    /// fill as theirs. A close's fill may have taken the leg's part (a close limit takes the
+    /// position as it was when placed): then the leg keeps no more than the position holds on
+    /// its side.
+    async fn maker_note_fill(&self, author: &str, market: &str, closing: bool) {
+        let key = maker::key(author, market);
+        if self.makers.get(&key).is_none() {
+            return;
+        }
+        let turn = self.makers.turn(&key);
+        let _turn = turn.lock().await;
+        let Some(mut run) = self.makers.get(&key) else { return };
+        run.rebase = true;
+        run.held_unsure |= closing;
+        self.makers.put(run);
+    }
+
     /// `closes`: their trade is a close, which takes the whole position, the leg's part with it.
     async fn maker_yield(&self, author: &str, market: &str, closes: bool) {
         let key = maker::key(author, market);
@@ -810,10 +828,14 @@ impl App {
                     // a fill is always told, even if a cancel came in meanwhile
                     self.watch.take(id);
                     tracing::info!("limit order {id} of {author} filled: {} at {}", f.qty, f.px);
+                    self.maker_note_fill(author, &w.market, w.resting.closing).await;
                     self.queue_reply(&w, limit_filled_reply(&w, &f));
                 }
                 Ok(LimitState::Cancelled { reason, filled }) => {
                     tracing::info!("limit order {id} of {author} ended: {reason}");
+                    if filled.is_some() {
+                        self.maker_note_fill(author, &w.market, w.resting.closing).await;
+                    }
                     // not when the user's own `cancel` let it go meanwhile: they have their reply
                     if self.watch.take(id).is_some() {
                         self.queue_reply(&w, limit_ended_reply(&w, &reason, filled.as_ref()));
@@ -1236,7 +1258,9 @@ impl App {
         let label = venue.label();
         let name = intent.market.name();
         // market making on this market stops first: the user's order never meets its quotes
-        self.maker_yield(author_id, name, intent.action == Action::Close).await;
+        // a close takes the leg's part now; a close limit only when it fills (told by the
+        // watcher, or below when it fills at once)
+        self.maker_yield(author_id, name, intent.action == Action::Close && intent.limit.is_none()).await;
         match intent.action {
             Action::MakeStart | Action::MakeStop => not_executed("market making is its own command, such as make start btc 10x", None).into(),
             Action::Cancel => {
@@ -1265,7 +1289,10 @@ impl App {
                     let placed = venue.close_limit(&intent.market, price).await;
                     t.mark(format!("{label} limit close"));
                     match placed {
-                        Ok(Placed::Filled(f)) => closed_reply(&f, label, name, posted_ms).into(),
+                        Ok(Placed::Filled(f)) => {
+                            self.maker_note_fill(author_id, name, true).await;
+                            closed_reply(&f, label, name, posted_ms).into()
+                        }
                         Ok(Placed::Resting(r)) => {
                             let text = limit_placed_reply(&r, label, name, None, &[], posted_ms);
                             Executed { text, resting: Some((r, name.to_string(), label)), maker: Vec::new() }

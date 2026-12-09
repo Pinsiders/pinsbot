@@ -1095,6 +1095,33 @@ async fn a_trade_of_the_user_s_own_the_other_way_leaves_market_making_s_part_its
 }
 
 #[tokio::test]
+async fn a_limit_of_the_user_s_own_that_fills_later_is_counted_apart_from_market_making() {
+    let claims = temp("makelimit");
+    let book = prices();
+    let venue = paper_on(&book);
+    let (app, s) = rig_with(Some(venue.clone()), 1_000.0, &[ANA], &claims).await;
+    add(&s, 1, ANA, "@pinbot make start", 2);
+    assert_eq!(app.poll_once().await, 1);
+    let btc = key(ANA, "BTC");
+    until(&app, "two quotes in each market", |a| a.makers.legs(ANA).len() == 2 && a.makers.legs(ANA).iter().all(|r| r.quotes.len() == 2)).await;
+    // a buy limit of the user's own under the market, resting
+    add(&s, 2, ANA, "@pinbot long btc 100$ limit 59950", 1);
+    assert_eq!(app.poll_once().await, 1);
+    assert!(replies(&s)[1].1.starts_with("📌 Limit long BTC"), "{:?}", replies(&s));
+    until(&app, "quoting again after its pause", |a| a.makers.get(&btc).is_some_and(|r| !r.rebase && r.quotes.len() == 2)).await;
+    // the price comes down through both: market making's bid fills, and so does their limit
+    book.set("BTCUSDT", 59_940.0, 59_950.0, bot_popdex::ws::now_ms());
+    let r = replies_reach(&s, 3).await;
+    assert!(r.len() == 3 && r[2].1.starts_with("✅ Limit filled"), "{r:?}");
+    // the leg counts the user's filled limit as theirs, not as something it does not know of
+    until(&app, "their fill counted apart", |a| a.makers.get(&btc).is_some_and(|r| !r.rebase && r.base_qty > 0.0)).await;
+    let run = app.makers.get(&btc).unwrap();
+    let pos = venue.position_qty(&Market::new("BTC")).await.unwrap();
+    assert!((run.base_qty + run.inventory - pos).abs() < 1e-12, "the leg's count adds up to the account: {run:?} {pos}");
+    let _ = std::fs::remove_file(&claims);
+}
+
+#[tokio::test]
 async fn market_making_refusals_say_why() {
     let claims = temp("makerefuse");
     let poor: Arc<dyn Venue> = Arc::new(Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(popdex_markets()), prices(), 2.0));

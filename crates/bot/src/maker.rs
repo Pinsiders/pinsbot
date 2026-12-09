@@ -46,7 +46,9 @@
 //!   side: the user's own trades in the market stay theirs, and a close of theirs that took the
 //!   leg's part leaves the leg flat, while a trade of theirs that opens leaves the leg's part
 //!   its own (on PopDEX it only nets). Beside a position of theirs the other way, what a
-//!   reduce-only order cannot close is left to the way back. A leg whose account cannot be used for a while is kept and
+//!   reduce-only order cannot close is left to the way back. A limit of theirs that fills later
+//!   (a close limit counts as a close only then) and a close at the market that PopDEX turns
+//!   down make the leg read the position again. A leg whose account cannot be used for a while is kept and
 //!   tried again, never dropped with its quotes on the book.
 //! - **The weight budget**: when trades need PopDEX's weight, new quotes wait; a quote that has
 //!   become a risk (keener than wanted, on a side no longer wanted, a way back past flat) is
@@ -271,6 +273,11 @@ pub struct Run {
     /// One of those trades was a close, which takes the whole position, the leg's part with it.
     #[serde(default)]
     pub user_closed: bool,
+    /// The account may no longer hold what the leg counts (a close of the user's own that filled
+    /// later, a close at the market turned down): at the read it keeps no more than the position
+    /// holds on its side.
+    #[serde(default)]
+    pub held_unsure: bool,
     /// No fast exit before this time: the user's own orders were in the market.
     #[serde(default)]
     pub exit_after_ms: i64,
@@ -342,6 +349,7 @@ impl Run {
             yield_until_ms: 0,
             rebase: false,
             user_closed: false,
+            held_unsure: false,
             exit_after_ms: 0,
             marks: Vec::new(),
             toxic: [0.0; 2],
@@ -603,8 +611,15 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, s
                 if run.user_closed && run.inventory != 0.0 {
                     tracing::info!("market making of {} on {}: their close took the {} it held", run.author_id, run.market, run.inventory);
                     run.inventory = 0.0;
+                } else if run.held_unsure {
+                    let kept = own_part(run.inventory, pos);
+                    if (kept - run.inventory).abs() > 1e-12 {
+                        tracing::info!("market making of {} on {}: the account holds {kept} of the {} it counted", run.author_id, run.market, run.inventory);
+                        run.inventory = kept;
+                    }
                 }
                 run.user_closed = false;
+                run.held_unsure = false;
                 run.base_qty = pos - run.inventory;
                 run.rebase = false;
             }
@@ -760,7 +775,19 @@ async fn close_held(run: &mut Run, venue: &dyn Venue, m: &Market, now_ms: i64, s
             run.errors = 0;
             Step::Continue
         }
-        Err(e) => refused(run, venue, e, now_ms, s).await,
+        // turned down: the account may not hold what the leg counts (a trade of the user's own
+        // it was not told of). The next check reads the position before anything more is tried
+        // at the market, and the same close is not tried again on every check meanwhile
+        Err(e) => {
+            run.rebase = true;
+            run.held_unsure = true;
+            if fast {
+                run.exit_after_ms = now_ms + EXIT_RETRY_MS;
+            } else {
+                run.held_since_ms = Some(now_ms);
+            }
+            refused(run, venue, e, now_ms, s).await
+        }
     }
 }
 
@@ -1385,6 +1412,38 @@ mod tests {
         step(&mut r, &paper, now + 10_000, &st, &sig, &push).await;
         assert!(r.inventory.abs() < 1e-12, "{r:?}");
         assert!((paper.position_qty(&btc).await.unwrap() - theirs).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn after_a_trade_it_was_not_told_of_a_failed_close_reads_the_position_and_never_sticks() {
+        use crate::command::Exchange;
+        use crate::prices::PriceBook;
+        use crate::venues::paper::Paper;
+        let prices = PriceBook::default();
+        let now = bot_popdex::ws::now_ms();
+        prices.set("BTCUSDT", 60_000.0, 60_010.0, now);
+        let paper = Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(crate::markets::tests::fixture(0.0)), prices.clone(), 1_000.0);
+        let st = Settings { on: true, check_ms: 0, max_hold_ms: 1_000, ..Settings::default() };
+        let (sig, push) = (Signals::new(), Push::off());
+        let btc = Market::new("BTC");
+        let mut r = Run::new("ana", "BTC", "PopDEX paper", 1, now, 1_000.0, 25.0, 0.0);
+        step(&mut r, &paper, now, &st, &sig, &push).await;
+        prices.set("BTCUSDT", 59_990.0, 60_000.0, now);
+        step(&mut r, &paper, now + 10, &st, &sig, &push).await;
+        assert!((r.inventory - 0.0004).abs() < 1e-12, "it bought: {r:?}");
+        // a short of the user's own that the leg is not told of (made on PopDEX's site, say): the
+        // account is short now, and a reduce-only sell of the leg's long is turned down
+        paper.open(&btc, -1, 600.0, 1).await.unwrap();
+        let account = paper.position_qty(&btc).await.unwrap();
+        assert!(account < 0.0);
+        step(&mut r, &paper, now + 2_000, &st, &sig, &push).await;
+        // the next check reads the position, sees the account no longer holds the leg's long,
+        // and quotes again instead of trying the same close on every check
+        for t in [2_010, 2_020, 2_030] {
+            step(&mut r, &paper, now + t, &st, &sig, &push).await;
+        }
+        assert!(!r.rebase && r.inventory == 0.0 && r.quotes.len() == 2, "flat and quoting both sides: {r:?}");
+        assert_eq!(paper.position_qty(&btc).await.unwrap(), account, "nothing opened beside it");
     }
 
     #[tokio::test]
