@@ -573,19 +573,57 @@ impl Run {
         vec![MakerOrder { side, qty, price: px }]
     }
 
-    /// What to cancel and what to place to get from its quotes to `wanted`: a quote stays while
-    /// it is on the right side, about the right size (exactly, for the way back to flat), not
-    /// keener than wanted (that is the risk), and not behind it by more than `requote_bps`.
+    /// The keenest price a resting quote may keep on each side, from the fair price: the same
+    /// safe-side line `wanted` prices against (fair less `edge_bps` and the side's stand-back for
+    /// a buy, more for a sell; fair itself for the way back to flat). A buy over the first, or a
+    /// sell under the second, is a fill the outside price says loses. None without a fair price.
+    pub fn keen_limits(&self, fair: Option<Fair>, spec: &Spec, s: &Settings) -> (Option<f64>, Option<f64>) {
+        let Some(f) = fair else { return (None, None) };
+        let tick = if spec.tick > 0.0 { spec.tick } else { f.fair * 1e-6 };
+        let down = |p: f64| (p / tick + 1e-9).floor() * tick;
+        let up = |p: f64| (p / tick - 1e-9).ceil() * tick;
+        if self.inventory.abs() < spec.lot / 2.0 {
+            (Some(down(f.fair * (1.0 - (s.edge_bps + self.toxic_bps(1)) / 10_000.0))), Some(up(f.fair * (1.0 + (s.edge_bps + self.toxic_bps(-1)) / 10_000.0))))
+        } else {
+            (Some(down(f.fair)), Some(up(f.fair)))
+        }
+    }
+
+    /// Whether `q` may stay for `w` on price: not keener than wanted, or keener (the book came
+    /// toward it, so it is now the best price) but still on the safe side of fair (`limits`),
+    /// and not behind wanted by more than `requote_bps`. Without a fair price, never keener.
+    fn price_holds(q: &Quote, w: &MakerOrder, requote_bps: f64, limits: (Option<f64>, Option<f64>)) -> bool {
+        let behind = if w.side > 0 { (w.price - q.price) / w.price } else { (q.price - w.price) / w.price };
+        let safe = behind >= -1e-9
+            || match (q.side > 0, limits) {
+                (true, (Some(max), _)) => q.price <= max * (1.0 + 1e-12),
+                (false, (_, Some(min))) => q.price >= min * (1.0 - 1e-12),
+                _ => false,
+            };
+        safe && behind * 10_000.0 <= requote_bps
+    }
+
+    /// What to cancel and what to place to get from its quotes to `wanted`, with no fair price:
+    /// [`Run::plan_within`] with no keen limits (a quote keener than wanted always moves).
     pub fn plan(&self, wanted: &[MakerOrder], lot: f64, requote_bps: f64) -> (Vec<u128>, Vec<MakerOrder>) {
+        self.plan_within(wanted, lot, requote_bps, (None, None))
+    }
+
+    /// What to cancel and what to place to get from its quotes to `wanted`: a quote stays while
+    /// it is on the right side, about the right size (exactly, for the way back to flat), its
+    /// price holds ([`Run::price_holds`]: keener than wanted only while on the safe side of fair,
+    /// which is the risk), and it is not behind wanted by more than `requote_bps`. Each move is
+    /// two sends of 10 weight: a quote the book came toward, still on the safe side of fair, is
+    /// the best price there and stays.
+    pub fn plan_within(&self, wanted: &[MakerOrder], lot: f64, requote_bps: f64, limits: (Option<f64>, Option<f64>)) -> (Vec<u128>, Vec<MakerOrder>) {
         let flat = self.inventory.abs() < lot / 2.0;
         let mut left: Vec<MakerOrder> = wanted.to_vec();
         let mut cancel = Vec::new();
         for q in &self.quotes {
             let open = q.qty - q.filled;
             let keep = left.iter().position(|w| {
-                let behind = if w.side > 0 { (w.price - q.price) / w.price } else { (q.price - w.price) / w.price };
                 let room = if flat { (SIZE_ROOM * w.qty).max(lot / 2.0) } else { lot / 2.0 };
-                w.side == q.side && (w.qty - open).abs() <= room && behind >= -1e-9 && behind * 10_000.0 <= requote_bps
+                w.side == q.side && (w.qty - open).abs() <= room && Self::price_holds(q, w, requote_bps, limits)
             });
             match keep {
                 Some(i) => {
@@ -602,16 +640,19 @@ impl Run {
     /// wanted (the one a taker picks off), or, holding, larger than the way back (past flat).
     /// One that is only behind, or of another size while flat, waits with the places.
     pub fn urgent(&self, wanted: &[MakerOrder], cancel: &[u128], lot: f64) -> Vec<u128> {
+        self.urgent_within(wanted, cancel, lot, (None, None))
+    }
+
+    /// [`Run::urgent`] with the keen limits of the fair price: a quote keener than wanted but on
+    /// the safe side of fair is no risk, and waits with the rest.
+    pub fn urgent_within(&self, wanted: &[MakerOrder], cancel: &[u128], lot: f64, limits: (Option<f64>, Option<f64>)) -> Vec<u128> {
         let flat = self.inventory.abs() < lot / 2.0;
         self.quotes
             .iter()
             .filter(|q| cancel.contains(&q.id))
             .filter(|q| {
                 let open = q.qty - q.filled;
-                !wanted.iter().any(|w| {
-                    let behind = if w.side > 0 { (w.price - q.price) / w.price } else { (q.price - w.price) / w.price };
-                    w.side == q.side && behind >= -1e-9 && (flat || open <= w.qty + lot / 2.0)
-                })
+                !wanted.iter().any(|w| w.side == q.side && Self::price_holds(q, w, f64::INFINITY, limits) && (flat || open <= w.qty + lot / 2.0))
             })
             .map(|q| q.id)
             .collect()
@@ -761,7 +802,8 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, s
     if (flat && now_ms < run.paused_until_ms) || now_ms < run.yield_until_ms {
         wanted.clear();
     }
-    let (cancel, place) = run.plan(&wanted, spec.lot, s.requote_bps);
+    let limits = run.keen_limits(fair, &spec, s);
+    let (cancel, place) = run.plan_within(&wanted, spec.lot, s.requote_bps, limits);
     if cancel.is_empty() && place.is_empty() {
         return Step::Continue;
     }
@@ -784,7 +826,7 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, s
         }
         // the places wait for the budget; a cancel never does (one that is a risk now goes alone)
         Err(e) if e == BUDGET_BUSY => {
-            let urgent = run.urgent(&wanted, &cancel, spec.lot);
+            let urgent = run.urgent_within(&wanted, &cancel, spec.lot, limits);
             if urgent.is_empty() {
                 return Step::Continue;
             }
@@ -1536,6 +1578,76 @@ mod tests {
         let (cancel, place) = at(60_000.0, 60_010.0, fair(59_975.0));
         assert_eq!(cancel, vec![1]);
         orders(&place, &[(1, 0.0075, 59_975.0)]);
+    }
+
+    #[test]
+    fn a_quote_the_book_came_toward_stays_while_fair_says_it_is_safe() {
+        let mut r = run();
+        let st = s();
+        r.quotes = vec![
+            Quote { id: 1, side: 1, qty: 0.0075, price: 60_000.0, filled: 0.0, unseen: 0 },
+            Quote { id: 2, side: -1, qty: 0.0074, price: 60_010.0, filled: 0.0, unseen: 0 },
+        ];
+        let at = |r: &Run, bid: f64, ask: f64, f: Option<Fair>| {
+            let w = r.wanted(bid, ask, f, &spec(), &st);
+            r.plan_within(&w, spec().lot, 1.0, r.keen_limits(f, &spec(), &st))
+        };
+        // the book ticks down 10 while the outside price holds at 60,005: the buy at 60,000 is now
+        // the best bid, still under fair: it stays (before, it was cancelled and placed again)
+        let (cancel, place) = at(&r, 59_990.0, 60_000.0, fair(60_005.0));
+        assert!(cancel.is_empty() && place.is_empty(), "two sends saved: {cancel:?} {place:?}");
+        // the strict rule, with no fair price, still moves it (and the sell, 1.7 bp behind the
+        // new ask, moves as it always did)
+        let (cancel, _) = at(&r, 59_990.0, 60_000.0, None);
+        assert_eq!(cancel, vec![1, 2]);
+        // the outside price falls under it: a fill there would lose, it goes at once
+        let (cancel, place) = at(&r, 59_990.0, 60_000.0, fair(59_980.0));
+        assert_eq!(cancel, vec![1, 2]);
+        orders(&place, &[(1, 0.0075, 59_980.0), (-1, 0.0075, 60_000.0)]);
+        // a buy side that keeps losing stands 5 bp back, and its limit with it
+        r.toxic = [-5.0, 0.0];
+        r.toxic_n = [10, 0];
+        let (limit, _) = r.keen_limits(fair(60_005.0), &spec(), &st);
+        assert_eq!(limit, Some(59_974.0), "60,005 less 5 bp, on the tick below");
+        let (cancel, _) = at(&r, 59_990.0, 60_000.0, fair(60_005.0));
+        assert_eq!(cancel, vec![1], "over its stand-back line: moved");
+    }
+
+    #[test]
+    fn the_way_back_stays_where_the_book_came_toward_it_but_never_under_fair() {
+        let mut r = run();
+        let st = s();
+        r.inventory = 0.0075;
+        r.quotes = vec![Quote { id: 9, side: -1, qty: 0.0075, price: 60_010.0, filled: 0.0, unseen: 0 }];
+        let at = |r: &Run, bid: f64, ask: f64, f: Option<Fair>| {
+            let w = r.wanted(bid, ask, f, &spec(), &st);
+            r.plan_within(&w, spec().lot, 1.0, r.keen_limits(f, &spec(), &st))
+        };
+        // the market rises: the sell at 60,010 is now the best ask, over fair: it stays, and fills
+        // first, closing at a price over fair
+        let (cancel, place) = at(&r, 60_010.0, 60_020.0, fair(60_008.0));
+        assert!(cancel.is_empty() && place.is_empty(), "{cancel:?} {place:?}");
+        // fair is over it: selling there would lose, it moves up to fair
+        let (cancel, place) = at(&r, 60_010.0, 60_020.0, fair(60_012.0));
+        assert_eq!(cancel, vec![9]);
+        orders(&place, &[(-1, 0.0075, 60_020.0)]);
+    }
+
+    #[test]
+    fn with_the_budget_busy_a_quote_keener_than_wanted_but_safe_is_no_risk() {
+        let mut r = run();
+        let st = s();
+        r.quotes = vec![Quote { id: 1, side: 1, qty: 0.0075, price: 60_000.0, filled: 0.0, unseen: 0 }];
+        // the strict plan would cancel it (keener than the new bid); with the limits it is kept,
+        // and even if cancelled for another reason it would not be urgent
+        let w = r.wanted(59_990.0, 60_000.0, fair(60_005.0), &spec(), &st);
+        let limits = r.keen_limits(fair(60_005.0), &spec(), &st);
+        assert!(r.urgent_within(&w, &[1], spec().lot, limits).is_empty());
+        assert_eq!(r.urgent(&w, &[1], spec().lot), vec![1], "without fair, keener is urgent");
+        // fair under it: urgent
+        let w = r.wanted(59_990.0, 60_000.0, fair(59_980.0), &spec(), &st);
+        let limits = r.keen_limits(fair(59_980.0), &spec(), &st);
+        assert_eq!(r.urgent_within(&w, &[1], spec().lot, limits), vec![1]);
     }
 
     #[test]

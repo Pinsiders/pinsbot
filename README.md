@@ -190,7 +190,7 @@ commodities); 59 have a code. See `docs/market-codes.md`.
 | Open | One leverage read (weight 1), an `updateLeverage` only when it changes, the order sized in USD (no price read), the receipt checked every 50 ms, the order's details (weight 5) |
 | Close | One position read (weight 5), the order, the receipt, the details |
 | Balance | Read (weight 1) only when the post wrote no leverage |
-| Budget | PopDEX allows 1,200 weight a minute per IP, shared by REST and RPC: the ticker backstop uses about 2, and a trade about 10 |
+| Budget | PopDEX allows 1,200 weight a minute per IP, shared by REST and RPC: the ticker backstop uses about 2, and a trade about 22 (a transaction send weighs 10) |
 | Many mentions | Different authors run in parallel; one author's commands keep their order |
 
 Trades use no account WebSocket: PopDEX allows 10 connections and 10 account wallets per IP,

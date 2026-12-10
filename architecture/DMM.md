@@ -136,6 +136,14 @@ What keeps it safe (a line-by-line review on 2026-12-10, each with a test):
   makes the leg read the position again (a close limit counts as a close only when it fills),
   and so does a close at the market that PopDEX turns down: the leg then keeps no more than the
   account holds on its side, and quotes again instead of trying the same close on every check.
+- **A quote the book comes toward stays while fair says it is safe** (2026-12-10). Each move is
+  two sends of 10 weight, and about 60% of a run's moves cancelled a quote only because the book
+  had come toward it, so it was now the best price (how many of those were still on the safe side
+  of fair is measured on the next run). Such
+  a quote now stays while it is within the same safe-side line `wanted` prices against (fair
+  less `edge_bps` and the side's stand-back for a buy, more for a sell; fair itself for the way
+  back); one past that line moves at once, as before. Without a fair price the strict rule
+  stays. Fewer sends, more quotes at the best price, the same protection.
 - A leg started before v3 keeps its size: it may shrink, never grow.
 
 ## Not measured yet

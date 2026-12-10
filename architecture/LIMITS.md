@@ -95,10 +95,10 @@ Weights of the calls PINS makes:
 | Open orders | 5 | the limit watcher: one read covers all of one account's orders; a background read |
 | Order history | 20 | the limit watcher: once per order that left the open list, to see how it ended; a background read |
 | `eth_getTransactionReceipt` | 2 (measured) | one or two a transaction |
-| `eth_sendRawTransaction` | 1 by PopDEX's text, 10 by its table | each order and each leverage change |
+| `eth_sendRawTransaction` | **10** (measured 2026-12-10: a market making run's sends a minute against the server's weight log; PopDEX's text says 1, its table 10, and the table is right) | each order, each cancel and each leverage change |
 | Symbols and futures tiers | 1 each | once an hour |
 | Open orders, order history | 5, 20 | market making: one open orders read for all of an account's legs, every 15 s with its fills pushed, every 5 s without; the history (per market) only for quotes that left the open list; background reads |
-| A post-only quote, a cancel | 1 each by text, 10 by the table, plus the new quote's receipt checks (2 each) | market making: when a quote moves, one transaction each, back to back (PopDEX's RPC refuses batched orders: `-32007 Method temporarily disabled`, testnet, 2026-12-05 and still on 2026-12-09); a move's cancel receipts are not awaited |
+| A post-only quote, a cancel | 10 each (measured), plus the new quote's receipt checks (2 each) | market making: when a quote moves, one transaction each, back to back (PopDEX's RPC refuses batched orders: `-32007 Method temporarily disabled`, testnet, 2026-12-05 and still on 2026-12-09); a move's cancel receipts are not awaited |
 
 Market making, per run (five legs): prices come over WebSockets and cost no weight. Its legs
 read the account's open orders together, one read for all five (weight 5) on a shared grid:
@@ -115,9 +115,10 @@ Outside prices (`signals.rs`, market making): Binance spot (`btcusdt`, `ethusdt`
 `XAU-USDT-SWAP`, `US500-USDT-SWAP`, `US100-USDT-SWAP`, `BTC-USDT`, `ETH-USDT`): public
 WebSockets, one connection each, no key.
 
-A trade costs about 9 to 13 weight (18 to 30 if a send weighs 10). With prices pushed (the
-ticker read is 2 a minute), that is about **110 trades a minute per IP** (about 50 at the higher
-send weight). PINS
+A trade costs about 20 to 30 weight, as a send weighs 10: an open about 21 (the leverage read
+1, the order 10, its receipt 2 to 6, its details 5; 10 more when the leverage changes), a close
+about 22 (the position 5, the order 10, its receipt, its details 5). With prices pushed (the
+ticker read is 2 a minute), that is about **50 trades a minute per IP**. PINS
 keeps optional reads under 700 a minute, and a trade's calls wait out a throttle for up to 5 s
 before they fail.
 
@@ -163,7 +164,7 @@ before they fail.
 | What | Value |
 |---|---|
 | PopDEX weight with one five-market run and no trades | **541 to 806 a minute** (the server's minute log), about 700 on a typical minute, against 1,200 |
-| What the weight goes to | quote moves above all (sends and the new quotes' receipts); the shared open orders read is about 20 a minute |
+| What the weight goes to | quote moves above all: each move is a cancel and a place, 10 weight each, plus the new quote's receipt checks; the shared open orders read is about 20 a minute. Measured 2026-12-10 from the run's order history: 50 to 65 sends a minute against 750 to 850 weight; about 60% of the moves cancelled a quote the book had come toward (how many of those were still on the safe side of fair the order history cannot tell; the next run measures it). Since then such a quote stays while the outside price says a fill there earns (`maker.rs`, keen limits), and only one past that line moves |
 | Effect at 1,200 | a second run would push the IP past the soft share and slow quote moves, and trades would wait on PopDEX's throttle. Until 2026-12-10 the ticker poll (optional) was skipped while a run kept the IP above the soft share, and a trade could be refused for a stale price (once, during a demo); prices are pushed since, and a trade that still finds none reads its market's ticker at once |
 | Lead of outside prices over PopDEX's book | BTC: Binance about 1.4 s (PopDEX's index about 0.9 s); gold: OKX 0.1 to 0.2 s; ETH: none; S&P 500, Nasdaq 100: weak (`architecture/DMM.md`) |
 | One-second moves | BTC about 3 bps, ETH 2.7, Nasdaq 1.1, gold 0.4, S&P 500 0.3 |
