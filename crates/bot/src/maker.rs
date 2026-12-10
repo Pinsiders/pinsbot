@@ -14,7 +14,9 @@
 //!   user's. PopDEX runs post-only orders first in a block and cancels before takers.
 //! - **Small quotes, again and again.** Each quote is `quote_usd` ($25, the owner's call on
 //!   2026-12-09), or what the balance carries across the legs when that is less; as the
-//!   balance runs down the quotes shrink, down to the market's minimum.
+//!   balance runs down the quotes shrink, down to the market's minimum, and they grow back
+//!   when it comes back. A refusal measures the whole run's balance, every leg's margin counted
+//!   back in, never one leg's alone.
 //! - **Priced from the outside price** (`signals.rs`). PopDEX's book follows outside prices
 //!   with a lag (about 1.4 s on BTC); a quote left at the old price is what a taker picks off.
 //!   With a fair price, a quote joins the touch only when the touch is on the safe side of fair
@@ -46,9 +48,7 @@
 //!   side: the user's own trades in the market stay theirs, and a close of theirs that took the
 //!   leg's part leaves the leg flat, while a trade of theirs that opens leaves the leg's part
 //!   its own (on PopDEX it only nets). Beside a position of theirs the other way, what a
-//!   reduce-only order cannot close is left to the way back. A limit of theirs that fills later
-//!   (a close limit counts as a close only then) and a close at the market that PopDEX turns
-//!   down make the leg read the position again. A leg whose account cannot be used for a while is kept and
+//!   reduce-only order cannot close is left to the way back. A leg whose account cannot be used for a while is kept and
 //!   tried again, never dropped with its quotes on the book.
 //! - **The weight budget**: when trades need PopDEX's weight, new quotes wait; a quote that has
 //!   become a risk (keener than wanted, on a side no longer wanted, a way back past flat) is
@@ -90,6 +90,18 @@ pub const UNSEEN_CHECKS: u8 = 12;
 pub const MARKOUT_MS: i64 = 5_000;
 /// A side's score counts once it has this many fills.
 pub const TOXIC_AFTER: u32 = 8;
+/// A side grows past its starting size only once it has this many fills (v3): no growth on a
+/// lucky few.
+pub const GROW_AFTER: u32 = 20;
+/// How far a scored fill moves its side's score (v2's measured rate).
+pub const LEARN: f64 = 0.15;
+/// v3: how far a worse fill moves a score that is above 0 (a side that grew): it gives the
+/// size back twice as fast as it earned it. Under 0, where the score sets how far a side stands
+/// back, every fill moves it by `LEARN`, as v2 did.
+pub const GIVE_BACK_LEARN: f64 = 0.30;
+/// v3: a resting quote stays while its open size is within this share of the size wanted, so a
+/// size that drifts with the market does not cancel and place again every second.
+pub const SIZE_ROOM: f64 = 0.25;
 /// A side stands back at most this far for what its fills lose.
 pub const TOXIC_MAX_BPS: f64 = 10.0;
 /// A fair price this far from PopDEX's mid is taken for a bad feed and not used.
@@ -104,8 +116,17 @@ pub struct Settings {
     pub markets: Vec<String>,
     /// `BOT_MAKER_LEVERAGE`: the leverage of every leg (each market's maximum when lower).
     pub leverage: u32,
-    /// `BOT_MAKER_QUOTE_USD`: each quote's size in USD (raised to the market's minimum).
+    /// `BOT_MAKER_QUOTE_USD`: each quote's size in USD to start with (raised to the market's
+    /// minimum); v3 sizes each side from it.
     pub quote_usd: f64,
+    /// `BOT_MAKER_MAX_QUOTE_USD`: the largest a side's quote grows to (v3).
+    pub max_quote_usd: f64,
+    /// `BOT_MAKER_SIZE_EDGE_BPS`: each this many basis points of a side's fill score adds one
+    /// starting quote to its size (v3); a losing score takes it down to the market's minimum.
+    pub size_edge_bps: f64,
+    /// `BOT_MAKER_CALM_BPS`: a one-second move of this size leaves a side's size as it is; a
+    /// calmer market carries more, a faster one less (v3).
+    pub calm_bps: f64,
     /// `BOT_MAKER_CHECK_MS`: how often a leg looks at its quotes.
     pub check_ms: i64,
     /// How often a leg reads its orders when its fills do not come pushed (three times longer
@@ -148,6 +169,9 @@ impl Default for Settings {
             markets: default_markets(),
             leverage: 10,
             quote_usd: 25.0,
+            max_quote_usd: 200.0,
+            size_edge_bps: 4.0,
+            calm_bps: 1.0,
             check_ms: 1_000,
             read_ms: 5_000,
             requote_bps: 1.0,
@@ -220,6 +244,10 @@ pub struct Run {
     /// The market's smallest quote, in USD: the balance must carry at least this.
     #[serde(default)]
     pub min_quote: f64,
+    /// The largest quote the balance carries on this leg (v3 grows a side up to it); 0 for a leg
+    /// from before v3, which then stays at `quote_usd`.
+    #[serde(default)]
+    pub cap_usd: f64,
     /// The position the account held in the market when it started: what the leg holds is the
     /// position less this.
     pub base_qty: f64,
@@ -307,6 +335,14 @@ pub enum Step {
     End(End),
 }
 
+/// The rest of a user's run as one leg's check sees it: how many legs the run has (this one
+/// too), and the margin the other legs' quotes and holdings take now.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Siblings {
+    pub legs: usize,
+    pub margin_usd: f64,
+}
+
 /// A buy is side 0, a sell side 1, in [`Run::toxic`].
 fn side_ix(side: i8) -> usize {
     usize::from(side < 0)
@@ -326,6 +362,7 @@ impl Run {
             balance_usd,
             quote_usd,
             min_quote: 0.0,
+            cap_usd: 0.0,
             base_qty,
             traded_usd: 0.0,
             fills: 0,
@@ -359,6 +396,13 @@ impl Run {
 
     pub fn key(&self) -> String {
         key(&self.author_id, &self.market)
+    }
+
+    /// The margin its quotes and what it holds take now, in USD, at its leverage.
+    pub fn margin_usd(&self) -> f64 {
+        let resting: f64 = self.quotes.iter().map(|q| (q.qty - q.filled).max(0.0) * q.price).sum();
+        let px = if self.avg_entry > 0.0 { self.avg_entry } else { self.last_mid };
+        (resting + self.inventory.abs() * px) / f64::from(self.leverage.max(1))
     }
 
     /// What it made or lost, after fees.
@@ -445,7 +489,9 @@ impl Run {
             }
             let bps = f64::from(m.side) * (price - m.px) / m.px * 10_000.0;
             let i = side_ix(m.side);
-            self.toxic[i] = if self.toxic_n[i] == 0 { bps } else { self.toxic[i] + 0.15 * (bps - self.toxic[i]) };
+            // a side that grew on a good run gives the size back quickly when its fills turn
+            let a = if self.toxic[i] > 0.0 && bps < self.toxic[i] { GIVE_BACK_LEARN } else { LEARN };
+            self.toxic[i] = if self.toxic_n[i] == 0 { bps } else { self.toxic[i] + a * (bps - self.toxic[i]) };
             self.toxic_n[i] = self.toxic_n[i].saturating_add(1);
         }
     }
@@ -456,10 +502,31 @@ impl Run {
         if self.toxic_n[i] < TOXIC_AFTER || self.toxic[i] >= 0.0 { 0.0 } else { (-self.toxic[i]).min(TOXIC_MAX_BPS) }
     }
 
+    /// DMM v3: one side's quote in USD. It starts at `quote_usd` and follows what that side's
+    /// fills have done (scored 5 s later against the fair price): a side that keeps losing
+    /// shrinks to the market's minimum, one that keeps earning grows (after [`GROW_AFTER`]
+    /// fills), one starting quote more for each `size_edge_bps` of score; calm markets carry
+    /// more and fast ones less, by the square root of how much a second moves against
+    /// `calm_bps`. Never over `max_quote_usd` nor what the balance carries on the leg. A leg
+    /// still holds one quote's worth at most.
+    pub fn side_quote(&self, side: i8, fair: Option<Fair>, s: &Settings) -> f64 {
+        let i = side_ix(side);
+        let (score, n) = (self.toxic[i], self.toxic_n[i]);
+        let edge = if n < TOXIC_AFTER || (score > 0.0 && n < GROW_AFTER) {
+            1.0
+        } else {
+            (1.0 + score / s.size_edge_bps.max(0.1)).clamp(0.0, s.max_quote_usd / self.quote_usd.max(1.0))
+        };
+        // unknown volatility (0: not measured yet) leaves the size as it is
+        let calm = fair.filter(|f| s.calm_bps > 0.0 && f.vol_bps > 0.0).map_or(1.0, |f| (s.calm_bps / f.vol_bps.max(0.05)).sqrt().clamp(0.5, 2.0));
+        let cap = if self.cap_usd > 0.0 { self.cap_usd.min(s.max_quote_usd) } else { self.quote_usd };
+        (self.quote_usd * edge * calm).min(cap).max(0.0)
+    }
+
     /// The quotes it should have now. Flat, both sides: at the touch, or behind it at fair when
     /// the touch is on the wrong side of fair. Holding, the way back to flat: at the touch,
-    /// never under fair for a sell or over it for a buy (a full quote when what it holds is
-    /// under the market's minimum, which carries it to the other side instead).
+    /// never under fair for a sell or over it for a buy (when what it holds is under the
+    /// market's minimum, the minimum plus what it holds, which the next way back closes exactly).
     pub fn wanted(&self, bid: f64, ask: f64, fair: Option<Fair>, spec: &Spec, s: &Settings) -> Vec<MakerOrder> {
         if bid <= 0.0 || ask <= 0.0 || bid >= ask {
             return Vec::new();
@@ -467,8 +534,8 @@ impl Run {
         let tick = if spec.tick > 0.0 { spec.tick } else { bid * 1e-6 };
         let down = |p: f64| (p / tick + 1e-9).floor() * tick;
         let up = |p: f64| (p / tick - 1e-9).ceil() * tick;
-        let clip = |px: f64| {
-            let q = size(self.quote_usd, px, spec.lot).0;
+        let clip = |px: f64, side: i8| {
+            let q = size(self.side_quote(side, fair, s), px, spec.lot).0;
             let least = ((spec.min_notional.max(spec.min_qty * px) / px) / spec.lot - 1e-9).ceil() * spec.lot;
             q.max(least)
         };
@@ -482,10 +549,10 @@ impl Run {
                 a = a.max(up(f.fair * (1.0 + (s.edge_bps + self.toxic_bps(-1)) / 10_000.0)));
             }
             if b > 0.0 && b < ask && (bid - b) / bid * 10_000.0 <= s.max_back_bps {
-                out.push(MakerOrder { side: 1, qty: clip(b), price: b });
+                out.push(MakerOrder { side: 1, qty: clip(b, 1), price: b });
             }
             if a > bid && (a - ask) / ask * 10_000.0 <= s.max_back_bps {
-                out.push(MakerOrder { side: -1, qty: clip(a), price: a });
+                out.push(MakerOrder { side: -1, qty: clip(a, -1), price: a });
             }
             return out;
         }
@@ -496,7 +563,13 @@ impl Run {
             (false, None) => (1, bid),
         };
         let back = size(held.abs(), 1.0, spec.lot).0;
-        let qty = if back * px + 1e-9 >= spec.min_notional.max(spec.min_qty * px) { back } else { clip(px) };
+        // what it holds is under the market's minimum (a part fill), so no order can close it
+        // exactly: the market's minimum plus what it holds carries it past flat to the minimum,
+        // which the next way back closes exactly. Never the smallest order alone (from -0.0002 a
+        // 0.0003 buy leaves 0.0001, under the minimum again, and it would go back and forth for
+        // ever) and never a full v3 quote, which could be many times what it holds
+        let least = ((spec.min_notional.max(spec.min_qty * px) / px) / spec.lot - 1e-9).ceil() * spec.lot;
+        let qty = if back * px + 1e-9 >= spec.min_notional.max(spec.min_qty * px) { back } else { ((least + back) / spec.lot - 1e-9).ceil() * spec.lot };
         vec![MakerOrder { side, qty, price: px }]
     }
 
@@ -511,7 +584,7 @@ impl Run {
             let open = q.qty - q.filled;
             let keep = left.iter().position(|w| {
                 let behind = if w.side > 0 { (w.price - q.price) / w.price } else { (q.price - w.price) / w.price };
-                let room = if flat { (0.05 * w.qty).max(lot / 2.0) } else { lot / 2.0 };
+                let room = if flat { (SIZE_ROOM * w.qty).max(lot / 2.0) } else { lot / 2.0 };
                 w.side == q.side && (w.qty - open).abs() <= room && behind >= -1e-9 && behind * 10_000.0 <= requote_bps
             });
             match keep {
@@ -567,13 +640,14 @@ fn fair_for(sig: &Signals, market: &str, mid: f64, now_ms: i64) -> Option<Fair> 
 /// One check of a leg: what filled, whether it ends, and its quotes moved where they should be.
 /// Prices come pushed (`sig`), fills too where `push` follows the wallet; a read it cannot make
 /// now is made on the next check.
-pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, sig: &Signals, push: &Push) -> Step {
+/// `sib`: the rest of the user's run, which a refusal counts in.
+pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, sig: &Signals, push: &Push, sib: Siblings) -> Step {
     let m = Market::new(&run.market);
     run.next_check_ms = now_ms + s.check_ms;
     let spec = match venue.spec(&m) {
         Ok(spec) => spec,
         // the market is not listed right now: looked at again later, never given up
-        Err(e) => return refused(run, venue, e, now_ms, s).await,
+        Err(e) => return refused(run, venue, e, now_ms, s, sib).await,
     };
     let ids: Vec<u128> = run.quotes.iter().chain(&run.leaving).map(|q| q.id).collect();
     let mut new_fills = Vec::new();
@@ -663,7 +737,7 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, s
     // held too long: closed at the market, so a turn of the price can cost no more
     if s.max_hold_ms > 0 && run.held_since_ms.is_some_and(|since| now_ms - since >= s.max_hold_ms) {
         if can_close {
-            return close_held(run, venue, &m, now_ms, s, false).await;
+            return close_held(run, venue, &m, now_ms, s, false, sib).await;
         }
         // nothing to close at the market: the way back stays on the book, looked at again later
         run.held_since_ms = Some(now_ms);
@@ -678,7 +752,7 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, s
         let through = if run.inventory > 0.0 { (bid - f.fair) / bid } else { (f.fair - ask) / ask } * 10_000.0;
         if through > s.taker_exit_bps {
             tracing::info!("market making of {} on {}: fair {} is {through:.1} bp through the touch; closing what it holds", run.author_id, run.market, f.fair);
-            return close_held(run, venue, &m, now_ms, s, true).await;
+            return close_held(run, venue, &m, now_ms, s, true, sib).await;
         }
     }
     let mut wanted = run.wanted(bid, ask, fair, &spec, s);
@@ -702,7 +776,7 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, s
                 .filter_map(|(o, id)| id.map(|id| Quote { id, side: o.side, qty: o.qty, price: o.price, filled: 0.0, unseen: 0 }))
                 .collect();
             if !place.is_empty() && placed.is_empty() {
-                return refused(run, venue, "PopDEX did not take its quotes".into(), now_ms, s).await;
+                return refused(run, venue, "PopDEX did not take its quotes".into(), now_ms, s, sib).await;
             }
             run.quotes.extend(placed);
             run.errors = 0;
@@ -721,16 +795,16 @@ pub async fn step(run: &mut Run, venue: &dyn Venue, now_ms: i64, s: &Settings, s
                     run.leaving.extend(gone);
                     Step::Continue
                 }
-                Err(e) => refused(run, venue, e, now_ms, s).await,
+                Err(e) => refused(run, venue, e, now_ms, s, sib).await,
             }
         }
-        Err(e) => refused(run, venue, e, now_ms, s).await,
+        Err(e) => refused(run, venue, e, now_ms, s, sib).await,
     }
 }
 
 /// Closes what a leg holds: its quotes cancelled, then a reduce-only market order; the leg goes
 /// on, flat. `fast`: ahead of a move the outside price shows, else held too long.
-async fn close_held(run: &mut Run, venue: &dyn Venue, m: &Market, now_ms: i64, s: &Settings, fast: bool) -> Step {
+async fn close_held(run: &mut Run, venue: &dyn Venue, m: &Market, now_ms: i64, s: &Settings, fast: bool, sib: Siblings) -> Step {
     let own: Vec<u128> = run.quotes.iter().chain(&run.leaving).map(|q| q.id).collect();
     // never into the user's own open orders: then the way back stays a quote, and it waits
     match venue.others_open(m, &own).await {
@@ -755,7 +829,7 @@ async fn close_held(run: &mut Run, venue: &dyn Venue, m: &Market, now_ms: i64, s
     let ids: Vec<u128> = run.quotes.iter().map(|q| q.id).collect();
     if !ids.is_empty() {
         if let Err(e) = venue.maker_orders(m, &ids, &[]).await {
-            return refused(run, venue, e, now_ms, s).await;
+            return refused(run, venue, e, now_ms, s, sib).await;
         }
         run.leaving.append(&mut run.quotes);
     }
@@ -786,7 +860,7 @@ async fn close_held(run: &mut Run, venue: &dyn Venue, m: &Market, now_ms: i64, s
             } else {
                 run.held_since_ms = Some(now_ms);
             }
-            refused(run, venue, e, now_ms, s).await
+            refused(run, venue, e, now_ms, s, sib).await
         }
     }
 }
@@ -797,22 +871,39 @@ pub fn quote_fits(balance: f64, leverage: u32) -> f64 {
     (balance * f64::from(leverage.max(1)) / MARGIN_ROOM * 100.0).floor() / 100.0
 }
 
-/// A refusal: tried again later each time, never given up. When the balance (its own quotes'
-/// margin counted back in) no longer carries the quote, the quote shrinks to what it carries;
-/// the leg ends only when that is under the market's smallest quote.
-async fn refused(run: &mut Run, venue: &dyn Venue, e: String, now_ms: i64, s: &Settings) -> Step {
+/// A refusal: tried again later each time, never given up. It reads the balance and measures
+/// what the run could use with all its quotes pulled and what it holds closed: the account's
+/// free margin with every leg's margin counted back in, not this leg's alone (one leg refused
+/// while the others hold the margin is no spent balance). The run ends only when that can no
+/// longer carry one quote of the market's smallest size (the owner's rule). Each leg's share of
+/// it, as at the start, sets its starting size (the setting, or less when the share carries
+/// less) and the most a side may grow to (v3); both follow the balance down and back up.
+async fn refused(run: &mut Run, venue: &dyn Venue, e: String, now_ms: i64, s: &Settings, sib: Siblings) -> Step {
     run.errors += 1;
     tracing::info!("market making of {} on {}: refused ({} in a row): {e}", run.author_id, run.market, run.errors);
     run.last_error = Some(e);
-    let leverage = f64::from(run.leverage.max(1));
     if let Ok(available) = venue.available_usd().await {
-        let fits = quote_fits(available + run.quotes.len() as f64 * run.quote_usd / leverage, run.leverage);
-        if fits < run.quote_usd {
-            if fits < run.min_quote.max(1.0) {
-                return Step::End(End::Spent);
-            }
-            tracing::info!("market making of {} on {}: the balance now carries ${fits} quotes, not ${}", run.author_id, run.market, run.quote_usd);
-            run.quote_usd = fits;
+        let pool = available + run.margin_usd() + sib.margin_usd;
+        if quote_fits(pool, run.leverage) < run.min_quote.max(1.0) {
+            return Step::End(End::Spent);
+        }
+        let share = quote_fits(pool / sib.legs.max(1) as f64, run.leverage);
+        let quote = s.quote_usd.max(run.min_quote).min(share).max(run.min_quote);
+        let cap = if run.cap_usd > 0.0 { share.max(run.min_quote) } else { 0.0 };
+        let smaller = quote < run.quote_usd - 1e-9 || cap < run.cap_usd - 1e-9;
+        if (quote - run.quote_usd).abs() > 1e-9 || (cap - run.cap_usd).abs() > 1e-9 {
+            tracing::info!(
+                "market making of {} on {}: the balance now carries ${quote} quotes to start, a side up to ${cap} (was ${} and ${})",
+                run.author_id,
+                run.market,
+                run.quote_usd,
+                run.cap_usd
+            );
+        }
+        run.quote_usd = quote;
+        run.cap_usd = cap;
+        // smaller now: tried again at once at the size that fits
+        if smaller {
             run.next_check_ms = now_ms + s.check_ms;
             return Step::Continue;
         }
@@ -907,10 +998,16 @@ pub fn started_reply(legs: &[Run], notes: &[String], s: &Settings) -> String {
     let lev: HashSet<u32> = legs.iter().map(|r| r.leverage).collect();
     let lev = if lev.len() == 1 { format!("{}x", first.leverage) } else { "up to each market's maximum".into() };
     let quote = legs.iter().map(|r| r.quote_usd).fold(f64::MAX, f64::min);
+    // the most a side can grow to: the setting, or less where the balance carries less
+    let top = legs.iter().map(|r| if r.cap_usd > 0.0 { r.cap_usd.min(s.max_quote_usd) } else { r.quote_usd }).fold(0.0, f64::max);
+    let sizes = if top >= quote + 1.0 {
+        format!("${} a side to start, up to ${} where fills go well", with_commas(quote, 2), with_commas(top.floor(), 0))
+    } else {
+        format!("${} a side", with_commas(quote, 2))
+    };
     let mut r = format!(
-        "🤖 Market making: {} · {lev}\n💵 Quotes: ${} a side, from your ${} balance\n🧾 Maker orders only, priced from live outside prices",
+        "🤖 Market making: {} · {lev}\n💵 Quotes: {sizes}, from your ${} balance\n🧾 Maker orders only, priced from live outside prices",
         names(legs),
-        with_commas(quote, 2),
         with_commas(first.balance_usd, 2)
     );
     let mut guards = vec!["holds one quote per market at most".to_string()];
@@ -1133,8 +1230,9 @@ mod tests {
         Settings::default()
     }
 
+    /// A fair price in a market of neutral calm (v3 leaves the size as it is).
     fn fair(px: f64) -> Option<Fair> {
-        Some(Fair { fair: px, vol_bps: 2.0 })
+        Some(Fair { fair: px, vol_bps: 1.0 })
     }
 
     /// (side, qty, price), to the last place
@@ -1166,8 +1264,9 @@ mod tests {
         orders(&r.wanted(60_000.0, 60_010.0, None, &spec(), &s()), &[(1, 0.0075, 60_000.0), (-1, 0.0074, 60_010.0)]);
         r.inventory = 0.0075;
         orders(&r.wanted(60_000.0, 60_010.0, None, &spec(), &s()), &[(-1, 0.0075, 60_010.0)]);
+        // under the minimum: past flat to the minimum (0.0003 at $15), not a whole quote
         r.inventory = -0.0002;
-        orders(&r.wanted(60_000.0, 60_010.0, None, &spec(), &s()), &[(1, 0.0075, 60_000.0)]);
+        orders(&r.wanted(60_000.0, 60_010.0, None, &spec(), &s()), &[(1, 0.0005, 60_000.0)]);
         assert!(r.wanted(60_000.0, 60_000.0, None, &spec(), &s()).is_empty(), "no quotes on a crossed or empty book");
     }
 
@@ -1207,6 +1306,215 @@ mod tests {
         let w = r.wanted(60_000.0, 60_010.0, fair(60_005.0), &spec(), &s());
         assert_eq!(w[1].price, 60_024.0, "the sell stands 3 bp over fair: {w:?}");
         assert_eq!(w[0].price, 60_000.0, "the buy is unharmed");
+    }
+
+    #[test]
+    fn v3_sizes_each_side_from_its_fills_and_the_market_s_calm() {
+        let st = s();
+        let mut r = Run::new("ana", "BTC", "PopDEX", 10, 0, 1_000.0, 25.0, 0.0);
+        r.cap_usd = 500.0;
+        let calm = |v: f64| Some(Fair { fair: 60_000.0, vol_bps: v });
+        assert_eq!(r.side_quote(1, calm(1.0), &st), 25.0, "no score yet: the starting size");
+        assert!((r.side_quote(1, calm(4.0), &st) - 12.5).abs() < 1e-9, "a fast market carries less (then the market's minimum applies)");
+        assert!((r.side_quote(1, calm(0.25), &st) - 50.0).abs() < 1e-9, "a calm one more, at most twice");
+        assert_eq!(r.side_quote(1, calm(0.0), &st), 25.0, "not measured yet (0): as it is, never doubled");
+        assert_eq!(r.side_quote(1, calm(f64::NAN), &st), 25.0, "nor on a broken reading");
+        assert_eq!(r.side_quote(1, None, &st), 25.0, "no fair price: as it is");
+        // a side that earns 8 bp a fill, 20 fills in: three starting quotes
+        r.toxic = [8.0, -2.0];
+        r.toxic_n = [20, 20];
+        assert!((r.side_quote(1, calm(1.0), &st) - 75.0).abs() < 1e-9);
+        assert!((r.side_quote(-1, calm(1.0), &st) - 12.5).abs() < 1e-9, "losing 2 bp a fill: half");
+        r.toxic[1] = -5.0;
+        assert_eq!(r.side_quote(-1, calm(1.0), &st), 0.0, "losing more: down to the market's minimum");
+        // growth waits for 20 fills; shrinking needs only 8
+        r.toxic_n = [10, 10];
+        assert_eq!(r.side_quote(1, calm(1.0), &st), 25.0);
+        // never over the maximum, nor what the balance carries
+        r.toxic = [400.0, 0.0];
+        r.toxic_n = [50, 50];
+        assert_eq!(r.side_quote(1, calm(0.25), &st), 200.0);
+        r.cap_usd = 60.0;
+        assert_eq!(r.side_quote(1, calm(1.0), &st), 60.0);
+        // a leg from before v3 stays at its size
+        r.cap_usd = 0.0;
+        assert_eq!(r.side_quote(1, calm(1.0), &st), 25.0);
+        // and the quote it places follows, raised to the market's minimum
+        let mut r = Run::new("ana", "BTC", "PopDEX", 10, 0, 1_000.0, 25.0, 0.0);
+        r.cap_usd = 500.0;
+        r.toxic = [8.0, -9.0];
+        r.toxic_n = [30, 30];
+        let w = r.wanted(60_000.0, 60_010.0, None, &spec(), &st);
+        assert!((w[0].qty - 0.0012).abs() < 1e-12 && (w[1].qty - 0.0003).abs() < 1e-12, "$75 buy, the sell at the $15 minimum: {w:?}");
+    }
+
+    #[test]
+    fn v3_a_size_that_drifts_a_little_keeps_its_quote() {
+        // $100 quotes: 0.0016 BTC, large enough that the lot does not hide a change of size
+        let mut r = Run::new("ana", "BTC", "PopDEX", 10, 0, 1_000.0, 100.0, 0.0);
+        r.cap_usd = 500.0;
+        r.quotes = vec![
+            Quote { id: 1, side: 1, qty: 0.0016, price: 60_000.0, filled: 0.0, unseen: 0 },
+            Quote { id: 2, side: -1, qty: 0.0016, price: 60_010.0, filled: 0.0, unseen: 0 },
+        ];
+        let st = s();
+        // a calmer second wants about 20% more (0.0019 a side): within the room, nothing moves
+        let calm = Some(Fair { fair: 60_005.0, vol_bps: 0.7 });
+        let w = r.wanted(60_000.0, 60_010.0, calm, &spec(), &st);
+        orders(&w, &[(1, 0.0019, 60_000.0), (-1, 0.0019, 60_010.0)]);
+        let (cancel, place) = r.plan(&w, spec().lot, 1.0);
+        assert!(cancel.is_empty() && place.is_empty(), "{cancel:?} {place:?}");
+        assert!((0.0019_f64 - 0.0016).abs() > 0.05 * 0.0019, "the old 5% room would have moved both");
+        // the buy side earning well (twice the starting quote, $200): past the room, replaced
+        r.toxic = [4.0, 0.0];
+        r.toxic_n = [25, 25];
+        let (cancel, place) = r.plan(&r.wanted(60_000.0, 60_010.0, fair(60_005.0), &spec(), &st), spec().lot, 1.0);
+        assert_eq!(cancel, vec![1]);
+        orders(&place, &[(1, 0.0033, 60_000.0)]);
+        // the way back to flat is still exact: one lot off is moved
+        r.inventory = 0.0017;
+        r.quotes = vec![Quote { id: 3, side: -1, qty: 0.0016, price: 60_010.0, filled: 0.0, unseen: 0 }];
+        let (cancel, place) = r.plan(&r.wanted(60_000.0, 60_010.0, fair(60_005.0), &spec(), &st), spec().lot, 1.0);
+        assert_eq!(cancel, vec![3]);
+        orders(&place, &[(-1, 0.0017, 60_010.0)]);
+    }
+
+    #[test]
+    fn v3_a_part_fill_under_the_minimum_gets_flat_in_two_small_steps() {
+        let mut r = Run::new("ana", "BTC", "PopDEX", 10, 0, 1_000.0, 25.0, 0.0);
+        r.cap_usd = 500.0;
+        // both sides had grown to $200; $6 of the buy filled
+        r.toxic = [40.0, 40.0];
+        r.toxic_n = [30, 30];
+        r.inventory = 0.0001;
+        let w = r.wanted(60_000.0, 60_010.0, fair(60_005.0), &spec(), &s());
+        // not a $200 sell: the minimum (0.0003) past flat
+        orders(&w, &[(-1, 0.0004, 60_010.0)]);
+        r.apply_fill(-1, 0.0004, 60_010.0);
+        assert!((r.inventory + 0.0003).abs() < 1e-12);
+        // at the minimum now: closed exactly, and it is flat
+        let w = r.wanted(60_000.0, 60_010.0, fair(60_005.0), &spec(), &s());
+        orders(&w, &[(1, 0.0003, 60_000.0)]);
+        r.apply_fill(1, 0.0003, 60_000.0);
+        assert!(r.inventory.abs() < spec().lot / 2.0, "flat: {}", r.inventory);
+        // every amount under the minimum lands on one that can be closed exactly
+        for lots in 1..3 {
+            for sign in [1.0, -1.0] {
+                let mut d = Run::new("ana", "BTC", "PopDEX", 10, 0, 1_000.0, 25.0, 0.0);
+                d.inventory = sign * f64::from(lots) * 0.0001;
+                let o = &d.wanted(60_000.0, 60_010.0, None, &spec(), &s())[0];
+                let after = d.inventory + f64::from(o.side) * o.qty;
+                assert!(after.abs() * o.price + 1e-9 >= 15.0 && after.signum() == -sign, "{lots} lots {sign}: {after}");
+            }
+        }
+    }
+
+    #[test]
+    fn v3_a_grown_side_gives_its_size_back_faster_than_it_earned_it() {
+        let mut r = run();
+        let fill = |r: &mut Run, then: f64| {
+            r.marks = vec![Mark { side: 1, px: 60_000.0, ms: 0 }];
+            r.score_marks(then, MARKOUT_MS);
+            r.toxic[0]
+        };
+        assert!((fill(&mut r, 60_060.0) - 10.0).abs() < 1e-9, "the first fill sets it");
+        assert!((fill(&mut r, 59_940.0) - 4.0).abs() < 1e-9, "above 0, a worse fill moves it by 0.30: 10 + 0.3 * (-10 - 10)");
+        assert!((fill(&mut r, 60_060.0) - 4.9).abs() < 1e-9, "a better one by 0.15: 4 + 0.15 * (10 - 4)");
+        // under 0 (where it sets how far the side stands back) every fill moves it as in v2
+        r.toxic[0] = -2.0;
+        assert!((fill(&mut r, 59_940.0) + 3.2).abs() < 1e-9, "-2 + 0.15 * (-10 + 2)");
+        assert!((fill(&mut r, 60_060.0) + 1.22).abs() < 1e-9, "-3.2 + 0.15 * (10 + 3.2)");
+    }
+
+    #[tokio::test]
+    async fn v3_a_refusal_brings_a_grown_side_down_to_what_the_balance_carries() {
+        use crate::command::Exchange;
+        use crate::prices::PriceBook;
+        use crate::venues::paper::Paper;
+        let prices = PriceBook::default();
+        let now = bot_popdex::ws::now_ms();
+        prices.set("BTCUSDT", 60_000.0, 60_010.0, now);
+        // $30 available at 10x carries $136.36 quotes
+        let paper = Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(crate::markets::tests::fixture(0.0)), prices.clone(), 30.0);
+        let st = Settings { on: true, check_ms: 0, ..Settings::default() };
+        let mut r = Run::new("ana", "BTC", "PopDEX paper", 10, now, 1_000.0, 25.0, 0.0);
+        r.cap_usd = 200.0;
+        r.min_quote = 15.0;
+        assert_eq!(refused(&mut r, &paper, "margin".into(), now, &st, Siblings { legs: 1, margin_usd: 0.0 }).await, Step::Continue);
+        assert!((r.cap_usd - 136.36).abs() < 1e-9 && r.quote_usd == 25.0, "the cap shrinks, the start size fits: {r:?}");
+    }
+
+    /// A refusal on a paper account with `available` free, for a leg of a run of `legs` whose
+    /// other legs take `others` of margin.
+    async fn refused_with(r: &mut Run, available: f64, legs: usize, others: f64) -> Step {
+        use crate::command::Exchange;
+        use crate::prices::PriceBook;
+        use crate::venues::paper::Paper;
+        let prices = PriceBook::default();
+        let now = bot_popdex::ws::now_ms();
+        prices.set("BTCUSDT", 60_000.0, 60_010.0, now);
+        let paper = Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(crate::markets::tests::fixture(0.0)), prices, available);
+        let st = Settings { on: true, check_ms: 1_000, ..Settings::default() };
+        refused(r, &paper, "PopDEX refused the quote".into(), now, &st, Siblings { legs, margin_usd: others }).await
+    }
+
+    fn leg() -> Run {
+        let mut r = Run::new("ana", "BTC", "PopDEX paper", 10, 0, 100.0, 25.0, 0.0);
+        r.cap_usd = 90.9;
+        r.min_quote = 15.0;
+        r
+    }
+
+    #[tokio::test]
+    async fn v3_one_leg_refused_while_the_others_hold_the_margin_is_no_spent_balance() {
+        // $100 over five legs, the others grown and quoting: $72 of margin is theirs, $2 is free,
+        // and this leg has no quote of its own resting (its new pair was turned down)
+        let mut r = leg();
+        assert_eq!(refused_with(&mut r, 2.0, 5, 72.0).await, Step::Continue, "the run goes on");
+        // its share of the $74 is $14.80: $67.27 quotes at 10x
+        assert!((r.cap_usd - 67.27).abs() < 1e-9 && r.quote_usd == 25.0, "{r:?}");
+        // the same with its own quotes resting: they count too
+        let mut r = leg();
+        r.quotes = vec![Quote { id: 1, side: 1, qty: 0.0015, price: 60_000.0, filled: 0.0, unseen: 0 }];
+        assert_eq!(refused_with(&mut r, 2.0, 5, 72.0).await, Step::Continue);
+        assert!((r.cap_usd - quote_fits((2.0 + 72.0 + 9.0) / 5.0, 10)).abs() < 1e-9, "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn v3_the_ceiling_comes_back_with_the_balance() {
+        let mut r = leg();
+        // a tight moment: the share carries $20 quotes
+        let before = bot_popdex::ws::now_ms();
+        assert_eq!(refused_with(&mut r, 22.0, 5, 0.0).await, Step::Continue);
+        assert!((r.cap_usd - 20.0).abs() < 1e-9 && (r.quote_usd - 20.0).abs() < 1e-9, "{r:?}");
+        assert!(r.next_check_ms <= before + 1_000 + 200, "smaller: tried again after one check, not the backoff");
+        // the next refusal finds the money back: the start size and the ceiling are back too,
+        // and as nothing got smaller it backs off (2 refusals in a row: 4 checks)
+        let before = bot_popdex::ws::now_ms();
+        assert_eq!(refused_with(&mut r, 100.0, 5, 0.0).await, Step::Continue);
+        assert!((r.cap_usd - 90.9).abs() < 1e-9 && r.quote_usd == 25.0, "{r:?}");
+        assert!(r.next_check_ms >= before + 4_000, "{r:?}");
+        // a leg from before v3 never grows past its start size
+        let mut old = leg();
+        old.cap_usd = 0.0;
+        assert_eq!(refused_with(&mut old, 100.0, 5, 0.0).await, Step::Continue);
+        assert_eq!((old.cap_usd, old.quote_usd), (0.0, 25.0));
+    }
+
+    #[tokio::test]
+    async fn the_run_ends_only_when_the_balance_cannot_carry_one_quote() {
+        // the account carries one $15 quote ($3.30 at 10x) but not one in each market: it goes
+        // on at the market's minimum, as the owner's rule says
+        let mut r = leg();
+        assert_eq!(refused_with(&mut r, 4.0, 5, 0.0).await, Step::Continue);
+        assert_eq!(r.quote_usd, 15.0, "never under the market's minimum");
+        // under one quote's worth, with nothing of the run's own to count back: spent
+        let mut r = leg();
+        assert_eq!(refused_with(&mut r, 3.0, 5, 0.0).await, Step::End(End::Spent));
+        // what the run holds counts back (it is closed when the run ends, freeing the margin)
+        let mut r = leg();
+        r.apply_fill(1, 0.0005, 60_000.0);
+        assert_eq!(refused_with(&mut r, 1.0, 5, 0.0).await, Step::Continue, "$1 free and $3 in what it holds");
     }
 
     #[test]
@@ -1291,9 +1599,25 @@ mod tests {
     fn the_replies_one_line_each() {
         let mut btc = Run::new("ana", "BTC", "PopDEX", 10, 0, 100.0, 25.0, 0.0);
         let mut gold = Run::new("ana", "XAU", "PopDEX", 10, 0, 100.0, 25.0, 0.0);
+        assert!(
+            started_reply(&[btc.clone()], &[], &s()).contains("\n💵 Quotes: $25.00 a side, from your $100.00 balance\n"),
+            "no room to grow: no ceiling named"
+        );
+        btc.cap_usd = 227.27;
+        gold.cap_usd = 90.0;
+        assert!(
+            started_reply(&[btc.clone(), gold.clone()], &[], &s()).contains("$25.00 a side to start, up to $200 where fills go well"),
+            "the setting caps it"
+        );
+        btc.cap_usd = 90.9;
+        assert!(
+            started_reply(&[btc.clone(), gold.clone()], &[], &s()).contains("$25.00 a side to start, up to $90 where fills go well"),
+            "or the balance does"
+        );
+        btc.cap_usd = 227.27;
         assert_eq!(
             started_reply(&[btc.clone(), gold.clone()], &[], &s()),
-            "🤖 Market making: BTC, Gold · 10x\n💵 Quotes: $25.00 a side, from your $100.00 balance\n🧾 Maker orders only, priced from live outside prices\n🛡 Holds one quote per market at most, 10 min at most, pauses on jumps\n🛑 make stop ends it\n🏦 PopDEX"
+            "🤖 Market making: BTC, Gold · 10x\n💵 Quotes: $25.00 a side to start, up to $200 where fills go well, from your $100.00 balance\n🧾 Maker orders only, priced from live outside prices\n🛡 Holds one quote per market at most, 10 min at most, pauses on jumps\n🛑 make stop ends it\n🏦 PopDEX"
         );
         btc.fills = 400;
         btc.traded_usd = 10_000.0;
@@ -1329,22 +1653,59 @@ mod tests {
         let (sig, push) = (Signals::new(), Push::off());
         let btc = Market::new("BTC");
         let mut r = Run::new("ana", "BTC", "PopDEX paper", 1, now, 1_000.0, 25.0, 0.0);
-        assert_eq!(step(&mut r, &paper, now, &st, &sig, &push).await, Step::Continue);
+        assert_eq!(step(&mut r, &paper, now, &st, &sig, &push, Siblings::default()).await, Step::Continue);
         assert_eq!(r.quotes.len(), 2, "{r:?}");
         // someone sells into its bid
         prices.set("BTCUSDT", 59_990.0, 60_000.0, now);
-        step(&mut r, &paper, now + 10, &st, &sig, &push).await;
+        step(&mut r, &paper, now + 10, &st, &sig, &push, Siblings::default()).await;
         assert!((r.inventory - 0.0004).abs() < 1e-12 && r.held_since_ms == Some(now + 10), "{r:?}");
         assert_eq!(r.marks.len(), 1, "the fill waits to be scored");
         // held too long, but the user has an order of their own in BTC: not closed into it
         let Ok(crate::venues::Placed::Resting(mine)) = paper.open_limit(&btc, -1, 50.0, 1, 61_000.0).await else { panic!("a resting limit") };
-        step(&mut r, &paper, now + 2_000, &st, &sig, &push).await;
+        step(&mut r, &paper, now + 2_000, &st, &sig, &push, Siblings::default()).await;
         assert!((r.inventory - 0.0004).abs() < 1e-12 && r.hold_closes == 0, "{r:?}");
         // their order gone: closed at the market, and the leg goes on, flat
         paper.maker_orders(&btc, &[mine.order_id], &[]).await.unwrap();
-        assert_eq!(step(&mut r, &paper, now + 4_000, &st, &sig, &push).await, Step::Continue);
+        assert_eq!(step(&mut r, &paper, now + 4_000, &st, &sig, &push, Siblings::default()).await, Step::Continue);
         assert!(r.inventory.abs() < 1e-12 && r.hold_closes == 1 && r.fills == 2, "{r:?}");
         assert_eq!(paper.position_qty(&btc).await.unwrap(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn beside_a_position_of_the_user_s_own_the_way_back_stays_a_quote_and_never_sticks() {
+        use crate::command::Exchange;
+        use crate::prices::PriceBook;
+        use crate::venues::paper::Paper;
+        let prices = PriceBook::default();
+        let now = bot_popdex::ws::now_ms();
+        prices.set("BTCUSDT", 60_000.0, 60_010.0, now);
+        let paper = Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(crate::markets::tests::fixture(0.0)), prices.clone(), 1_000.0);
+        let st = Settings { on: true, check_ms: 0, max_hold_ms: 1_000, ..Settings::default() };
+        let (sig, push) = (Signals::new(), Push::off());
+        let btc = Market::new("BTC");
+        // the user holds a long of their own; market making starts beside it
+        paper.open(&btc, 1, 600.0, 1).await.unwrap();
+        let theirs = paper.position_qty(&btc).await.unwrap();
+        let mut r = Run::new("ana", "BTC", "PopDEX paper", 1, now, 1_000.0, 25.0, theirs);
+        step(&mut r, &paper, now, &st, &sig, &push, Siblings::default()).await;
+        assert_eq!(r.quotes.len(), 2, "{r:?}");
+        // someone buys its ask: the leg is short 0.0004, inside the user's long
+        prices.set("BTCUSDT", 60_010.0, 60_020.0, now);
+        step(&mut r, &paper, now + 10, &st, &sig, &push, Siblings::default()).await;
+        assert!((r.inventory + 0.0004).abs() < 1e-12, "{r:?}");
+        // held too long: a reduce-only buy cannot close a short the account does not hold (it is
+        // long), so its way back (a buy quote) stays, and stays on the book check after check
+        for t in [2_000, 2_010, 2_020, 4_000] {
+            assert_eq!(step(&mut r, &paper, now + t, &st, &sig, &push, Siblings::default()).await, Step::Continue);
+            assert!(r.quotes.len() == 1 && r.quotes[0].side > 0 && r.errors == 0, "at +{t}: {r:?}");
+        }
+        assert_eq!(r.hold_closes, 0);
+        // and the way back fills (seen on the next read, every 5 s): flat, and the user's long
+        // is as it was
+        prices.set("BTCUSDT", 59_990.0, 60_000.0, now);
+        step(&mut r, &paper, now + 10_000, &st, &sig, &push, Siblings::default()).await;
+        assert!(r.inventory.abs() < 1e-12, "{r:?}");
+        assert!((paper.position_qty(&btc).await.unwrap() - theirs).abs() < 1e-12);
     }
 
     #[tokio::test]
@@ -1366,52 +1727,15 @@ mod tests {
             t += 250;
         }
         let mut r = Run::new("ana", "BTC", "PopDEX paper", 1, now, 1_000.0, 25.0, 0.0);
-        step(&mut r, &paper, now, &st, &sig, &push).await;
+        step(&mut r, &paper, now, &st, &sig, &push, Siblings::default()).await;
         prices.set("BTCUSDT", 59_985.0, 59_995.0, now);
-        step(&mut r, &paper, now + 10, &st, &sig, &push).await;
+        step(&mut r, &paper, now + 10, &st, &sig, &push, Siblings::default()).await;
         assert!(r.inventory > 0.0, "it bought: {r:?}");
         // the outside price drops 8 bp; PopDEX's book has not moved yet
         sig.on_book("BTC", 59_985.0, 59_995.0, now + 20);
         sig.on_ref("BTC", 0, 59_952.0, now + 21);
-        assert_eq!(step(&mut r, &paper, now + 30, &st, &sig, &push).await, Step::Continue);
+        assert_eq!(step(&mut r, &paper, now + 30, &st, &sig, &push, Siblings::default()).await, Step::Continue);
         assert!(r.inventory.abs() < 1e-12 && r.fast_exits == 1, "closed ahead of the move: {r:?}");
-    }
-
-    #[tokio::test]
-    async fn beside_a_position_of_the_user_s_own_the_way_back_stays_a_quote_and_never_sticks() {
-        use crate::command::Exchange;
-        use crate::prices::PriceBook;
-        use crate::venues::paper::Paper;
-        let prices = PriceBook::default();
-        let now = bot_popdex::ws::now_ms();
-        prices.set("BTCUSDT", 60_000.0, 60_010.0, now);
-        let paper = Paper::new("PopDEX paper", Exchange::PopDex, Arc::new(crate::markets::tests::fixture(0.0)), prices.clone(), 1_000.0);
-        let st = Settings { on: true, check_ms: 0, max_hold_ms: 1_000, ..Settings::default() };
-        let (sig, push) = (Signals::new(), Push::off());
-        let btc = Market::new("BTC");
-        // the user holds a long of their own; market making starts beside it
-        paper.open(&btc, 1, 600.0, 1).await.unwrap();
-        let theirs = paper.position_qty(&btc).await.unwrap();
-        let mut r = Run::new("ana", "BTC", "PopDEX paper", 1, now, 1_000.0, 25.0, theirs);
-        step(&mut r, &paper, now, &st, &sig, &push).await;
-        assert_eq!(r.quotes.len(), 2, "{r:?}");
-        // someone buys its ask: the leg is short 0.0004, inside the user's long
-        prices.set("BTCUSDT", 60_010.0, 60_020.0, now);
-        step(&mut r, &paper, now + 10, &st, &sig, &push).await;
-        assert!((r.inventory + 0.0004).abs() < 1e-12, "{r:?}");
-        // held too long: a reduce-only buy cannot close a short the account does not hold (it is
-        // long), so its way back (a buy quote) stays, and stays on the book check after check
-        for t in [2_000, 2_010, 2_020, 4_000] {
-            assert_eq!(step(&mut r, &paper, now + t, &st, &sig, &push).await, Step::Continue);
-            assert!(r.quotes.len() == 1 && r.quotes[0].side > 0 && r.errors == 0, "at +{t}: {r:?}");
-        }
-        assert_eq!(r.hold_closes, 0);
-        // and the way back fills (seen on the next read, every 5 s): flat, and the user's long
-        // is as it was
-        prices.set("BTCUSDT", 59_990.0, 60_000.0, now);
-        step(&mut r, &paper, now + 10_000, &st, &sig, &push).await;
-        assert!(r.inventory.abs() < 1e-12, "{r:?}");
-        assert!((paper.position_qty(&btc).await.unwrap() - theirs).abs() < 1e-12);
     }
 
     #[tokio::test]
@@ -1427,20 +1751,20 @@ mod tests {
         let (sig, push) = (Signals::new(), Push::off());
         let btc = Market::new("BTC");
         let mut r = Run::new("ana", "BTC", "PopDEX paper", 1, now, 1_000.0, 25.0, 0.0);
-        step(&mut r, &paper, now, &st, &sig, &push).await;
+        step(&mut r, &paper, now, &st, &sig, &push, Siblings::default()).await;
         prices.set("BTCUSDT", 59_990.0, 60_000.0, now);
-        step(&mut r, &paper, now + 10, &st, &sig, &push).await;
+        step(&mut r, &paper, now + 10, &st, &sig, &push, Siblings::default()).await;
         assert!((r.inventory - 0.0004).abs() < 1e-12, "it bought: {r:?}");
         // a short of the user's own that the leg is not told of (made on PopDEX's site, say): the
         // account is short now, and a reduce-only sell of the leg's long is turned down
         paper.open(&btc, -1, 600.0, 1).await.unwrap();
         let account = paper.position_qty(&btc).await.unwrap();
         assert!(account < 0.0);
-        step(&mut r, &paper, now + 2_000, &st, &sig, &push).await;
+        step(&mut r, &paper, now + 2_000, &st, &sig, &push, Siblings::default()).await;
         // the next check reads the position, sees the account no longer holds the leg's long,
         // and quotes again instead of trying the same close on every check
         for t in [2_010, 2_020, 2_030] {
-            step(&mut r, &paper, now + t, &st, &sig, &push).await;
+            step(&mut r, &paper, now + t, &st, &sig, &push, Siblings::default()).await;
         }
         assert!(!r.rebase && r.inventory == 0.0 && r.quotes.len() == 2, "flat and quoting both sides: {r:?}");
         assert_eq!(paper.position_qty(&btc).await.unwrap(), account, "nothing opened beside it");
@@ -1465,9 +1789,9 @@ mod tests {
         }
         let btc = Market::new("BTC");
         let mut r = Run::new("ana", "BTC", "PopDEX paper", 1, now, 1_000.0, 25.0, 0.0);
-        step(&mut r, &paper, now, &st, &sig, &push).await;
+        step(&mut r, &paper, now, &st, &sig, &push, Siblings::default()).await;
         prices.set("BTCUSDT", 59_985.0, 59_995.0, now);
-        step(&mut r, &paper, now + 10, &st, &sig, &push).await;
+        step(&mut r, &paper, now + 10, &st, &sig, &push, Siblings::default()).await;
         assert!(r.inventory > 0.0, "it bought: {r:?}");
         // the user has an order of their own in BTC; the outside price drops 8 bp
         let Ok(crate::venues::Placed::Resting(mine)) = paper.open_limit(&btc, -1, 50.0, 1, 61_000.0).await else { panic!("a resting limit") };
@@ -1476,16 +1800,16 @@ mod tests {
             sig.on_ref("BTC", 0, 59_952.0, t + 1);
         };
         fair_at(now + 20);
-        step(&mut r, &paper, now + 30, &st, &sig, &push).await;
+        step(&mut r, &paper, now + 30, &st, &sig, &push, Siblings::default()).await;
         assert!(r.fast_exits == 0 && r.exit_after_ms == now + 30 + EXIT_RETRY_MS, "never into their orders, asked again later: {r:?}");
         // their order goes; within the wait it does not ask (no read every check)
         paper.maker_orders(&btc, &[mine.order_id], &[]).await.unwrap();
         fair_at(now + 1_000);
-        step(&mut r, &paper, now + 1_010, &st, &sig, &push).await;
+        step(&mut r, &paper, now + 1_010, &st, &sig, &push, Siblings::default()).await;
         assert_eq!(r.fast_exits, 0, "{r:?}");
         // after it, it asks, finds none, and closes
         fair_at(now + 5_100);
-        step(&mut r, &paper, now + 5_110, &st, &sig, &push).await;
+        step(&mut r, &paper, now + 5_110, &st, &sig, &push, Siblings::default()).await;
         assert!(r.inventory.abs() < 1e-12 && r.fast_exits == 1, "{r:?}");
     }
 
@@ -1530,15 +1854,15 @@ mod tests {
             t += 250;
         }
         let mut r = Run::new("ana", "BTC", "PopDEX paper", 1, now, 1_000.0, 25.0, 0.0);
-        step(&mut r, &paper, now, &st, &sig, &push).await;
+        step(&mut r, &paper, now, &st, &sig, &push, Siblings::default()).await;
         // a thin top level moves the book 40 bp for a moment; outside, nothing moved
         sig.on_book("BTC", 60_235.0, 60_245.0, now + 10);
         sig.on_ref("BTC", 0, 60_000.0, now + 11);
-        step(&mut r, &paper, now + 20, &st, &sig, &push).await;
+        step(&mut r, &paper, now + 20, &st, &sig, &push, Siblings::default()).await;
         assert_eq!(r.pauses, 0, "no pause for a flicker: {r:?}");
         // a real move outside does pause
         sig.on_ref("BTC", 0, 60_300.0, now + 30);
-        step(&mut r, &paper, now + 40, &st, &sig, &push).await;
+        step(&mut r, &paper, now + 40, &st, &sig, &push, Siblings::default()).await;
         assert_eq!(r.pauses, 1, "{r:?}");
     }
 

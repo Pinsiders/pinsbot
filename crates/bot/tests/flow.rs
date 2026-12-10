@@ -695,7 +695,7 @@ async fn market_making_quotes_every_market_then_stops_and_closes_what_it_holds()
     assert_eq!(app.poll_once().await, 1);
     assert_eq!(
         replies(&s)[0].1,
-        "🤖 Market making: BTC, ETH · 10x\n💵 Quotes: $100.00 a side, from your $1,000.00 balance\n🧾 Maker orders only, priced from live outside prices\n🛡 Holds one quote per market at most, 10 min at most, pauses on jumps\n🛑 make stop ends it\n🏦 PopDEX paper",
+        "🤖 Market making: BTC, ETH · 10x\n💵 Quotes: $100.00 a side to start, up to $200 where fills go well, from your $1,000.00 balance\n🧾 Maker orders only, priced from live outside prices\n🛡 Holds one quote per market at most, 10 min at most, pauses on jumps\n🛑 make stop ends it\n🏦 PopDEX paper",
         "every market, at 10x, small quotes of a set size"
     );
     let btc = key(ANA, "BTC");
@@ -844,10 +844,16 @@ async fn market_making_tries_again_shrinks_its_quotes_and_ends_only_when_the_bal
     // refused again and again, with money left: it never stops and says nothing
     until(&app, "five refusals and still going", |a| a.makers.get(&btc).is_some_and(|r| r.errors >= 5)).await;
     assert_eq!(replies(&s).len(), 1);
-    // the balance runs down to $10: at 10x the quotes shrink to what it carries, and it goes on
+    // the balance runs down to $10: at 10x each market's share ($5 of it, over two markets)
+    // carries $22.72 quotes, and it goes on
     *v.balance.lock().unwrap() = Some(10.0);
-    until(&app, "smaller quotes", |a| a.makers.get(&btc).is_some_and(|r| (r.quote_usd - 45.45).abs() < 1e-9)).await;
+    until(&app, "smaller quotes", |a| a.makers.legs(ANA).iter().all(|r| (r.quote_usd - 22.72).abs() < 1e-9)).await;
     assert_eq!(replies(&s).len(), 1);
+    // money comes back: the next refusal measures it, and the quotes are the set size again
+    *v.balance.lock().unwrap() = None;
+    until(&app, "the set size again", |a| a.makers.get(&btc).is_some_and(|r| r.quote_usd == 100.0)).await;
+    *v.balance.lock().unwrap() = Some(10.0);
+    until(&app, "smaller again", |a| a.makers.get(&btc).is_some_and(|r| (r.quote_usd - 22.72).abs() < 1e-9)).await;
     // spent: under the smallest quote, now the whole run ends, once, under the post that started it
     *v.balance.lock().unwrap() = Some(1.0);
     let r = replies_reach(&s, 2).await;

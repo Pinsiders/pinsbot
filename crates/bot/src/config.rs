@@ -261,6 +261,9 @@ impl Config {
             },
             leverage: parse("BOT_MAKER_LEVERAGE", get("BOT_MAKER_LEVERAGE"), 10)?,
             quote_usd: parse("BOT_MAKER_QUOTE_USD", get("BOT_MAKER_QUOTE_USD"), 25.0)?,
+            max_quote_usd: parse("BOT_MAKER_MAX_QUOTE_USD", get("BOT_MAKER_MAX_QUOTE_USD"), 200.0)?,
+            size_edge_bps: parse("BOT_MAKER_SIZE_EDGE_BPS", get("BOT_MAKER_SIZE_EDGE_BPS"), 4.0)?,
+            calm_bps: parse("BOT_MAKER_CALM_BPS", get("BOT_MAKER_CALM_BPS"), 1.0)?,
             check_ms: parse("BOT_MAKER_CHECK_MS", get("BOT_MAKER_CHECK_MS"), 1_000)?,
             requote_bps: parse("BOT_MAKER_REQUOTE_BPS", get("BOT_MAKER_REQUOTE_BPS"), 1.0)?,
             edge_bps: parse("BOT_MAKER_EDGE_BPS", get("BOT_MAKER_EDGE_BPS"), 0.0)?,
@@ -280,8 +283,11 @@ impl Config {
             || maker.edge_bps < 0.0
             || maker.wake_bps < 0.0
             || maker.taker_exit_bps < 0.0
+            || !(maker.quote_usd..f64::INFINITY).contains(&maker.max_quote_usd)
+            || !(maker.size_edge_bps > 0.0 && maker.size_edge_bps.is_finite())
+            || !(0.0..f64::INFINITY).contains(&maker.calm_bps)
         {
-            return Err("BOT_MAKER_CHECK_MS must be at least 200; BOT_MAKER_REQUOTE_BPS, BOT_MAKER_PAUSE_BPS, BOT_MAKER_EDGE_BPS, BOT_MAKER_WAKE_BPS, BOT_MAKER_TAKER_EXIT_BPS and BOT_MAKER_MAX_HOLD_MIN 0 or more; BOT_MAKER_QUOTE_USD and BOT_MAKER_LEVERAGE 1 or more; BOT_MAKER_MARKETS at least one market".into());
+            return Err("BOT_MAKER_CHECK_MS must be at least 200; BOT_MAKER_REQUOTE_BPS, BOT_MAKER_PAUSE_BPS, BOT_MAKER_EDGE_BPS, BOT_MAKER_WAKE_BPS, BOT_MAKER_TAKER_EXIT_BPS and BOT_MAKER_MAX_HOLD_MIN 0 or more; BOT_MAKER_QUOTE_USD and BOT_MAKER_LEVERAGE 1 or more; BOT_MAKER_MAX_QUOTE_USD at least BOT_MAKER_QUOTE_USD; BOT_MAKER_SIZE_EDGE_BPS above 0; BOT_MAKER_CALM_BPS 0 or more; BOT_MAKER_MARKETS at least one market".into());
         }
         let maker_set = get("BOT_MAKER_BUILDER_FEE");
         let raw = maker_set.clone().unwrap_or_else(|| DEFAULT_MAKER_FEE.into()).trim().to_string();
@@ -409,6 +415,31 @@ mod tests {
         assert_eq!(Config::from_lookup(env(&v)).unwrap().poll, Duration::from_secs(3), "alone, poll as fast as X allows");
         v.push(("BOT_POLL_MS", "1000"));
         assert!(Config::from_lookup(env(&v)).unwrap_err().contains("at least 3000"));
+    }
+
+    #[test]
+    fn dmm_v3_settings_are_checked() {
+        let maker = |extra: &[(&'static str, &'static str)]| {
+            let mut v = BASE.to_vec();
+            v.extend_from_slice(extra);
+            Config::from_lookup(env(&v)).map(|c| (c.maker.quote_usd, c.maker.max_quote_usd, c.maker.size_edge_bps, c.maker.calm_bps))
+        };
+        assert_eq!(maker(&[]), Ok((25.0, 200.0, 4.0, 1.0)), "the owner's defaults");
+        assert_eq!(maker(&[("BOT_MAKER_MAX_QUOTE_USD", "25")]), Ok((25.0, 25.0, 4.0, 1.0)), "equal to the start: v3 never grows a side");
+        assert_eq!(maker(&[("BOT_MAKER_CALM_BPS", "0")]).map(|m| m.3), Ok(0.0), "0: the market's calm left out");
+        for bad in [
+            ("BOT_MAKER_MAX_QUOTE_USD", "20"),
+            ("BOT_MAKER_MAX_QUOTE_USD", "NaN"),
+            ("BOT_MAKER_MAX_QUOTE_USD", "inf"),
+            ("BOT_MAKER_SIZE_EDGE_BPS", "0"),
+            ("BOT_MAKER_SIZE_EDGE_BPS", "-1"),
+            ("BOT_MAKER_SIZE_EDGE_BPS", "NaN"),
+            ("BOT_MAKER_CALM_BPS", "-0.5"),
+            ("BOT_MAKER_CALM_BPS", "NaN"),
+        ] {
+            assert!(maker(&[bad]).unwrap_err().contains("BOT_MAKER_MAX_QUOTE_USD at least BOT_MAKER_QUOTE_USD"), "{bad:?}");
+        }
+        assert!(maker(&[("BOT_MAKER_QUOTE_USD", "300")]).is_err(), "a start over the largest size");
     }
 
     #[test]

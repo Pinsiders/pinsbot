@@ -26,7 +26,7 @@ use tracing::Instrument;
 use crate::accounts::Accounts;
 use crate::command::{Action, Parsed, parse};
 use crate::lanes::{Lanes, Queues};
-use crate::maker::{self, ACCOUNT_RETRY_MS, End, MARGIN_ROOM, MAX_PARALLEL, Makers, Run, Step, quote_fits};
+use crate::maker::{self, ACCOUNT_RETRY_MS, End, MARGIN_ROOM, MAX_PARALLEL, Makers, Run, Siblings, Step, quote_fits};
 use crate::markets::Market;
 use crate::mentions::{MentionRef, snowflake_ms};
 use crate::onboarding::Onboarding;
@@ -514,6 +514,7 @@ impl App {
                 };
                 let mut run = Run::new(&author, market.name(), venue.label(), lev, now, balance, quote, held);
                 run.min_quote = sp.min_notional;
+                run.cap_usd = quote_fits(balance / s.markets.len() as f64, lev);
                 run.post_id = first.post_id.clone();
                 run.exclude = first.exclude.clone();
                 tracing::info!("market making of {author}: {m} added to the run kept from before, at {lev}x, ${quote} quotes");
@@ -549,7 +550,11 @@ impl App {
                 return;
             }
         };
-        match maker::step(&mut run, venue.as_ref(), now, &self.makers.settings, &self.signals, &self.mm_push).await {
+        // the rest of the run, for a refusal to measure the balance by: one leg refused while the
+        // others hold the margin is not a spent balance
+        let legs = self.makers.legs(&author);
+        let sib = Siblings { legs: legs.len(), margin_usd: legs.iter().filter(|l| l.key() != key).map(Run::margin_usd).sum() };
+        match maker::step(&mut run, venue.as_ref(), now, &self.makers.settings, &self.signals, &self.mm_push, sib).await {
             Step::Continue => self.makers.put(run),
             Step::End(why) => {
                 tracing::info!("market making of {author} ended on {}: {why:?}", run.market);
@@ -744,6 +749,7 @@ impl App {
             }
             let mut run = Run::new(author_id, m.name(), venue.label(), lev, now, balance, per_leg(n, sp), held);
             run.min_quote = sp.min_notional;
+            run.cap_usd = quote_fits(balance / n as f64, lev);
             legs.push(run);
         }
         if legs.is_empty() {

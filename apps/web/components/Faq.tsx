@@ -71,8 +71,8 @@ export function Faq({ fee, min, makerFee }: { fee: string | null; min: number; m
         </Item>
         <Item q="What does make start do?">
           <p>
-            It places small orders on both sides of five markets (BTC, ETH, gold, the S&amp;P 500 and the Nasdaq 100) at 10x, again and again, on your own account: $25 each, or
-            what your balance carries when that is less. It takes nothing after it. <Code>make stop</Code> ends it and closes what it holds.
+            It places small orders on both sides of five markets (BTC, ETH, gold, the S&amp;P 500 and the Nasdaq 100) at 10x, again and again, on your own account: $25 each to start, or
+            what your balance carries when that is less; then each side is sized by how its fills go, up to $200, down to the market's minimum. It takes nothing after it. <Code>make stop</Code> ends it and closes what it holds.
           </p>
           <p>It never stops on its own: only make stop ends it, or a balance that can no longer carry one quote. Over time the balance may be spent on fees and small losses.</p>
         </Item>

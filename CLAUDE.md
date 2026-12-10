@@ -41,8 +41,9 @@ agent they approved in the app (https://app.pinsider.bot). README.md has the who
   them (the owner's call on 2026-12-09): no turbo form, no market, no leverage, no amount, no
   "volume" wording anywhere (it reads like wash trading). One run per user quotes five markets
   at 10x: BTC, ETH, gold, the S&P 500 and the Nasdaq 100 (Vesper's four and gold;
-  `BOT_MAKER_MARKETS`), small post-only quotes, $25 each or what the balance carries if less
-  (`BOT_MAKER_QUOTE_USD`), again and again on the user's own account, shrinking as the balance
+  `BOT_MAKER_MARKETS`), small post-only quotes, $25 each to start or what the balance carries
+  if less (`BOT_MAKER_QUOTE_USD`), then DMM v3 sizes each side from its own fills, $15 to $200
+  (`BOT_MAKER_MAX_QUOTE_USD`; the owner's call on 2026-12-09), again and again on the user's own account, shrinking as the balance
   runs down; the whole balance may be spent over time on fees, never used at once. Its goal is
   fast fills at the lowest cost per $1M near Vesper's: quotes are priced from outside prices
   that lead PopDEX's book (Binance, OKX; `signals.rs`, research in `architecture/DMM.md`).

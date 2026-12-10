@@ -40,6 +40,9 @@ pub const BASIS_TAU_MS: f64 = 30_000.0;
 /// The basis is used once it has this many samples over at least [`BASIS_WARM_MS`].
 pub const BASIS_WARM_SAMPLES: u32 = 40;
 pub const BASIS_WARM_MS: i64 = 10_000;
+/// The one-second volatility is reported once it has this many samples behind it; before,
+/// it reads 0 (unknown).
+pub const VOL_WARM_SAMPLES: u32 = 30;
 /// PopDEX's cap on wallets in account channels, per IP.
 pub const MAX_PUSHED_WALLETS: usize = 10;
 
@@ -86,6 +89,8 @@ struct Sig {
     var_bps2: f64,
     vol_mid: f64,
     vol_ms: i64,
+    /// One-second samples in the variance since it last started over.
+    vol_n: u32,
 }
 
 /// The fair price of a market now, and how much it moves.
@@ -178,7 +183,9 @@ impl Signals {
         let usable =
             |r: &Reference| now_ms - r.ms <= REF_FRESH_MS && r.samples >= BASIS_WARM_SAMPLES && r.basis_ms - r.basis_since_ms >= BASIS_WARM_MS && r.basis > 0.0;
         let r = s.refs.iter().find(|r| usable(r))?;
-        Some(Fair { fair: r.mid * r.basis, vol_bps: s.var_bps2.sqrt() })
+        // 0 until the variance has VOL_WARM_SAMPLES behind it: unknown, not calm
+        let vol_bps = if s.vol_n >= VOL_WARM_SAMPLES { s.var_bps2.sqrt() } else { 0.0 };
+        Some(Fair { fair: r.mid * r.basis, vol_bps })
     }
 }
 
@@ -187,6 +194,8 @@ fn vol_sample(s: &mut Sig, mid: f64, now_ms: i64) {
     if s.vol_ms == 0 || now_ms - s.vol_ms > 30_000 {
         s.vol_mid = mid;
         s.vol_ms = now_ms;
+        s.var_bps2 = 0.0;
+        s.vol_n = 0;
         return;
     }
     let dt = (now_ms - s.vol_ms) as f64 / 1_000.0;
@@ -195,7 +204,8 @@ fn vol_sample(s: &mut Sig, mid: f64, now_ms: i64) {
     }
     let r = (mid / s.vol_mid).ln() * 10_000.0;
     let per_second = r * r / dt;
-    s.var_bps2 = if s.var_bps2 == 0.0 { per_second } else { s.var_bps2 + 0.05 * (per_second - s.var_bps2) };
+    s.var_bps2 = if s.vol_n == 0 { per_second } else { s.var_bps2 + 0.05 * (per_second - s.var_bps2) };
+    s.vol_n = s.vol_n.saturating_add(1);
     s.vol_mid = mid;
     s.vol_ms = now_ms;
 }
@@ -565,6 +575,22 @@ mod tests {
         }
         let f = s.fair("US500", t).unwrap();
         assert!((f.fair - 7000.1).abs() < 0.5, "another scale, its own basis: {}", f.fair);
+    }
+
+    #[test]
+    fn volatility_reads_unknown_until_it_is_measured() {
+        let s = Signals::new();
+        let t = warm(&s, "BTC");
+        // 20 s of samples at 4 Hz is about 20 one-second samples: not yet
+        assert_eq!(s.fair("BTC", t).unwrap().vol_bps, 0.0, "unknown, never \"calm\"");
+        let mut t = t;
+        for i in 0..40 {
+            s.on_book("BTC", 99.94, 99.96, t);
+            s.on_ref("BTC", 0, if i % 2 == 0 { 100.0 } else { 100.01 }, t + 10);
+            t += 1_000;
+        }
+        let v = s.fair("BTC", t).unwrap().vol_bps;
+        assert!(v > 0.5 && v < 2.0, "about 1 bp a second: {v}");
     }
 
     #[test]

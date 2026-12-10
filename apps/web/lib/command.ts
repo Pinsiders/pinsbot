@@ -523,6 +523,8 @@ const CLOSE_MS = 5_300;
 export const REST_MS = 3_200;
 /** Market making as the server runs it by default (`maker.rs`, Settings): each quote's size, and the room both sides need. */
 export const QUOTE_USD = 25;
+/** The largest a side's quote grows to (`BOT_MAKER_MAX_QUOTE_USD`, DMM v3). */
+export const MAX_QUOTE_USD = 200;
 /** DMM's markets (`BOT_MAKER_MARKETS`), as a reply names them, and its leverage. */
 export const MAKER_MARKETS = ['BTC', 'ETH', 'Gold', 'S&P 500', 'Nasdaq 100'];
 export const MAKER_LEVERAGE = 10;
@@ -534,7 +536,7 @@ export type Held = { market: string; long: boolean; usd: number; leverage: numbe
 /** A limit order on the demo's book. */
 export type Resting = { market: string; side: 1 | -1; qty: number; price: number; leverage: number; closing: boolean };
 /** A market making run in the demo. */
-export type Run = { market: string; leverage: number; quoteUsd: number; balanceUsd: number; startedAt: number };
+export type Run = { market: string; leverage: number; quoteUsd: number; capUsd: number; balanceUsd: number; startedAt: number };
 /** What the demo holds, in the visitor's browser only. */
 export type Demo = { held: Held | null; resting: Resting | null; run: Run | null };
 
@@ -659,14 +661,22 @@ const cancelledReply = (name: string): string[] => [`🗑 Cancelled your open ${
 const quoteFits = (balance: number, leverage: number) => Math.floor(((balance * Math.max(leverage, 1)) / MARGIN_ROOM) * 100) / 100;
 
 /** The reply to `make start` (`started_reply`), with the server's default guards. */
-const startedReply = (run: Run): string[] => [
+const startedReply = (run: Run): string[] => {
+  // the most a side can grow to: the setting, or less where the balance carries less
+  const top = run.capUsd > 0 ? Math.min(run.capUsd, MAX_QUOTE_USD) : run.quoteUsd;
+  const sizes =
+    top >= run.quoteUsd + 1
+      ? `$${withCommas(run.quoteUsd, 2)} a side to start, up to $${withCommas(Math.floor(top), 0)} where fills go well`
+      : `$${withCommas(run.quoteUsd, 2)} a side`;
+  return [
   `🤖 Market making: ${MAKER_MARKETS.join(', ')} · ${run.leverage}x`,
-  `💵 Quotes: $${withCommas(run.quoteUsd, 2)} a side, from your $${withCommas(run.balanceUsd, 2)} balance`,
+  `💵 Quotes: ${sizes}, from your $${withCommas(run.balanceUsd, 2)} balance`,
   '🧾 Maker orders only, priced from live outside prices',
   '🛡 Holds one quote per market at most, 10 min at most, pauses on jumps',
   '🛑 make stop ends it',
   `🏦 ${VENUE}`,
-];
+  ];
+};
 
 /**
  * The reply when a run ends (`ended_reply`), on the demo's own figures: a round trip every six
@@ -705,7 +715,8 @@ function makeCommand(p: Parsed, demo: Demo, now: number): Reply {
   // every market at 10x; the demo's figures follow its BTC leg
   const leverage = MAKER_LEVERAGE;
   const share = DEMO_BALANCE / MAKER_MARKETS.length;
-  const run: Run = { market: 'BTC', leverage, quoteUsd: Math.min(QUOTE_USD, quoteFits(share, leverage)), balanceUsd: DEMO_BALANCE, startedAt: now };
+  const cap = quoteFits(share, leverage);
+  const run: Run = { market: 'BTC', leverage, quoteUsd: Math.min(QUOTE_USD, cap), capUsd: cap, balanceUsd: DEMO_BALANCE, startedAt: now };
   demo.run = run;
   return { lines: startedReply(run) };
 }
@@ -886,9 +897,9 @@ export function read(raw: string, codes: Codes | null): Reading {
         ]
       : [
           ['Action', w.action, CAP[p.action]],
-          ['Leverage', w.leverage, p.leverage !== null ? `${p.leverage}x` : making && p.action === 'make-stop' ? 'not needed' : '1x'],
-          ['Market', w.market, p.market !== null ? spelled(p.market) : 'BTC, the default'],
-          ['Size', '', p.action === 'make-stop' ? 'not needed' : '$100 a side'],
+          ['Leverage', w.leverage, p.leverage !== null ? `${p.leverage}x` : p.action === 'make-stop' ? 'not needed' : `${MAKER_LEVERAGE}x`],
+          ['Market', w.market, p.market !== null ? spelled(p.market) : p.action === 'make-stop' ? 'every market it makes' : `${MAKER_MARKETS.length} markets`],
+          ['Size', '', p.action === 'make-stop' ? 'not needed' : `$${QUOTE_USD} a side to start`],
         ];
 
   const a = p.action;
@@ -903,8 +914,10 @@ export function read(raw: string, codes: Codes | null): Reading {
       ? p.limit !== null ? `Close your ${spelled(p.market)} position when the price reaches ${priceWords(p.limit)}.` : `Close your whole ${spelled(p.market)} position.`
     : a === 'cancel'
       ? `Cancel your open ${spelled(p.market)} orders.`
+    : p.problems.length > 0
+      ? `A command PINS would refuse: ${p.problems[0]}.`
     : a === 'make-start'
-      ? `Market making on ${p.market !== null ? spelled(p.market) : 'BTC, the default'}${p.leverage !== null ? ` at ${p.leverage}x` : ' at 1x'}: quotes on both sides, from your balance.`
-    : `Stop market making${p.market !== null ? ` on ${spelled(p.market)}` : ''}.`;
+      ? `Market making on BTC, ETH, gold, the S&P 500 and the Nasdaq 100 at ${MAKER_LEVERAGE}x: quotes on both sides, from your balance.`
+    : 'Stop market making on every market, and close what it holds.';
   return { kind: 'command', p, parts, cells, line };
 }

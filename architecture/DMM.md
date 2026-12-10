@@ -71,6 +71,73 @@ to make; BTC needs the outside price to be safe.
   pushed for the first 10 wallets; reads only as a backstop.
 - **Five markets at 10x, $25 quotes**: Vesper's BTC, ETH, S&P 500 and Nasdaq 100, and gold.
 
+## v2 on testnet (2026-12-09)
+
+The owner's run, kept from v1 and given all five markets, ran 6.4 h on v2 before the owner had it
+closed (20:00 UTC; the X account that started it was no longer reachable). After 6.0 h: 956
+fills, $21,494 traded, **a cost of about $148 per $1M** (fees $126, price only $21), against v1's
+$662 ($546 on the price). By market: ETH earned, the Nasdaq 100 $53, the S&P 500 $241, BTC $569,
+gold $655 (gold was off the book about 40 minutes: its thin PopDEX book flickered and set off
+the jump pause, fixed the same day by watching the outside price). About $3,600 traded an hour on
+$25 quotes. Whole run (4 days, v1 and v2): 8,975 fills, $765,916 traded, -$495.79 after $92.16
+in fees.
+
+## v3: sizes that follow the fills
+
+The same quoting, with each side sized on its own: its 5 s fill score (zer0cache's per-side
+toxicity) grows it by one starting quote per `BOT_MAKER_SIZE_EDGE_BPS` (4) once it has 20 fills,
+or shrinks it to the market's minimum; the market's one-second move sets a calm factor (half to
+twice, MarketMakingMegaMachine's volatility regimes); never over `BOT_MAKER_MAX_QUOTE_USD` ($200)
+or what the balance carries on the leg. With v2's scores it would have quoted about $150 a side
+on ETH, about $30 on the Nasdaq and gold, and the $15 minimum on BTC: more of the trading where
+fills earn, less where they lose. A leg still holds one quote's worth at most.
+
+What keeps it safe (a line-by-line review on 2026-12-10, each with a test):
+
+- **The calm factor waits for a measurement.** The one-second move counts as known only after
+  30 samples (`VOL_WARM_SAMPLES`), and it starts over after a 30 s gap in the feed; until then
+  the size stays as it is. A price that has not moved yet is never read as calm, so a side
+  is never doubled before anything is measured.
+- **Sizes have room.** A resting quote stays while its open size is within 25% of the size
+  wanted (`SIZE_ROOM`), so a size that drifts with the market's calm does not cancel and place
+  again every second (each move is PopDEX weight and a lost place in the queue). The way back
+  to flat stays exact.
+- **A part fill under the minimum gets flat in two small steps.** What a leg holds under the
+  market's minimum cannot be closed in one order, so the way back is the minimum plus what it
+  holds: past flat to the minimum, which the next way back closes exactly. Never a full grown
+  quote (which could be many times what it holds), and never the minimum alone (from -0.0002
+  BTC a 0.0003 buy leaves 0.0001, under the minimum again, back and forth for ever).
+- **Sizes follow the whole run's balance, both ways.** On any refusal the leg reads the balance
+  and counts back the margin of the whole run, every leg's quotes and holdings at their real
+  size, not its own alone: one leg turned down while the others hold the margin is no spent
+  balance (the review found that v2's one-leg count could end a $100 run as "spent" on an
+  ordinary refusal once v3 had grown the other legs). Each leg's share of that, as at the
+  start, sets its starting size and the most a side may grow to, down when the balance runs
+  down and back up when it comes back. The run ends only when the balance cannot carry one
+  quote of the market's smallest size.
+- **A grown side gives its size back fast.** While a side's score is above 0, a worse fill
+  moves it by 0.30, twice the 0.15 a better one does. Under 0, where the score sets how far a
+  side stands back, every fill moves it by 0.15 as in v2, so v2's measured standing back is
+  unchanged.
+- **The start reply names the real ceiling**: the setting, or what the balance carries per
+  market when that is less; just "$X a side" when a side has no room to grow.
+- **Settings are checked**: `BOT_MAKER_MAX_QUOTE_USD` at least `BOT_MAKER_QUOTE_USD`,
+  `BOT_MAKER_SIZE_EDGE_BPS` above 0, `BOT_MAKER_CALM_BPS` 0 or more (0 leaves the calm factor
+  out); nothing that does not read as a number passes.
+- **Beside the user's own trades.** A close of the user's own in the market takes the leg's
+  part with it (a close closes the whole position), so the leg counts itself flat, also if
+  `make stop` comes before it has read the position again. A trade of theirs that opens, either
+  way, leaves the leg's part its own: on PopDEX it only nets, and the leg's way back makes the
+  user's position what they asked for. With a position of the user's own the other way, a
+  reduce-only order cannot close the leg's part; the hold close and the fast exit then leave
+  the way back on the book instead of cancelling it on every check (a leg could stick there,
+  never quoting again). A fast exit the user's open orders hold back asks again after 5 s, not
+  on every check (each ask is a read of 5 weight). A limit of the user's own that fills later
+  makes the leg read the position again (a close limit counts as a close only when it fills),
+  and so does a close at the market that PopDEX turns down: the leg then keeps no more than the
+  account holds on its side, and quotes again instead of trying the same close on every check.
+- A leg started before v3 keeps its size: it may shrink, never grow.
+
 ## Not measured yet
 
 The new engine has run only on stand-ins and against live prices without orders. Its cost per

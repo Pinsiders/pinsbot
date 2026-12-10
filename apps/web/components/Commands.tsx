@@ -184,7 +184,7 @@ export function Commands({ bot, min, codes }: { bot: string; min: number; codes:
           <Form command="make stop" what="Ends it on every market, and closes what it holds" />
         </ul>
         <ul className="mt-5 grid gap-2 text-[14px] text-muted sm:grid-cols-2">
-          <li className="rounded-xl border border-white/[0.07] bg-ink/50 px-3 py-2">Quotes of $25 each, in each market, or what your balance carries when that is less. As the balance runs down, they shrink to fit.</li>
+          <li className="rounded-xl border border-white/[0.07] bg-ink/50 px-3 py-2">Quotes of $25 each, in each market, to start; then each side is sized by how its fills go, up to $200, down to the market's minimum. As the balance runs down, they shrink to fit.</li>
           <li className="rounded-xl border border-white/[0.07] bg-ink/50 px-3 py-2">Maker orders only, priced from live outside prices. It holds one quote per market at most, for 10 minutes at most.</li>
           <li className="rounded-xl border border-white/[0.07] bg-ink/50 px-3 py-2">
             It pauses when the price jumps, and pulls its quotes aside when one of your own orders comes, so the two never meet.

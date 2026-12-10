@@ -566,7 +566,10 @@ export function Landing() {
             </div>
             <div>
               <dt>One quote&apos;s worth at most</dt>
-              <dd>$25 a side in each market, at 10x, or what the balance carries as it runs down. Flat, it quotes both sides; holding, only the way back.</dd>
+              <dd>
+                $25 a side in each market to start, at 10x, then sized by how each side fills: up to $200 where fills go well, down to the minimum where they lose. Flat, it
+                quotes both sides; holding, only the way back.
+              </dd>
             </div>
             <div>
               <dt>It never stops on its own</dt>

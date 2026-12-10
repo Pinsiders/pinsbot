@@ -71,9 +71,12 @@ PopDEX's book and its wallets' fills over PopDEX's WebSocket (`signals.rs`).
    - **Market making (DMM)**: `make start` and `make stop`, nothing after them (the owner's
      call on 2026-12-09; `make start btc 10x` is refused with the reason). A run quotes five
      markets at 10x (`BOT_MAKER_MARKETS`, `BOT_MAKER_LEVERAGE`): BTC, ETH, gold, the S&P 500
-     and the Nasdaq 100 (Vesper's four and gold), with small quotes, $25 each
+     and the Nasdaq 100 (Vesper's four and gold), with small quotes, $25 each to start
      (`BOT_MAKER_QUOTE_USD`), or what the balance carries across the markets when that is
-     less; with a small balance it takes as many markets as the balance carries. The whole
+     less. **DMM v3 sizes each side on its own**: a side whose fills keep earning (scored 5 s
+     after each fill) grows, after 20 fills, by one starting quote per 4 basis points of score,
+     up to $200 (`BOT_MAKER_MAX_QUOTE_USD`); a losing side shrinks to the market's minimum;
+     calm markets carry more and fast ones less (`BOT_MAKER_CALM_BPS`); with a small balance it takes as many markets as the balance carries. The whole
      balance may be spent over time on fees and small losses, never all at once. Its Builder
      fee is 0.002% of each fill (`BOT_MAKER_BUILDER_FEE`), not the trades' 0.005%. A service of
      its own (`maker.rs`), one leg per market, quotes post-only orders on the user's own
