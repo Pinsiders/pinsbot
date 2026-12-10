@@ -130,7 +130,7 @@ PopDEX's book and its wallets' fills over PopDEX's WebSocket (`signals.rs`).
    - **Action or market missing:** an optional local model (`model/`) may fill it, only above
      `BOT_MODEL_MIN_CONFIDENCE`. It never supplies a size or leverage.
 6. **Execute** on the poster's own PopDEX account:
-   - `paper`: fills at the touch from the polled tickers, a paper balance per user.
+   - `paper`: fills at the touch from the tickers (pushed, else read), a paper balance per user.
    - `live`: a market order **sized in USD** (`marketUnit` = quote: PopDEX turns the dollars
      into a quantity at its own price), signed by the user's own agent, with the Builder fee,
      capped 10% past PopDEX's price (PopDEX's own band; the owner wants no tighter one). Leverage is read (weight 1) and set only when it changes;
@@ -174,7 +174,8 @@ yet" reply.
 |---|---|
 | `GET /api/v1/config/symbols` | tick, lot, minimum size and value, default leverage |
 | `GET /api/v1/config/futures-tier`, every page | the first tier's leverage is the maximum (PopDEX sends 20 markets a page) |
-| `GET /api/v1/market/tickers`, every 2 s | the touch for every market in one request (weight 2), for paper fills, the minimum and the reply's estimate |
+| PopDEX's `ticker` WebSocket channel, every market | the touch, pushed on every trade and every change of the best bid or ask (no weight), for the size, the minimum, the limit band, paper fills and the reply's estimate |
+| `GET /api/v1/market/tickers` | the same in one request (weight 2): every 2 s while the push is down, once a minute as its backstop, and for one market when a trade finds no current price for it |
 
 On 2026-12-02 PopDEX listed 100 futures markets (45 crypto, 55 stocks, indices and
 commodities); 59 have a code. See `docs/market-codes.md`.
@@ -189,13 +190,14 @@ commodities); 59 have a code. See `docs/market-codes.md`.
 | Open | One leverage read (weight 1), an `updateLeverage` only when it changes, the order sized in USD (no price read), the receipt checked every 50 ms, the order's details (weight 5) |
 | Close | One position read (weight 5), the order, the receipt, the details |
 | Balance | Read (weight 1) only when the post wrote no leverage |
-| Budget | PopDEX allows 1,200 weight a minute per IP, shared by REST and RPC: the ticker poll uses about 60, and a trade about 10 |
+| Budget | PopDEX allows 1,200 weight a minute per IP, shared by REST and RPC: the ticker backstop uses about 2, and a trade about 10 |
 | Many mentions | Different authors run in parallel; one author's commands keep their order |
 
-Trades use no WebSocket: PopDEX allows 10 connections and 10 account wallets per IP, which
-would stop the bot at a handful of users. Market making uses two of the ten (PopDEX's book of its
-markets, and its wallets' fills) plus Binance and OKX for the outside prices; a wallet past
-the tenth reads its orders instead.
+Trades use no account WebSocket: PopDEX allows 10 connections and 10 account wallets per IP,
+which would stop the bot at a handful of users. Prices take one connection (every market's
+ticker, for everyone). Market making uses two more (PopDEX's book of its markets, and its
+wallets' fills) plus Binance and OKX for the outside prices; a wallet past the tenth reads its
+orders instead.
 
 Run it on a server near these services, not a home connection, and always with `--release`.
 

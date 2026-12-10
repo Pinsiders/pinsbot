@@ -53,7 +53,7 @@ Each cell is the share of the limit used, or how many times over it. Limits from
 | [Post reads: 3,000,000 a month](LIMITS.md#x-api-reading-posts) | 0.06% | 0.6% | 6% | 60% | 6x over | 60x over |
 | [Stream rules: 1,000 (about 34,000 users)](LIMITS.md#x-api-reading-posts) | 0.1% | 0.3% | 3% | 30% | 2.9x over | 29x over |
 | [Stream: 250 posts a second](LIMITS.md#x-api-reading-posts), a burst | 0.007% | 0.07% | 0.7% | 7% | 67% | 6.7x over |
-| [PopDEX: 1,140 weight a minute for trades](LIMITS.md#popdex-request-budget), a burst | 1% | 11% | **105%**, just over (1.9x at weight 22) | 10.5x over | 105x over | 1,053x over |
+| [PopDEX: 1,198 weight a minute for trades](LIMITS.md#popdex-request-budget), a burst | 1% | 10% | **100%**, at the limit (1.8x at weight 22) | 10x over | 100x over | 1,000x over |
 | [PINS: 32 workers](LIMITS.md#pins-itself), a burst | 0.08% | 0.8% | 8% | 78% | 7.8x over | 78x over |
 | [PopDEX: 10,000 writes per account](LIMITS.md#popdex-orders-and-accounts) | 5 a day each: about 2,000 days to use the base quota, at any size | | | | | |
 
@@ -69,8 +69,8 @@ over the day. A trade is an open or a close; a round trip (open, then close) is 
 |---|---|---|---|
 | [X replies: 100 per 15 min](LIMITS.md#x-api-replies-writes), one per trade | **9,600** | 67,200 | 288,000 |
 | [X post reads: 3,000,000 a month](LIMITS.md#x-api-reading-posts), 5 of every 6 posts a trade | 83,300 | 583,000 | 2,500,000 |
-| [PopDEX: 1,140 weight a minute](LIMITS.md#popdex-request-budget), 12 a trade | 136,800 | 957,600 | 4,104,000 |
-| The same, 22 a trade | 74,600 | 522,000 | 2,239,000 |
+| [PopDEX: 1,198 weight a minute](LIMITS.md#popdex-request-budget), 12 a trade | 143,800 | 1,006,000 | 4,313,000 |
+| The same, 22 a trade | 78,400 | 549,000 | 2,353,000 |
 | [PINS: 32 workers](LIMITS.md#pins-itself), 1.5 s a trade | about 1,840,000 | | |
 
 | Case | Trades a day / a week / a month | Round trips a day | Users active a day, 5 trades each |

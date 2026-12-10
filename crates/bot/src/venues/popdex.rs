@@ -16,7 +16,8 @@
 //!
 //! A mined transaction can still be a refused order: the Order precompile's event says
 //! (`succeeded`, `code`), and that is what decides. The $15 minimum after lot rounding is
-//! checked on the ticker the price book polls (`prices.rs`).
+//! checked on the ticker the price book keeps (`prices.rs`, pushed, else read), or on that one
+//! ticker read at once when the book has no current price for the market.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +29,7 @@ use async_trait::async_trait;
 use bot_popdex::calls::{self, BuilderFee, Call, NewQuote};
 use bot_popdex::order_params::stp;
 use bot_popdex::receipts::{OrderEvent, leverage_outcome, order_events};
-use bot_popdex::rest::{RestClient, SharedBudget};
+use bot_popdex::rest::{RestClient, SharedBudget, Ticker};
 use bot_popdex::rpc::{RpcClient, SendGate};
 use bot_popdex::signer::{AgentSigner, GasParams, NonceClock};
 use bot_popdex::ws::now_ms;
@@ -257,6 +258,20 @@ impl PopdexLive {
         Ok(held_in(&positions, symbol))
     }
 
+    /// The touch of `m` for an order on `side`: the price book's when it is current, else that
+    /// one ticker read now, so a trade is never refused only because the prices kept in the
+    /// background missed its market.
+    async fn touch_now(&self, m: &MarketInfo, side: i8) -> Option<f64> {
+        touch_or_read(&self.prices, &m.symbol, side, || async {
+            let read = self.rest.ticker(&m.symbol).await.map_err(|e| e.to_string());
+            if let Err(e) = &read {
+                tracing::info!("PopDEX ticker of {} not read now ({e})", m.symbol);
+            }
+            read.ok().flatten()
+        })
+        .await
+    }
+
     /// Signs and sends; the transaction's hash once PopDEX took it. `what` names the stage.
     async fn submit(&self, call: Call, what: &str, t: &mut Stages) -> Result<B256, String> {
         let nonce = self.nonce.lock().expect("nonce lock").next(now_ms() as u64).map_err(|e| e.to_string())?;
@@ -369,6 +384,21 @@ impl PopdexLive {
     fn client_id(&self) -> Result<B256, String> {
         calls::client_order_id(&format!("bot-{}", now_ms())).map_err(|e| e.to_string())
     }
+}
+
+/// The touch of `symbol` for `side` from `prices` when it is current; else `read` (one ticker
+/// read now), put in the book and used, when it gives a two-sided book.
+async fn touch_or_read<F, Fut>(prices: &PriceBook, symbol: &str, side: i8, read: F) -> Option<f64>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<Ticker>>,
+{
+    if let Ok(q) = prices.quote(symbol, now_ms()) {
+        return Some(q.touch(side));
+    }
+    let t = read().await?;
+    prices.set_tickers(std::slice::from_ref(&t), now_ms());
+    prices.quote(symbol, now_ms()).ok().map(|q| q.touch(side))
 }
 
 /// A market order always fills (or fails); `Resting` here would be a bug.
@@ -840,7 +870,7 @@ impl PopdexLive {
     async fn open_timed(&self, market: &Market, side: i8, usd: f64, leverage: u32, limit: Option<f64>, t: &mut Stages) -> Result<Placed, String> {
         let m = self.markets.get(market)?;
         let spec = self.markets.spec(market)?;
-        let touch = self.prices.quote(&m.symbol, now_ms()).ok().map(|q| q.touch(side));
+        let touch = self.touch_now(&m, side).await;
         // a limit on the market's tick: a buy rounds down, a sell up (never a worse price)
         let limit = limit.map(|p| on_tick(p, m.tick, side < 0));
         if let (Some(price), Some(touch)) = (limit, touch) {
@@ -998,7 +1028,7 @@ impl PopdexLive {
             return Err(format!("there is no open {} position", market.name()));
         }
         let side: i8 = if held.qty > 0.0 { -1 } else { 1 };
-        let px = self.prices.quote(&m.symbol, now_ms()).map(|q| q.touch(side)).unwrap_or(0.0);
+        let px = self.touch_now(&m, side).await.unwrap_or(0.0);
         if let Some(price) = limit {
             let price = on_tick(price, m.tick, side < 0);
             if px > 0.0 {
@@ -1023,6 +1053,32 @@ impl PopdexLive {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn ticker(bid: &str, ask: &str) -> Ticker {
+        Ticker { symbol: "BTCUSDT".into(), bid1_price: bid.into(), ask1_price: ask.into(), mark_price: String::new(), status: "Trading".into() }
+    }
+
+    #[tokio::test]
+    async fn a_trade_reads_its_market_s_price_at_once_only_when_the_book_has_none_current() {
+        let prices = PriceBook::default();
+        // current in the book: no read at all
+        prices.set("BTCUSDT", 60_000.0, 60_010.0, now_ms());
+        let touch = touch_or_read(&prices, "BTCUSDT", 1, || async { panic!("no read when the price is current") }).await;
+        assert_eq!(touch, Some(60_010.0));
+        // stale (the background prices missed it): read now, used, and kept for the next trade
+        prices.set("BTCUSDT", 60_000.0, 60_010.0, now_ms() - 60_000);
+        assert_eq!(touch_or_read(&prices, "BTCUSDT", -1, || async { Some(ticker("59990", "60000")) }).await, Some(59_990.0));
+        assert_eq!(prices.quote("BTCUSDT", now_ms()).unwrap().ask, 60_000.0);
+        // a read with a one-sided book, or no read: no price, as before (the trade is refused)
+        let fresh = PriceBook::default();
+        assert_eq!(touch_or_read(&fresh, "BTCUSDT", 1, || async { Some(ticker("59990", "")) }).await, None);
+        assert_eq!(touch_or_read(&fresh, "BTCUSDT", 1, || async { None }).await, None);
+        // with the push up and its price current, a read never runs either
+        let pushed = PriceBook::default();
+        pushed.live_up(4);
+        pushed.push("BTCUSDT", Some(61_000.0), Some(61_010.0), 4, now_ms() - 3_600_000);
+        assert_eq!(touch_or_read(&pushed, "BTCUSDT", 1, || async { panic!("pushed and current") }).await, Some(61_010.0));
+    }
 
     #[test]
     fn a_fill_and_a_position_read_from_popdex() {

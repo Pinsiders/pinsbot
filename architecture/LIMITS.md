@@ -79,14 +79,15 @@ and a few account reads (about $0.05), $0.87 in all. Credit left: $4.13 free (ex
 | REST and RPC reads, per IP | 1,200 weight per 60 s, sliding; the server's one IP (`POPDEX_WEIGHT_LIMIT`; background reads give way at 7/12 of it, 700 today) |
 | Burst | an upstream per-second limit may also apply (PopDEX does not give it) |
 | On 429 | stop, wait `Retry-After` (or back off), then retry |
-| WebSocket, per IP | 10 connections, 30 new a minute, 1,000 subscriptions, **10 wallets on account channels**, 2,000 messages sent a minute; **market making uses two** (one for the book of its markets, one for its wallets' orders and fills, at most 10 wallets); trades use none. Outside prices take three more connections, to Binance and OKX, not PopDEX's |
+| WebSocket, per IP | 10 connections, 30 new a minute, 1,000 subscriptions, **10 wallets on account channels**, 2,000 messages sent a minute; **market making uses two** (one for the book of its markets, one for its wallets' orders and fills, at most 10 wallets); **every market's ticker uses one** (about 100 subscriptions, pushed on every trade and every change of the best bid or ask; the prices trades are sized on, since 2026-12-10). Outside prices take three more connections, to Binance and OKX, not PopDEX's |
 | Write quota per account | see "PopDEX: orders and accounts"; counted on the account traded, not the agent or the IP |
 
 Weights of the calls PINS makes:
 
 | Call | Weight | When |
 |---|---|---|
-| Tickers, all markets | 2 | every 2 s (60 a minute); optional: skipped first when the budget runs hot |
+| Tickers, all markets | 2 | once a minute (2 a minute) while the ticker push is up, as a backstop; every 2 s (60 a minute) only while it is down; optional: skipped first when the budget runs hot |
+| Ticker, one market | 2 | only when a trade finds no current price for its market (pushed or read); a trade's read, never skipped |
 | Futures leverage | 1 | each open |
 | Token balance | 1 | an open whose size needs the balance |
 | Position | 5 | each close |
@@ -114,8 +115,9 @@ Outside prices (`signals.rs`, market making): Binance spot (`btcusdt`, `ethusdt`
 `XAU-USDT-SWAP`, `US500-USDT-SWAP`, `US100-USDT-SWAP`, `BTC-USDT`, `ETH-USDT`): public
 WebSockets, one connection each, no key.
 
-A trade costs about 9 to 13 weight (18 to 30 if a send weighs 10). With the ticker poll's 60 a
-minute, that is about **100 trades a minute per IP** (about 50 at the higher send weight). PINS
+A trade costs about 9 to 13 weight (18 to 30 if a send weighs 10). With prices pushed (the
+ticker read is 2 a minute), that is about **110 trades a minute per IP** (about 50 at the higher
+send weight). PINS
 keeps optional reads under 700 a minute, and a trade's calls wait out a throttle for up to 5 s
 before they fail.
 
@@ -162,7 +164,7 @@ before they fail.
 |---|---|
 | PopDEX weight with one five-market run and no trades | **541 to 806 a minute** (the server's minute log), about 700 on a typical minute, against 1,200 |
 | What the weight goes to | quote moves above all (sends and the new quotes' receipts); the shared open orders read is about 20 a minute |
-| Effect at 1,200 | the ticker poll (optional) is skipped now and then; a second run would push the IP past the soft share and slow quote moves, and trades would wait on PopDEX's throttle |
+| Effect at 1,200 | a second run would push the IP past the soft share and slow quote moves, and trades would wait on PopDEX's throttle. Until 2026-12-10 the ticker poll (optional) was skipped while a run kept the IP above the soft share, and a trade could be refused for a stale price (once, during a demo); prices are pushed since, and a trade that still finds none reads its market's ticker at once |
 | Lead of outside prices over PopDEX's book | BTC: Binance about 1.4 s (PopDEX's index about 0.9 s); gold: OKX 0.1 to 0.2 s; ETH: none; S&P 500, Nasdaq 100: weak (`architecture/DMM.md`) |
 | One-second moves | BTC about 3 bps, ETH 2.7, Nasdaq 1.1, gold 0.4, S&P 500 0.3 |
 

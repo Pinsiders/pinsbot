@@ -149,6 +149,13 @@ impl Markets {
         all.get(m).cloned().ok_or_else(|| format!("{m} is not traded on PopDEX"))
     }
 
+    /// The symbol of every market listed now.
+    pub fn symbols(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.by_market.read().expect("markets lock").values().map(|m| m.symbol.clone()).collect();
+        all.sort();
+        all
+    }
+
     /// PopDEX's symbols for these tickers, where it lists them.
     pub fn symbols_for(&self, tickers: &[&str]) -> Vec<String> {
         let all = self.by_market.read().expect("markets lock");

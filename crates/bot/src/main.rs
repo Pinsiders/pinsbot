@@ -295,7 +295,8 @@ const CATALOG_RETRY: Duration = Duration::from_secs(10);
 
 /// Loads every futures market PopDEX lists (symbols and every page of leverage tiers),
 /// retrying every 10 s until it works, then again every hour; a failed refresh keeps the last
-/// good list. Its tickers are polled into the price book once the list is known.
+/// good list. Its tickers are pushed (and read as a backstop) into the price book once the list
+/// is known.
 fn spawn_popdex_markets(rest: RestClient, network: bot_popdex::Network, markets: Arc<Markets>, prices: PriceBook) {
     tokio::spawn(async move {
         let mut polling = false;
@@ -306,6 +307,10 @@ fn spawn_popdex_markets(rest: RestClient, network: bot_popdex::Network, markets:
                     let n = markets.set(list);
                     tracing::info!("PopDEX {}: {n} market(s) listed", network.name());
                     if !polling {
+                        // every market's ticker pushed; the REST read takes over while the push
+                        // is down, and backs it up once a minute
+                        let listed = markets.clone();
+                        prices.follow_popdex(network.ws_url(), Arc::new(move || listed.symbols()));
                         prices.poll_popdex(rest.clone());
                         polling = true;
                     }

@@ -303,6 +303,13 @@ impl RestClient {
         self.pages("/api/v1/market/tickers", &[("category", "Futures".into())], 100, true).await
     }
 
+    /// One futures market's ticker (weight 2), as a trade's read: it waits out a throttle
+    /// rather than giving way to the budget.
+    pub async fn ticker(&self, symbol: &str) -> Result<Option<Ticker>> {
+        let list: Vec<Ticker> = self.data("/api/v1/market/tickers", &[("category", "Futures".into()), ("symbol", symbol.into())], false).await?;
+        Ok(list.into_iter().find(|t| t.symbol == symbol))
+    }
+
     /// The leverage `wallet` has set on `symbol` (weight 1); None when it never set one.
     pub async fn futures_leverage(&self, wallet: Address, symbol: &str) -> Result<Option<u32>> {
         let rows: Vec<Value> = self.data(&format!("/api/v1/account/{wallet}/settings/futures-leverage"), &[("symbol", symbol.into())], false).await?;
